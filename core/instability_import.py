@@ -1,9 +1,17 @@
-"""Parsing of instability DXF file names (INES_F<phase>_B<bench>_M<pattern>.dxf)."""
+"""Import instability DXF polygons and parse their source file names."""
 
 from __future__ import annotations
 
 import os
 import re
+import hashlib
+import math
+from dataclasses import dataclass
+
+import ezdxf
+from shapely.geometry import MultiPolygon, Polygon
+
+from core.config import INSTABILITY
 
 IMPORTER_VERSION = "instability-dxf.v1"
 
@@ -36,3 +44,137 @@ def parse_instability_filename(name: str) -> dict:
         "bench_level": bench_level,
         "pattern_ids": tuple(pattern_ids),
     }
+
+
+@dataclass(frozen=True)
+class InstabilityPolygon:
+    instability_id: str
+    source_file: str
+    layer: str
+    index: int
+    vertices: tuple[tuple[float, float, float], ...]
+    z_min: float
+    z_max: float
+    plan_area_m2: float
+    declared_bench_level: float | None
+
+
+@dataclass(frozen=True)
+class InstabilityFile:
+    source_file: str
+    sha256: str
+    declared_units: int
+    phase: str | None
+    declared_bench_level: float | None
+    bench_level_source: str | None
+    pattern_ids: tuple[str, ...]
+    polygons: tuple[InstabilityPolygon, ...]
+    skipped: tuple[dict, ...]
+    warnings: tuple[str, ...]
+
+
+def _plan_geometry(vertices: tuple[tuple[float, float, float], ...]) -> tuple[Polygon | MultiPolygon, bool]:
+    geometry = Polygon([(x, y) for x, y, _ in vertices])
+    repaired = not geometry.is_valid
+    if repaired:
+        geometry = geometry.buffer(0)
+        parts = [geometry] if isinstance(geometry, Polygon) else list(getattr(geometry, "geoms", ()))
+        parts = [part for part in parts if isinstance(part, Polygon) and part.area >= 0.01]
+        geometry = parts[0] if len(parts) == 1 else MultiPolygon(parts)
+    return geometry, repaired
+
+
+def plan_geometry(polygon: InstabilityPolygon) -> Polygon | MultiPolygon:
+    return _plan_geometry(polygon.vertices)[0]
+
+
+def import_instability_dxf(filepath: str, *, source_name: str | None = None, bench_level: float | None = None, units: int | None = None) -> InstabilityFile:
+    if units is not None and (not isinstance(units, int) or not 1 <= units <= 24):
+        raise ValueError(f"DXF_UNITS_UNSUPPORTED: {units}")
+    try:
+        document = ezdxf.readfile(filepath)
+        with open(filepath, "rb") as file:
+            digest = hashlib.sha256(file.read()).hexdigest()
+    except Exception as exc:
+        raise ValueError(f"DXF_INVALID: {exc}") from exc
+    source_file = re.split(r"[\\/]", source_name if source_name is not None else os.path.basename(filepath))[-1]
+    metadata = parse_instability_filename(source_file)
+    warnings: list[str] = []
+
+    def warn(code: str) -> None:
+        if code not in warnings:
+            warnings.append(code)
+
+    try:
+        user_level = float(bench_level) if bench_level is not None else None
+    except (ValueError, TypeError, OverflowError):
+        user_level = None
+    if user_level is not None and math.isfinite(user_level):
+        level, level_source = user_level, "user"
+    elif metadata["bench_level"] is not None:
+        level, level_source = metadata["bench_level"], "filename"
+    else:
+        level, level_source = None, None
+        warn("BENCH_LEVEL_UNKNOWN")
+    declared_units = int(document.header.get("$INSUNITS", 0) or 0)
+    effective = units if units is not None else declared_units
+    if not 0 <= effective <= 24:
+        effective = 0
+    if effective == 0:
+        factor = 1.0
+        warn("UNITS_UNKNOWN")
+    elif effective in (21, 22, 23, 24):
+        survey_foot = 1200 / 3937
+        factor = {21: survey_foot, 22: survey_foot / 12, 23: survey_foot * 3, 24: survey_foot * 5280}[effective]
+    else:
+        factor = float(ezdxf.units.conversion_factor(effective, 6))
+    polygons: list[InstabilityPolygon] = []
+    skipped: list[dict] = []
+    for entity in document.modelspace():
+        entity_type = entity.dxftype()
+        layer = entity.dxf.layer
+
+        def skip(reason: str) -> None:
+            skipped.append({"entity_type": entity_type, "layer": layer, "reason": reason})
+            warn(reason)
+
+        if entity_type == "POLYLINE" and (entity.is_3d_polyline or entity.is_2d_polyline):
+            vertices = tuple(tuple(float(c) * factor for c in vertex.dxf.location) for vertex in entity.vertices)
+            closed = entity.is_closed
+        elif entity_type == "LWPOLYLINE":
+            elevation = float(entity.dxf.get("elevation", 0.0))
+            vertices = tuple((float(x) * factor, float(y) * factor, elevation * factor) for x, y in entity.get_points("xy"))
+            closed = entity.closed
+        else:
+            skip("UNSUPPORTED_ENTITY")
+            continue
+        if not all(math.isfinite(c) for vertex in vertices for c in vertex):
+            skip("NON_FINITE_COORDINATES")
+            continue
+        duplicate = len(vertices) > 1 and math.dist(vertices[0], vertices[-1]) <= INSTABILITY.closure_tolerance_m
+        if not closed and not duplicate:
+            skip("OPEN_POLYLINE")
+            continue
+        if duplicate:
+            vertices = vertices[:-1]
+        if len(vertices) < 3:
+            skip("TOO_FEW_VERTICES")
+            continue
+        geometry, repaired = _plan_geometry(vertices)
+        if geometry.is_empty or geometry.area < 0.01:
+            skip("INVALID_PLAN_POLYGON")
+            continue
+        if repaired:
+            warn("PLAN_POLYGON_REPAIRED")
+        index = len(polygons) + 1
+        polygons.append(InstabilityPolygon(
+            instability_id=f"{os.path.splitext(source_file)[0]}#{index}",
+            source_file=source_file, layer=layer, index=index, vertices=vertices,
+            z_min=min(v[2] for v in vertices), z_max=max(v[2] for v in vertices),
+            plan_area_m2=float(geometry.area), declared_bench_level=level,
+        ))
+    if not polygons:
+        warn("NO_POLYGONS")
+    return InstabilityFile(source_file, digest, declared_units, metadata["phase"], level,
+                           level_source, metadata["pattern_ids"], tuple(polygons),
+                           tuple(skipped), tuple(warnings))
