@@ -386,6 +386,13 @@ class HorizontalDeviationDefaults:
 
 
 @dataclass(frozen=True)
+class InstabilityDefaults:
+    closure_tolerance_m: float = 0.01
+    elevation_tolerance_m: float = 0.5
+    bench_level_tolerance_m: float = 1.0
+
+
+@dataclass(frozen=True)
 class BackbreakDefaults:
     """Knobs for :mod:`core.backbreak_prediction.predict_backbreak`.
 
@@ -482,5 +489,6 @@ BLAST = BlastDefaults()
 DRILL_COMPLIANCE = DrillComplianceDefaults()
 DRILL_HARDNESS = DrillHardnessDefaults()
 HORIZONTAL_DEVIATION = HorizontalDeviationDefaults()
+INSTABILITY = InstabilityDefaults()
 BACKBREAK = BackbreakDefaults()
 SIMULATION = SimulationDefaults()
