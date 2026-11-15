@@ -179,7 +179,7 @@ describe('ResultsTable columnas y filtro informativo de inestabilidades', () => 
 
     expect(screen.getByRole('columnheader', { name: 'Afectado' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'IDs' })).toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: 'Traslape vertical' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Traslape en el perfil' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'Cota declarada coincide' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'Δ Cresta' })).toBeInTheDocument();
 

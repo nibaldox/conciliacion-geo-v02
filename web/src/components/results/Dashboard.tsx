@@ -3,6 +3,7 @@ import { BenchFilter } from './BenchFilter';
 import { CompliancePlanView } from './CompliancePlanView';
 import { ResultFilters } from './ResultFilters';
 import { DesignAchievementPanel } from './DesignAchievementPanel';
+import { InstabilitySummaryPanel } from './InstabilitySummaryPanel';
 import { ProposalSummaryCard } from './ProposalSummaryCard';
 import { filterResults, type ResultFilterState } from './resultFilters.utils';
 import { useTranslation } from 'react-i18next';
@@ -753,8 +754,11 @@ export function Dashboard() {
 
   if (!results || results.length === 0) {
     return (
-      <div className="flex h-48 items-center justify-center text-sm text-text-muted">
-        {t('dashboard.empty_state')}
+      <div className="flex flex-col gap-6">
+        <InstabilitySummaryPanel />
+        <div className="flex h-48 items-center justify-center text-sm text-text-muted">
+          {t('dashboard.empty_state')}
+        </div>
       </div>
     );
   }
@@ -777,6 +781,7 @@ export function Dashboard() {
         </div>
         <span className="ml-auto text-xs tabular-nums text-text-muted">{t('dashboard.rail.count', { benches: totalBenches, sections: nSections })}</span>
       </div>
+      <InstabilitySummaryPanel />
       {filteredResults.length === 0 ? <p role="status" className="text-sm text-text-muted">{t('dashboard.filters.no_matching_results')}</p> :
         <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 pt-6 xl:grid-cols-[minmax(0,1fr)_minmax(320px,380px)] xl:grid-rows-[minmax(400px,1fr)]">
           <div data-slot="dashboard-plan" className="min-w-0 h-[60vh] min-h-[390px] xl:h-full xl:min-h-[400px]">

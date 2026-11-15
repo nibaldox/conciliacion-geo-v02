@@ -194,7 +194,7 @@ describe('Instability i18n keys (B8)', () => {
     'statusCurrent', 'statusStale', 'statusUnavailable', 'refreshRequired', 'noFiles',
     'noResults', 'notEvaluable', 'affected', 'notAffected', 'onlyAffected', 'allRows',
     'overlap', 'declaredLevelMatch', 'unsampled', 'globalZNotice', 'clippedNotice',
-    'summaryTitle', 'totalPolygons', 'affectedRows', 'evaluableRows', 'unevaluableRows',
+    'summaryTitle', 'summaryGlobalScope', 'totalPolygons', 'affectedRows', 'evaluableRows', 'unevaluableRows',
     'meanScoreAffected', 'meanScoreUnaffected', 'affectedLength', 'loading', 'working',
     'demoUnavailable', 'previewRejected', 'applyFailed', 'revisionConflict', 'busy',
     'timeout', 'tooLarge', 'unitsRequired', 'invalidFile', 'requestFailed', 'previewFirst',
@@ -207,6 +207,17 @@ describe('Instability i18n keys (B8)', () => {
   it('freezes the exact instability key set in es.json and en.json', () => {
     expect(Object.keys(esInstability).sort()).toEqual([...INSTABILITY_KEYS].sort());
     expect(Object.keys(enInstability).sort()).toEqual([...INSTABILITY_KEYS].sort());
+  });
+
+  it('labels the overlap as distance along the profile, not a vertical measurement', () => {
+    // core/instability_crossing.py measures the union of d_start..d_end along
+    // the section line; the label must not imply a vertical overlap.
+    expect(esInstability.overlap).toMatch(/perfil/i);
+    expect(enInstability.overlap).toMatch(/profile/i);
+    expect(esInstability.overlap).not.toMatch(/vertical/i);
+    expect(enInstability.overlap).not.toMatch(/vertical/i);
+    expect(esInstability.summaryGlobalScope).toBe('Resumen global de la sesión');
+    expect(enInstability.summaryGlobalScope).toBe('Session-wide summary');
   });
 
   for (const key of INSTABILITY_KEYS) {
