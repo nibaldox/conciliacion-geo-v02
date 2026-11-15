@@ -175,6 +175,9 @@ export function InstabilitySummaryPanel() {
   return (
     <SummaryPanel
       slot="instability-summary"
+      // Layout keys off this panel's own width (the app shell keeps a fixed
+      // rail beside it), not the viewport: breakpoints like md: lie at 800px.
+      className="@container"
       title={t('instability.summaryTitle')}
       actions={
         <span
@@ -199,21 +202,25 @@ export function InstabilitySummaryPanel() {
         </span>
         {showNoResults && <span className="text-text-muted">{t('instability.noResults')}</span>}
       </div>
-      <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_minmax(240px,340px)]">
-        <dl
-          data-testid="instability-summary-counts"
-          className="m-0 grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3"
-        >
-          <Metric field="n_files" label={t('instability.files')} value={formatCount(summary?.n_files, i18n.language)} />
-          <Metric field="n_instabilities" label={t('instability.totalPolygons')} value={formatCount(summary?.n_instabilities, i18n.language)} />
-          <Metric field="n_sections_crossed" label={t('dashboard.kpi.profiles_label', { defaultValue: 'Perfiles' })} value={formatCount(summary?.n_sections_crossed, i18n.language)} />
-          <Metric field="n_benches_evaluated" label={t('instability.evaluableRows')} value={formatCount(summary?.n_benches_evaluated, i18n.language)} />
-          <Metric field="n_benches_affected" label={t('instability.affectedRows')} value={formatCount(summary?.n_benches_affected, i18n.language)} />
-          <Metric field="n_unsampled" label={t('instability.unsampled')} value={formatCount(summary?.n_unsampled, i18n.language)} />
-          <Metric field="plan_area_m2_total" label={t('instability.area')} value={formatArea(summary?.plan_area_m2_total, i18n.language)} />
-          <Metric field="mean_bench_score_affected" label={t('instability.meanScoreAffected')} value={formatScore(summary?.mean_bench_score_affected)} />
-          <Metric field="mean_bench_score_unaffected" label={t('instability.meanScoreUnaffected')} value={formatScore(summary?.mean_bench_score_unaffected)} />
-        </dl>
+      {/* The chart sits beside the metrics only from 650px of panel width; below that it stacks.
+          Metrics measure their own column: 2 cells wide, 3 from 420px (side-by-side or stacked). */}
+      <div data-testid="instability-summary-layout" className="grid gap-4 @min-[650px]:grid-cols-[minmax(0,1fr)_minmax(240px,340px)]">
+        <div className="@container min-w-0">
+          <dl
+            data-testid="instability-summary-counts"
+            className="m-0 grid grid-cols-2 gap-x-4 gap-y-3 @min-[420px]:grid-cols-3"
+          >
+            <Metric field="n_files" label={t('instability.files')} value={formatCount(summary?.n_files, i18n.language)} />
+            <Metric field="n_instabilities" label={t('instability.totalPolygons')} value={formatCount(summary?.n_instabilities, i18n.language)} />
+            <Metric field="n_sections_crossed" label={t('dashboard.kpi.profiles_label', { defaultValue: 'Perfiles' })} value={formatCount(summary?.n_sections_crossed, i18n.language)} />
+            <Metric field="n_benches_evaluated" label={t('instability.evaluableRows')} value={formatCount(summary?.n_benches_evaluated, i18n.language)} />
+            <Metric field="n_benches_affected" label={t('instability.affectedRows')} value={formatCount(summary?.n_benches_affected, i18n.language)} />
+            <Metric field="n_unsampled" label={t('instability.unsampled')} value={formatCount(summary?.n_unsampled, i18n.language)} />
+            <Metric field="plan_area_m2_total" label={t('instability.area')} value={formatArea(summary?.plan_area_m2_total, i18n.language)} />
+            <Metric field="mean_bench_score_affected" label={t('instability.meanScoreAffected')} value={formatScore(summary?.mean_bench_score_affected)} />
+            <Metric field="mean_bench_score_unaffected" label={t('instability.meanScoreUnaffected')} value={formatScore(summary?.mean_bench_score_unaffected)} />
+          </dl>
+        </div>
         <div className="min-w-0">
           {chart !== null ? (
             <>
@@ -247,7 +254,7 @@ function Metric({ field, label, value }: { field: string; label: string; value: 
   return (
     <div data-metric={field} className="min-w-0">
       <dt className="text-[11px] text-text-muted">{label}</dt>
-      <dd className="m-0 text-sm font-medium tabular-nums text-text-primary">{value}</dd>
+      <dd className="m-0 break-words text-sm font-medium tabular-nums text-text-primary">{value}</dd>
     </div>
   );
 }

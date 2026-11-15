@@ -300,6 +300,28 @@ describe('InstabilitySummaryPanel', () => {
     expect(values).toEqual([10]);
     expect(values).not.toContain(0);
   });
+
+  it('sizes the layout from its own container, not viewport breakpoints (class contract)', () => {
+    // jsdom has no layout engine: this pins the class contract only. Real widths are
+    // checked in a browser (800px/480px content stacks; 650px+ puts the chart beside).
+    mocks.crossing = { data: currentResponse(), isFetching: false, isError: false };
+    render(<InstabilitySummaryPanel />);
+
+    const tokens = (el: Element) => (el.getAttribute('class') ?? '').split(/\s+/);
+    const viewportVariant = /^(sm|md|lg|xl|2xl):/;
+
+    const section = document.querySelector('[data-slot="instability-summary"]');
+    expect(section).toHaveClass('@container');
+
+    const layout = screen.getByTestId('instability-summary-layout');
+    expect(tokens(layout)).toContain('@min-[650px]:grid-cols-[minmax(0,1fr)_minmax(240px,340px)]');
+    expect(tokens(layout).some((t) => viewportVariant.test(t))).toBe(false);
+
+    const counts = screen.getByTestId('instability-summary-counts');
+    expect(counts.parentElement).toHaveClass('@container');
+    expect(tokens(counts)).toEqual(expect.arrayContaining(['grid-cols-2', '@min-[420px]:grid-cols-3']));
+    expect(tokens(counts).some((t) => viewportVariant.test(t))).toBe(false);
+  });
 });
 
 describe('Dashboard global instability summary', () => {
