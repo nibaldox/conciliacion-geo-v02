@@ -243,13 +243,23 @@ def _load_meshes(file_design, file_topo) -> None:
                 os.unlink(tmp)
 
 
+def _instability_layers() -> tuple[list, str]:
+    from ui.instability_state import get_instability_files, instability_token
+
+    return get_instability_files(), instability_token()
+
+
 def _build_or_get_3d_figure() -> None:
+    from ui.instability_traces import instability_plan_traces
+
     sections = st.session_state.get('sections') or []
     sections_key = tuple((s.name, tuple(s.origin), s.azimuth, s.length) for s in sections)
+    instability_files, instability_key = _instability_layers()
     cache_key = (
         id(st.session_state.mesh_design),
         id(st.session_state.mesh_topo),
         sections_key,
+        instability_key,
     )
 
     cached = st.session_state.get('_3d_fig')
@@ -276,6 +286,7 @@ def _build_or_get_3d_figure() -> None:
     fig = go.Figure()
     fig.add_trace(mesh_to_plotly(md, "Diseño", "royalblue", 1.0))
     fig.add_trace(mesh_to_plotly(mt, "Topografía Real", "forestgreen", 1.0))
+    fig.add_traces(instability_plan_traces(instability_files))
 
     if sections:
         bd = st.session_state.bounds_design
@@ -301,10 +312,13 @@ def _render_3d_view() -> None:
 
 
 def _build_or_get_contour_figure(config: dict) -> None:
+    from ui.instability_traces import instability_contour_traces
+
     grid_ref = config.get('grid_ref', VISUALIZATION.grid_ref)
     contour_surface = st.session_state.get('contour_surf', 'Diseño')
     contour_interval = st.session_state.get('contour_int', 15.0)
     contour_grid = st.session_state.get('contour_grid', VISUALIZATION.contour_resolution)
+    instability_files, instability_key = _instability_layers()
 
     cache_key = (
         id(st.session_state.mesh_design),
@@ -313,6 +327,7 @@ def _build_or_get_contour_figure(config: dict) -> None:
         contour_interval,
         int(contour_grid),
         contour_surface,
+        instability_key,
     )
 
     cached = st.session_state.get('_contour_fig')
@@ -356,6 +371,8 @@ def _build_or_get_contour_figure(config: dict) -> None:
             showscale=False, name='Topografía',
             hovertemplate='E: %{x:.1f}<br>N: %{y:.1f}<br>Elev: %{z:.1f}m<extra>Topo</extra>',
         ))
+
+    fig_contour.add_traces(instability_contour_traces(instability_files))
 
     if st.session_state.sections:
         draw_sections_on_figure(fig_contour, st.session_state.sections, is_3d=False)

@@ -115,7 +115,9 @@ def _error_text(exc: Exception) -> str:
 
 
 def parse_cached(cache: dict, staged: StagedUpload, units: int | None) -> tuple[InstabilityFile | None, str | None]:
-    key = (staged.sha256, staged.name, units)
+    from core.instability_import import IMPORTER_VERSION
+
+    key = (staged.sha256, staged.name, units, IMPORTER_VERSION)
     if key not in cache:
         try:
             cache[key] = (parse_instability_bytes(staged.data, staged.name, units), None)
@@ -191,7 +193,6 @@ def render_instability_upload() -> None:
         UPLOADER_LABEL, type=["dxf"], accept_multiple_files=True,
         key=f"{_UPLOADER_PREFIX}{generation}")
     staged = [stage_upload(item) for item in (uploaded or [])]
-    _show_applied_status(st, applied)
 
     cache = dict(st.session_state.get(_PARSE_CACHE_KEY) or {})
     resolved: list[ResolvedUpload] = []
@@ -219,6 +220,7 @@ def render_instability_upload() -> None:
         st.rerun()
     if apply_clicked:
         _apply(st, resolved, problems, set_instability_files)
+    _show_applied_status(st, list(get_instability_files() or []))
 
 
 def _render_upload(st, staged: StagedUpload, cache: dict) -> ResolvedUpload:

@@ -228,6 +228,25 @@ def test_parse_is_cached_by_content_across_calls(monkeypatch):
     assert calls == ["INES_F9_B2930_M33.dxf"]
 
 
+def test_importer_version_change_forces_reparse_of_same_bytes(monkeypatch):
+    calls = []
+    real_parse = upload_mod.parse_instability_bytes
+
+    def counting(data, name, units=None):
+        calls.append(name)
+        return real_parse(data, name, units)
+
+    monkeypatch.setattr(upload_mod, "parse_instability_bytes", counting)
+    cache = {}
+    staged = upload_mod.stage_upload(Upload("INES_F9_B2930_M33.dxf", rect_dxf()))
+    upload_mod.parse_cached(cache, staged, None)
+    monkeypatch.setattr(importer, "IMPORTER_VERSION", "instability-dxf.v-next")
+    upload_mod.parse_cached(cache, staged, None)
+    assert calls == ["INES_F9_B2930_M33.dxf"] * 2
+    assert len(cache) == 2
+    assert {key[0] for key in cache} == {staged.sha256}
+
+
 
 def test_stage_reads_getvalue_without_consuming_stream():
     data = rect_dxf()
@@ -552,3 +571,50 @@ def test_step1_renders_instability_after_mesh_uploaders(monkeypatch):
 
     assert [kind for kind, _ in order] == ["uploader", "uploader", "instability"]
     assert order[2] == ("instability", None)
+
+
+def _applied_caption(files):
+    polygons = sum(len(file.polygons) for file in files)
+    names = ", ".join(file.source_file for file in files)
+    return f"Aplicadas: {len(files)} archivo(s), {polygons} polígono(s) ({names})."
+
+
+def test_applied_caption_reflects_apply_in_the_same_run(state, run_ui):
+    session = _ss()
+    fake = run_ui(FakeStreamlit(session, uploads=[Upload("INES_F12_B3095_M18.dxf", rect_dxf())],
+                                clicks={_apply_key()}))
+
+    assert len(state["set"]) == 1
+    assert fake.texts("caption") == [_applied_caption(state["set"][0])]
+    assert "Sin inestabilidades aplicadas (opcional)." not in fake.texts("caption")
+
+
+def test_plain_rerun_shows_applied_files(state, run_ui):
+    previous = upload_mod.parse_instability_bytes(rect_dxf(), "INES_F9_B2930_M33.dxf")
+    state["files"] = [previous]
+
+    fake = run_ui(FakeStreamlit(_ss()))
+
+    assert fake.texts("caption") == [_applied_caption([previous])]
+
+
+def test_failed_apply_keeps_previous_applied_caption(state, run_ui):
+    previous = upload_mod.parse_instability_bytes(rect_dxf(), "INES_F9_B2930_M33.dxf")
+    state["files"] = [previous]
+    fake = run_ui(FakeStreamlit(_ss(), uploads=[Upload("INES_F12_B3095_M18.dxf", b"garbage")],
+                                clicks={_apply_key()}))
+
+    assert state["set"] == []
+    assert fake.texts("caption") == [_applied_caption([previous])]
+
+
+def test_removed_files_are_reported_as_not_applied_on_next_run(state, run_ui):
+    previous = upload_mod.parse_instability_bytes(rect_dxf(), "INES_F9_B2930_M33.dxf")
+    state["files"] = [previous]
+    session = _ss()
+    run_ui(FakeStreamlit(session, clicks={_remove_key()}))
+
+    fake = run_ui(FakeStreamlit(session))
+
+    assert state["files"] == []
+    assert fake.texts("caption") == ["Sin inestabilidades aplicadas (opcional)."]

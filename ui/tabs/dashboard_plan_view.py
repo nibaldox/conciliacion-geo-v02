@@ -15,6 +15,7 @@ import plotly.graph_objects as go
 
 from core import decimate_mesh
 from core.section_cutter import azimuth_to_direction
+from ui.instability_traces import instability_plan_traces
 
 PLAN_TITLE = "Plano de Cumplimiento — STL Topográfico Real + Cumplimiento por Perfil"
 MESH_NAME = "STL Topográfico Real"
@@ -232,7 +233,7 @@ def drape_section_profile(section, profile, *, z_offset=0.0):
 
 
 def build_plan_view_figure(mesh_topo, sections, section_status,
-                           profiles_by_name=None) -> go.Figure:
+                           profiles_by_name=None, *, instability_files=None) -> go.Figure:
     """Build the pure Plotly figure for the compliance plan view.
 
     Parameters
@@ -251,6 +252,9 @@ def build_plan_view_figure(mesh_topo, sections, section_status,
                       the historical fallback is kept for legacy callers:
                       each section is drawn as a flat 2-point line at
                       ``z_overlay`` above the mesh.
+    instability_files: Optional keyword-only list of InstabilityFile. Their
+                      polygons are drawn over the surface with the same
+                      ``z_offset``; None or empty leaves the figure unchanged.
     """
     fig = go.Figure()
     z_overlay = 0.0
@@ -263,6 +267,9 @@ def build_plan_view_figure(mesh_topo, sections, section_status,
         z_overlay = bounds['z'][1] + max(xspan, yspan, zspan) * 0.05 + 1.0
         z_offset = max(zspan * 0.001, 0.05)
         _add_surface_trace(fig, mesh_topo)
+
+    for trace in instability_plan_traces(instability_files, z_offset=z_offset):
+        fig.add_trace(trace)
 
     draped = profiles_by_name is not None
     for sec in sections:

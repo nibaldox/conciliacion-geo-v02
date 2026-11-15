@@ -1,11 +1,17 @@
 """Tests for ui.tabs.dashboard_plan_view (compliance plan view helpers)."""
 import contextlib
+import copy
+import inspect
+from pathlib import Path
+
 import numpy as np
 import plotly.graph_objects as go
 import pytest
 import trimesh
 
+from core.instability_import import import_instability_dxf
 from core.section_cutter import ProfileResult, SectionLine
+from ui.instability_traces import INSTABILITY_LEGEND_NAME
 from ui.tabs.dashboard_plan_view import (
     _face_hillshade,
     build_plan_view_figure,
@@ -1520,3 +1526,116 @@ class TestRenderPlanViewHighDetail:
         assert len(surface) == 1
         assert len(surface[0].x) == len(fallback.vertices)
         assert len(surface[0].x) != len(design.vertices)
+
+
+# ---------------------------------------------------------------------------
+# Instability layer: kw-only instability_files on build_plan_view_figure
+# ---------------------------------------------------------------------------
+
+_F9_DXF = Path(__file__).resolve().parents[1] / "data-input" / "INES_F9_B2930_M33.dxf"
+
+
+def _real_f9():
+    if not _F9_DXF.exists():
+        pytest.skip(f"Missing {_F9_DXF}")
+    return import_instability_dxf(str(_F9_DXF))
+
+
+def _instability_outlines(fig):
+    return [t for t in fig.data if t.type == "scatter3d" and t.name == INSTABILITY_LEGEND_NAME]
+
+
+def _instability_meshes(fig):
+    return [t for t in fig.data if t.type == "mesh3d" and t.name == INSTABILITY_LEGEND_NAME]
+
+
+class TestInstabilityLayer:
+    def test_signature_keeps_profiles_positional_and_files_keyword_only(self):
+        params = inspect.signature(build_plan_view_figure).parameters
+        assert params["profiles_by_name"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert params["profiles_by_name"].default is None
+        assert params["instability_files"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert params["instability_files"].default is None
+
+    def test_profiles_by_name_still_accepted_positionally(self):
+        prof_s02 = _topo_profile(distances=np.array([-2.0, 0.0, 2.0]),
+                                 elevations=np.array([1.0, 2.0, 1.5]))
+        s02 = SectionLine(name="S02", origin=np.array([0.0, 5.0]), azimuth=90.0,
+                          length=20.0, sector="Sur")
+        fig = build_plan_view_figure(_synthetic_topo(), [s02],
+                                     {"S02": {"score": 45.0, "cumple": False}},
+                                     {"S02": prof_s02})
+
+        assert [t.name for t in _profile_traces(fig)] == ["S02"]
+
+    @pytest.mark.parametrize("files", [None, []])
+    def test_absent_or_empty_instabilities_give_identical_figure(self, files):
+        base = build_plan_view_figure(_synthetic_topo(), _sections(), _status(),
+                                      profiles_by_name={})
+        fig = build_plan_view_figure(_synthetic_topo(), _sections(), _status(),
+                                     profiles_by_name={}, instability_files=files)
+
+        assert fig.to_json() == base.to_json()
+        assert not any(t.name == INSTABILITY_LEGEND_NAME for t in fig.data)
+
+    def test_real_f9_draws_one_outline_and_mesh_per_polygon_with_one_legend(self):
+        imported = _real_f9()
+        fig = build_plan_view_figure(_synthetic_topo(), _sections(), _status(),
+                                     profiles_by_name={}, instability_files=[imported])
+
+        outlines = _instability_outlines(fig)
+        meshes = _instability_meshes(fig)
+        assert len(imported.polygons) == 5
+        assert len(outlines) == 5 and len(meshes) == 5
+        assert sum(1 for t in outlines if t.showlegend) == 1
+        assert [t.name for t in fig.data if t.showlegend] == [
+            INSTABILITY_LEGEND_NAME, "Cumple", "No cumple"]
+
+    def test_instabilities_are_drawn_over_the_surface(self):
+        fig = build_plan_view_figure(_synthetic_topo(), _sections(), _status(),
+                                     profiles_by_name={}, instability_files=[_real_f9()])
+
+        names = [t.name for t in fig.data]
+        assert fig.data[0].type == "mesh3d"
+        assert names.index(INSTABILITY_LEGEND_NAME) > 0
+
+    @pytest.mark.parametrize("extent_z,offset", [(5.0, 0.05), (5000.0, 5.0)])
+    def test_z_offset_follows_surface_offset(self, extent_z, offset):
+        imported = _real_f9()
+        mesh = trimesh.creation.box(extents=[10.0, 10.0, extent_z])
+        fig = build_plan_view_figure(mesh, _sections(), _status(), profiles_by_name={},
+                                     instability_files=[imported])
+
+        all_expected = []
+        for poly, outline in zip(imported.polygons, _instability_outlines(fig)):
+            expected = [v[2] + offset for v in poly.vertices]
+            all_expected.extend(expected)
+            assert np.allclose(np.asarray(outline.z, dtype=float)[:-1], expected)
+        for mesh_trace in _instability_meshes(fig):
+            z = np.asarray(mesh_trace.z, dtype=float)
+            assert np.all(np.min(np.abs(z[:, None] - np.asarray(all_expected)[None, :]), axis=1) < 1e-9)
+
+    def test_missing_mesh_uses_default_offset(self):
+        imported = _real_f9()
+        fig = build_plan_view_figure(None, _sections(), _status(), profiles_by_name={},
+                                     instability_files=[imported])
+
+        for poly, outline in zip(imported.polygons, _instability_outlines(fig)):
+            assert np.allclose(np.asarray(outline.z, dtype=float)[:-1],
+                               [v[2] + 0.05 for v in poly.vertices])
+
+    def test_instabilities_leave_status_and_profile_traces_untouched(self):
+        profiles = {"S01": _topo_profile(), "S02": _topo_profile(
+            distances=np.array([-2.0, 0.0, 2.0]), elevations=np.array([1.0, 2.0, 1.5]))}
+        status = _status()
+        before = copy.deepcopy(status)
+        without = build_plan_view_figure(_synthetic_topo(), _sections(), status, profiles)
+        with_files = build_plan_view_figure(_synthetic_topo(), _sections(), status, profiles,
+                                            instability_files=[_real_f9()])
+
+        assert status == before
+        profile_key = [(list(t.x), list(t.y), list(t.z), t.line.color, t.hovertemplate)
+                       for t in _profile_traces(without)]
+        assert profile_key and profile_key == [
+            (list(t.x), list(t.y), list(t.z), t.line.color, t.hovertemplate)
+            for t in _profile_traces(with_files)]

@@ -35,6 +35,9 @@ DISPLAY_COLUMNS: Mapping[str, str] = {
     "effective_berm": "B. Efectiva",
     "delta_crest": "Δ Cresta",
     "delta_toe": "Δ Pata",
+    "instability_affected": "Inestab.",
+    "instability_ids": "IDs inestab.",
+    "instability_overlap_m": "Traslape (m)",
 }
 
 
