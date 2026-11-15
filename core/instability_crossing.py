@@ -74,14 +74,17 @@ def cross_sections_with_instabilities(
     if sections is None or polygons is None:
         return ()
     polygons = tuple(polygons)
+    planned = {}
     crossings = []
     for section in sections:
         segment_data = _section_segment(section)
         if segment_data is None:
             continue
         origin, direction, segment = segment_data
-        for polygon in polygons:
-            geometry = plan_geometry(polygon)
+        for index, polygon in enumerate(polygons):
+            if index not in planned:
+                planned[index] = plan_geometry(polygon)
+            geometry = planned[index]
             if geometry.is_empty:
                 continue
             pieces = []

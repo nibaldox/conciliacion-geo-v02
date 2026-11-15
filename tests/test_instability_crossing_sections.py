@@ -134,3 +134,68 @@ def test_real_dxf_polygon():
     segment = LineString([trace.origin[:2] - 200 * direction, trace.origin[:2] + 200 * direction])
     assert any(c.instability_id == shape.instability_id and c.d_start < 0 < c.d_end for c in result)
     assert sum(c.length_m for c in result) == pytest.approx(segment.intersection(geometry).length, abs=1e-6)
+
+
+def spy_plan_geometry(monkeypatch):
+    calls = []
+
+    def spy(polygon):
+        calls.append(polygon)
+        return plan_geometry(polygon)
+
+    monkeypatch.setattr("core.instability_crossing.plan_geometry", spy)
+    return calls
+
+
+def test_geometry_is_planned_once_per_polygon_per_call(monkeypatch):
+    calls = spy_plan_geometry(monkeypatch)
+    sections = [section(name=f"S{i}", origin=(10 + i, 5)) for i in range(5)]
+    polygons = [rectangle("A"), rectangle("B", x=30)]
+    result = cross_sections_with_instabilities(sections, polygons)
+    assert len(result) == 10
+    assert len(calls) == 2
+    assert all(call is polygon for call, polygon in zip(calls, polygons))
+
+
+def test_geometry_is_not_reused_across_calls(monkeypatch):
+    calls = spy_plan_geometry(monkeypatch)
+    sections = [section(name="S1"), section(name="S2", origin=(12, 5))]
+    polygons = [rectangle("A"), rectangle("B", x=30)]
+    cross_sections_with_instabilities(sections, polygons)
+    cross_sections_with_instabilities(sections, polygons)
+    assert len(calls) == 4
+
+
+def test_no_geometry_is_planned_without_valid_sections_or_polygons(monkeypatch):
+    calls = spy_plan_geometry(monkeypatch)
+    polygons = [rectangle("A"), rectangle("B", x=30)]
+    invalid = [section(name="nan", azimuth=float("nan")), section(name="short", origin=(1,)),
+               section(name="zero", length=0)]
+    assert cross_sections_with_instabilities(None, polygons) == ()
+    assert cross_sections_with_instabilities(None, None) == ()
+    assert cross_sections_with_instabilities([], polygons) == ()
+    assert cross_sections_with_instabilities(iter(()), polygons) == ()
+    assert cross_sections_with_instabilities(invalid, polygons) == ()
+    assert cross_sections_with_instabilities(invalid, []) == ()
+    assert cross_sections_with_instabilities([section()], None) == ()
+    assert cross_sections_with_instabilities([section()], []) == ()
+    assert calls == []
+
+
+def test_invalid_sections_do_not_add_repairs(monkeypatch):
+    calls = spy_plan_geometry(monkeypatch)
+    invalid = [section(name="nan", azimuth=float("nan")), section(name="zero", length=0)]
+    polygons = [rectangle("A"), rectangle("B", x=30)]
+    result = cross_sections_with_instabilities(invalid + [section()], polygons)
+    assert [(c.section, c.instability_id) for c in result] == [("S", "A"), ("S", "B")]
+    assert len(calls) == 2
+
+
+def test_generator_inputs_match_list_inputs():
+    polygons = [rectangle("A"), rectangle("B", x=30)]
+    expected = cross_sections_with_instabilities([section(name=f"S{i}", origin=(10 + i, 5)) for i in range(3)],
+                                                 polygons)
+    sections = (section(name=f"S{i}", origin=(10 + i, 5)) for i in range(3))
+    result = cross_sections_with_instabilities(sections, (polygon for polygon in polygons))
+    assert result == expected
+    assert len(result) == 6
