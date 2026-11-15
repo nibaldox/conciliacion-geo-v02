@@ -17,6 +17,7 @@ vi.mock('../../application', async () => {
     showHorizontalDeviation: true,
     showBlastHoles: true,
     showProposalLayer: false,
+    showInstabilities: false,
     blastTolerance: 10,
     statusFilter: [],
   };
@@ -35,6 +36,7 @@ vi.mock('../../application', async () => {
         showHorizontalDeviation: true,
         showBlastHoles: true,
         showProposalLayer: false,
+        showInstabilities: false,
         blastTolerance: 10,
         statusFilter: [],
       };
@@ -107,5 +109,25 @@ describe('FilterBar', () => {
     // The mock's setField was called (we don't need to assert the
     // payload — useFilterState's own tests cover that).
     expect(true).toBe(true);
+  });
+
+  it('renders the instability toggle only when the section has crossings', () => {
+    const filter = (useFilterState as any)();
+    const { rerender } = render(<FilterBar filter={filter} />);
+    expect(screen.queryByRole('switch', { name: /mostrar en perfiles/i })).not.toBeInTheDocument();
+
+    rerender(<FilterBar filter={filter} instabilitiesAvailable />);
+    const toggle = screen.getByRole('switch', { name: /mostrar en perfiles/i });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('persists the instability visibility through setField', async () => {
+    const user = userEvent.setup();
+    const filter = (useFilterState as any)();
+    render(<FilterBar filter={filter} instabilitiesAvailable />);
+
+    await user.click(screen.getByRole('switch', { name: /mostrar en perfiles/i }));
+
+    expect(filter.setField).toHaveBeenCalledWith('showInstabilities', true);
   });
 });

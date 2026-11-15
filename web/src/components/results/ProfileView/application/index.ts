@@ -10,6 +10,9 @@ export type { UseCrossLinkStateApi } from './useCrossLinkState';
 export { useProfileViewModel } from './useProfileViewModel';
 export type { UseProfileViewModelResult } from './useProfileViewModel';
 
+export { useProfileInstabilities } from './useProfileInstabilities';
+export type { UseProfileInstabilitiesResult } from './useProfileInstabilities';
+
 export { useFilteredBenches } from './useFilteredBenches';
 export { useSortedBenches } from './useSortedBenches';
 export { useComplianceStats } from './useComplianceStats';

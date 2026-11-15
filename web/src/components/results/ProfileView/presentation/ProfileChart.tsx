@@ -43,10 +43,11 @@ import { buildProposalOverlay, toProposalProfileRange, type ProposalDesignBench,
 import { type UseCrossLinkStateApi } from '../application';
 import type { SpillBench } from '../domain/mapping';
 import { STATUS_BG_VAR, STATUS_FG_VAR, STATUS_BORDER_VAR, STATUS_ICON } from '../domain/status';
+import { buildInstabilityBandShapes, buildInstabilityBandTraces } from './InstabilityProfileBands';
 import { useTheme } from '../../../../stores/theme';
 import { useSession } from '../../../../stores/session';
 import { useBlastHoles } from '../../../../api/hooks';
-import type { BlastHoleOnProfile } from '../../../../api/types';
+import type { BlastHoleOnProfile, InstabilityCrossing } from '../../../../api/types';
 import { getHorizontalDeviationColor } from '../../../../utils/horizontalDeviation';
 import { readThemeColor } from '../../../../utils/theme';
 
@@ -56,13 +57,16 @@ export interface ProfileChartProps {
   readonly crossLink: UseCrossLinkStateApi;
   /** Optional: Plotly height in px. Default 480. */
   readonly height?: number;
+  /** B12: server-projected instability bands for this exact section.
+   *  Only drawn when `filterState.showInstabilities` is on. */
+  readonly instabilityCrossings?: readonly InstabilityCrossing[];
 }
 
 type PlotPoint = { customdata?: unknown; curveNumber?: number };
 type PlotMouse = { points?: PlotPoint[] };
 type MarkerGlyph = { benchNumber: number; centerX: number; centerY: number; radius: number };
 
-export function ProfileChart({ viewModel, filterState, crossLink, height = 480 }: ProfileChartProps) {
+export function ProfileChart({ viewModel, filterState, crossLink, height = 480, instabilityCrossings }: ProfileChartProps) {
   const { t, i18n } = useTranslation();
   const { isDark } = useTheme();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -159,8 +163,9 @@ export function ProfileChart({ viewModel, filterState, crossLink, height = 480 }
         NO_CUMPLE: t('profileView.chart.trace.status.noncompliant'),
         UNKNOWN: t('profileView.chart.trace.status.unknown'),
       },
-    }, selectedBlastHoleRowId),
-    [viewModel, filterState, crossLink, isDark, blastHoles, horizontalLabels, selectedBlastHoleRowId, t],
+      instabilityBands: t('instability.title', { defaultValue: 'Inestabilidades' }),
+    }, selectedBlastHoleRowId, instabilityCrossings),
+    [viewModel, filterState, crossLink, isDark, blastHoles, horizontalLabels, selectedBlastHoleRowId, instabilityCrossings, t],
   );
 
   // ── 2. Build the layout (pure, depends on viewModel + theme) ─
@@ -181,7 +186,16 @@ export function ProfileChart({ viewModel, filterState, crossLink, height = 480 }
     if (filterState.showHorizontalDeviation && viewModel.horizontalDeviation) {
       annotations.push(...buildHorizontalDeviationSampleAnnotations(viewModel, horizontalLabels));
     }
-    const shapes = filterState.showReconciledTopo ? buildBermShapes(viewModel) : [];
+    // B12: instability underlay first (layer: below) so berms and
+    // profile traces stay on top. The band rectangle uses the server's
+    // global Z range; the axis range is intentionally NOT expanded to
+    // fit it (that would shrink the real profile) — ProfileView shows
+    // the clipped/global-Z notices instead.
+    const shapes: Partial<Plotly.Shape>[] = [];
+    if (filterState.showInstabilities && instabilityCrossings) {
+      shapes.push(...buildInstabilityBandShapes(instabilityCrossings));
+    }
+    if (filterState.showReconciledTopo) shapes.push(...buildBermShapes(viewModel));
 
     return {
       ...base,
@@ -211,7 +225,7 @@ export function ProfileChart({ viewModel, filterState, crossLink, height = 480 }
       // and onClick callbacks we attach to the Plot component,
       // not by Plotly's built-in modes.
     };
-  }, [height, viewModel, containerSize, filterState.showReconciledTopo, filterState.showHorizontalDeviation, horizontalLabels, isDark, t]);
+  }, [height, viewModel, containerSize, filterState.showReconciledTopo, filterState.showHorizontalDeviation, filterState.showInstabilities, instabilityCrossings, horizontalLabels, isDark, t]);
 
   const config = useMemo<Partial<Config>>(() => ({
     ...createPlotlyConfig(),
@@ -373,8 +387,20 @@ export function buildTraces(
   horizontalLabels: HorizontalDeviationChartLabels = DEFAULT_HORIZONTAL_DEVIATION_CHART_LABELS,
   traceLabels: ProfileChartTraceLabels = DEFAULT_PROFILE_CHART_TRACE_LABELS,
   selectedBlastHoleRowId: string | null = null,
+  instabilityCrossings?: readonly InstabilityCrossing[],
 ): Data[] {
   const traces: Data[] = [];
+
+  // 0. Instability bands (B12) — underlay, drawn first so the profile
+  //    lines, bench markers and blast holes keep hover priority. The
+  //    server already supplies the XY interval + global Z range; this
+  //    is a visual band, not a physical 3D section cut.
+  if (filterState.showInstabilities && instabilityCrossings && instabilityCrossings.length > 0) {
+    traces.push(...buildInstabilityBandTraces(
+      instabilityCrossings,
+      traceLabels.instabilityBands ?? 'Inestabilidades',
+    ));
+  }
 
   // 1. Area fill between design and topo (when showAreas)
   if (filterState.showAreas) {
@@ -960,10 +986,11 @@ export interface ProfileChartTraceLabels {
   readonly intersectionKind: string;
   readonly proposalToe?: string;
   readonly proposalFloor?: string;
+  readonly instabilityBands?: string;
   readonly statuses: Readonly<Record<Bench['status'], string>>;
 }
 
-const DEFAULT_PROFILE_CHART_TRACE_LABELS: ProfileChartTraceLabels = {
+export const DEFAULT_PROFILE_CHART_TRACE_LABELS: ProfileChartTraceLabels = {
   design: 'Diseño',
   topography: 'Topografía',
   ground: 'Terreno',
@@ -983,6 +1010,7 @@ const DEFAULT_PROFILE_CHART_TRACE_LABELS: ProfileChartTraceLabels = {
   intersectionKind: 'Intersección segmento-sección',
   proposalToe: 'Pata sólida guiada',
   proposalFloor: 'Piso local (propuesta)',
+  instabilityBands: 'Inestabilidades',
   statuses: {
     CUMPLE: 'Cumple',
     FUERA: 'Fuera',

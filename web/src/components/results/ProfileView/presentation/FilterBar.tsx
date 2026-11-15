@@ -9,6 +9,7 @@ export interface FilterBarProps {
   readonly blastDataAvailable?: boolean;
   readonly horizontalDeviationAvailable?: boolean;
   readonly proposalLayerAvailable?: boolean;
+  readonly instabilitiesAvailable?: boolean;
   readonly activeCount?: number;
 }
 
@@ -17,6 +18,7 @@ export function FilterBar({
   blastDataAvailable = false,
   horizontalDeviationAvailable = false,
   proposalLayerAvailable = false,
+  instabilitiesAvailable = false,
   activeCount,
 }: FilterBarProps) {
   const { t } = useTranslation();
@@ -84,6 +86,17 @@ export function FilterBar({
           label={t('proposal.chartLayer', { defaultValue: 'Propuesta' })}
           title={t('proposal.chartLayerHelp', {
             defaultValue: 'Marca la pata sólida guiada y el piso local (capa en validación)',
+          })}
+        />
+      )}
+
+      {instabilitiesAvailable && (
+        <FilterToggle
+          checked={state.showInstabilities}
+          onChange={(v) => setField('showInstabilities', v)}
+          label={t('instability.showProfiles', { defaultValue: 'Mostrar en perfiles' })}
+          title={t('instability.description', {
+            defaultValue: 'Capas de inestabilidades externas importadas desde DXF. Son evidencia informativa: no cambian los scores de riesgo ni el cumplimiento.',
           })}
         />
       )}
