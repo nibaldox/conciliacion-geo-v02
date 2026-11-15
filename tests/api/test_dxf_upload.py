@@ -6,10 +6,36 @@ from pathlib import Path
 
 import ezdxf
 import numpy as np
+import pytest
 
 import api.database as db
 import api.dxf_uploads as dxf_uploads
 import api.routers.meshes as meshes_router
+
+
+@pytest.fixture()
+def client(api_test_client):
+    """Local alias: root conftest's client works even when tests/api/conftest
+    is not loaded by pytest's per-directory conftest resolution."""
+    return api_test_client
+
+
+@pytest.fixture()
+def stl_bytes():
+    """Minimal STL payload for the existing-mesh regression."""
+    import io
+
+    import trimesh
+
+    vertices = np.array(
+        [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 10.0, 0.0], [5.0, 5.0, 10.0]],
+        dtype=float,
+    )
+    faces = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]], dtype=int)
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces)
+    buffer = io.BytesIO()
+    mesh.export(buffer, file_type="stl")
+    return buffer.getvalue()
 
 
 def _dxf_bytes(layer="SURFACE", x_offset=0):
