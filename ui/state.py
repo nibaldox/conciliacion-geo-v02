@@ -7,6 +7,8 @@ sprinkling magic strings and per-module key initialization.
 """
 from __future__ import annotations
 
+import copy
+
 import streamlit as st
 
 from ui.state_keys import StateKey as K
@@ -36,6 +38,11 @@ _DEFAULTS: dict[str, object] = {
     K.REF_LINE_TRACES: {},
     # Blast holes dataframe (set by ui.modulo_tronadura.upload)
     K.BLAST_DF_CLEAN: None,
+    # Slope instabilities (uploaded DXF files, bench-level crossing cache)
+    K.INSTABILITY_FILES: [],
+    K.INSTABILITY_CROSSING: None,
+    K.INSTABILITY_CROSSING_TOKEN: None,
+    K.SHOW_INSTABILITIES: True,
 }
 
 
@@ -47,13 +54,23 @@ def init_defaults() -> None:
     """
     for key, default in _DEFAULTS.items():
         if key not in st.session_state:
-            st.session_state[key] = default
+            st.session_state[key] = copy.deepcopy(default)
 
 
 def reset_all() -> None:
     """Reset session_state to defaults (used by 'Nueva sesión' button)."""
     for key, default in _DEFAULTS.items():
-        st.session_state[key] = default
+        st.session_state[key] = copy.deepcopy(default)
+
+
+def clear_instability_crossing() -> None:
+    """Drop the bench-level instability crossing result and its cache token.
+
+    Empties are ``None`` (not ``[]``): a missing crossing means "not computed",
+    never "computed with no crossings".
+    """
+    st.session_state[K.INSTABILITY_CROSSING] = None
+    st.session_state[K.INSTABILITY_CROSSING_TOKEN] = None
 
 
 # Every key holding a result derived from a mesh/section analysis. They are
@@ -88,13 +105,21 @@ def invalidate_analysis_results() -> None:
     section list changes (add/clear/recreate) so stale profiles are never
     draped over the current geometry. Keys that already hold a value are
     reset to the default empty list and derived figure caches are emptied;
-    surfaces, sections and the workflow step are left untouched.
+    the instability crossing is cleared to ``None`` while the uploaded
+    instability files are kept. Surfaces, sections and the workflow step are
+    left untouched.
     """
     for key in _ANALYSIS_RESULT_KEYS:
         if st.session_state.get(key, _MISSING) is not _MISSING:
             st.session_state[key] = []
     for key in _ANALYSIS_CACHE_KEYS:
         st.session_state[key] = {}
+    clear_instability_crossing()
 
 
-__all__ = ["init_defaults", "reset_all", "invalidate_analysis_results"]
+__all__ = [
+    "init_defaults",
+    "reset_all",
+    "invalidate_analysis_results",
+    "clear_instability_crossing",
+]
