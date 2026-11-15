@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional
 
 from api import database as db
+from core import instability_crossing, instability_import
 
 
 class InstabilityRevisionConflict(ValueError):
@@ -25,6 +26,13 @@ class InstabilityRevisionConflict(ValueError):
 class InstabilityDuplicateFile(ValueError):
     """Two files of one batch share a stem_key or a sha256."""
 
+
+class InstabilityInputInvalid(ValueError):
+    """Stored analysis inputs cannot be read as strict finite JSON."""
+
+
+INSTABILITY_INPUT_INVALID = "INSTABILITY_INPUT_INVALID"
+STORAGE_VERSION = "instability-storage.v1"
 
 _SCHEMA_STATEMENTS = (
     """
@@ -65,6 +73,7 @@ _REQUIRED_FIELDS = frozenset(
 )
 _OPTIONAL_FIELDS = frozenset({"sha256", "size_bytes", "stem_key"})
 _SEPARATORS = re.compile(r"[\\/]")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 _INSERT_SQL = (
     "INSERT INTO instability_files (id, session_id, source_file, stem_key, sha256, "
@@ -78,6 +87,16 @@ _SUMMARY_COLUMNS = (
 _FULL_COLUMNS = (
     "id, source_file, stem_key, sha256, size_bytes, raw_data, importer_version, "
     "import_options, result_json, overlay_json, uploaded_at"
+)
+_UPSERT_SNAPSHOT_SQL = (
+    "INSERT INTO instability_snapshots "
+    "(session_id, guard_fingerprint, crossing_fingerprint, payload_json, created_at) "
+    "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) "
+    "ON CONFLICT(session_id) DO UPDATE SET "
+    "guard_fingerprint = excluded.guard_fingerprint, "
+    "crossing_fingerprint = excluded.crossing_fingerprint, "
+    "payload_json = excluded.payload_json, "
+    "created_at = CURRENT_TIMESTAMP"
 )
 
 
@@ -190,14 +209,52 @@ def files_revision(session_id: str) -> str:
         return _revision_in(conn, session_id)
 
 
+def read_analysis_inputs(session_id: str) -> Optional[Dict[str, Any]]:
+    _check_session_id(session_id)
+    with _connect() as conn:
+        with _read_transaction(conn):
+            return _read_analysis_inputs_in(conn, session_id)
+
+
+def save_snapshot(
+    session_id: str,
+    *,
+    expected_guard: str,
+    crossing_fingerprint: str,
+    payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    _check_session_id(session_id)
+    _check_digest(expected_guard, "expected_guard")
+    _check_digest(crossing_fingerprint, "crossing_fingerprint")
+    payload_json = _dump(_json_map(payload, "payload"))
+    with _connect() as conn:
+        with _immediate(conn):
+            _require_session(conn, session_id)
+            current = _read_analysis_inputs_in(conn, session_id)
+            if current is None or current["guard_fingerprint"] != expected_guard:
+                raise InstabilityRevisionConflict("analysis inputs changed")
+            conn.execute(
+                _UPSERT_SNAPSHOT_SQL,
+                (session_id, expected_guard, crossing_fingerprint, payload_json),
+            )
+            saved = _snapshot_in(conn, session_id)
+            if saved is None:
+                raise sqlite3.IntegrityError("instability snapshot was not stored")
+            return saved
+
+
 def load_snapshot(session_id: str) -> Optional[Dict[str, Any]]:
     _check_session_id(session_id)
     with _connect() as conn:
-        row = conn.execute(
-            "SELECT session_id, guard_fingerprint, crossing_fingerprint, payload_json, "
-            "created_at FROM instability_snapshots WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()
+        return _snapshot_in(conn, session_id)
+
+
+def _snapshot_in(conn: sqlite3.Connection, session_id: str) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        "SELECT session_id, guard_fingerprint, crossing_fingerprint, payload_json, "
+        "created_at FROM instability_snapshots WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
     if row is None:
         return None
     return {
@@ -206,6 +263,122 @@ def load_snapshot(session_id: str) -> Optional[Dict[str, Any]]:
         "crossing_fingerprint": row["crossing_fingerprint"],
         "payload": json.loads(row["payload_json"]),
         "created_at": row["created_at"],
+    }
+
+
+def _read_analysis_inputs_in(
+    conn: sqlite3.Connection, session_id: str
+) -> Optional[Dict[str, Any]]:
+    session = conn.execute(
+        "SELECT settings_version, sections, process_status, current_section, "
+        "total_sections, completed_sections FROM sessions WHERE id = ?",
+        (session_id,),
+    ).fetchone()
+    if session is None:
+        return None
+    result_rows = conn.execute(
+        "SELECT id, data FROM results WHERE session_id = ? ORDER BY id", (session_id,)
+    ).fetchall()
+    extraction_rows = conn.execute(
+        "SELECT section_name, type, id, data FROM extraction_cache "
+        "WHERE session_id = ? ORDER BY type, section_name, id",
+        (session_id,),
+    ).fetchall()
+    mesh_rows = conn.execute(
+        "SELECT id, type, filename, length(data) AS data_length, import_options, "
+        "import_report, uploaded_at FROM meshes WHERE session_id = ? ORDER BY type, id",
+        (session_id,),
+    ).fetchall()
+    file_rows = conn.execute(
+        "SELECT id, source_file, stem_key, sha256, size_bytes, importer_version, "
+        "import_options, result_json, overlay_json, uploaded_at FROM instability_files "
+        "WHERE session_id = ? ORDER BY stem_key, id",
+        (session_id,),
+    ).fetchall()
+    files_revision = _revision_in(conn, session_id)
+
+    sections_text = session["sections"]
+    sections = _strict_json(sections_text, "sections") if sections_text else []
+    _expect_type(sections, list, "sections")
+    results = []
+    for row in result_rows:
+        where = f"results id {row['id']}"
+        entry = _strict_json(row["data"], where)
+        _expect_type(entry, dict, where)
+        results.append(entry)
+    design: Dict[str, Any] = {}
+    topo: Dict[str, Any] = {}
+    for row in extraction_rows:
+        where = f"extraction {row['type']} {row['section_name']}"
+        payload = _strict_json(row["data"], where)
+        _expect_type(payload, dict, where)
+        bucket = design if row["type"] == "design" else topo
+        bucket[row["section_name"]] = payload
+    files = []
+    for row in file_rows:
+        where = f"instability file {row['id']}"
+        import_options = _strict_json(row["import_options"], where)
+        result = _strict_json(row["result_json"], where)
+        overlay = _strict_json(row["overlay_json"], where)
+        _expect_type(import_options, dict, where)
+        _expect_type(result, dict, where)
+        _expect_type(overlay, dict, where)
+        files.append(
+            {
+                "id": row["id"],
+                "source_file": row["source_file"],
+                "stem_key": row["stem_key"],
+                "sha256": row["sha256"],
+                "size_bytes": row["size_bytes"],
+                "importer_version": row["importer_version"],
+                "import_options": import_options,
+                "result": result,
+                "overlay": overlay,
+                "uploaded_at": row["uploaded_at"],
+            }
+        )
+
+    guard = {
+        "session_id": session_id,
+        "versions": _versions(),
+        "files_revision": files_revision,
+        "sections": sections_text,
+        "settings_version": session["settings_version"],
+        "process": {
+            "status": session["process_status"],
+            "current": session["current_section"],
+            "total": session["total_sections"],
+            "completed": session["completed_sections"],
+        },
+        "results": [{"id": row["id"], "data": row["data"]} for row in result_rows],
+        "extractions": [
+            {"name": row["section_name"], "type": row["type"], "id": row["id"], "data": row["data"]}
+            for row in extraction_rows
+        ],
+        "meshes": [
+            {
+                "id": row["id"],
+                "type": row["type"],
+                "filename": row["filename"],
+                "length": row["data_length"],
+                "import_options": row["import_options"],
+                "import_report": row["import_report"],
+                "uploaded_at": row["uploaded_at"],
+            }
+            for row in mesh_rows
+        ],
+    }
+    return {
+        "session_id": session_id,
+        "process_status": session["process_status"],
+        "settings_version": session["settings_version"],
+        "sections": sections,
+        "results": results,
+        "design_extractions": design,
+        "topo_extractions": topo,
+        "files": files,
+        "files_revision": files_revision,
+        "guard_fingerprint": _guard_fingerprint(guard),
     }
 
 
@@ -222,6 +395,17 @@ def _connect() -> Iterator[sqlite3.Connection]:
 @contextmanager
 def _immediate(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+@contextmanager
+def _read_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    conn.execute("BEGIN")
     try:
         yield conn
         conn.execute("COMMIT")
@@ -428,3 +612,49 @@ def _dump(value: Any) -> str:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
+
+
+def _check_digest(value: Any, field: str) -> None:
+    if not isinstance(value, str) or _HEX64.fullmatch(value) is None:
+        raise ValueError(f"{field} must be a 64-character lowercase hex digest")
+
+
+def _input_invalid(detail: str) -> InstabilityInputInvalid:
+    return InstabilityInputInvalid(f"{INSTABILITY_INPUT_INVALID}: {detail}")
+
+
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"non-finite JSON constant {name}")
+
+
+def _finite_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite JSON number {text}")
+    return number
+
+
+def _strict_json(text: Any, where: str) -> Any:
+    if not isinstance(text, str):
+        raise _input_invalid(f"{where} is not stored as JSON text")
+    try:
+        return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+    except ValueError as exc:
+        raise _input_invalid(f"{where} is not strict finite JSON: {exc}") from None
+
+
+def _expect_type(value: Any, kind: type, where: str) -> None:
+    if not isinstance(value, kind):
+        raise _input_invalid(f"{where} must be a JSON {kind.__name__}")
+
+
+def _versions() -> Dict[str, str]:
+    return {
+        "importer": instability_import.IMPORTER_VERSION,
+        "crossing": instability_crossing.CROSSING_VERSION,
+        "storage": STORAGE_VERSION,
+    }
+
+
+def _guard_fingerprint(guard: Dict[str, Any]) -> str:
+    return hashlib.sha256(_dump(guard).encode("utf-8")).hexdigest()
