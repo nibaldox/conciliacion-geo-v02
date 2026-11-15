@@ -182,3 +182,51 @@ describe('Blast workspace i18n keys (T08)', () => {
     });
   }
 });
+
+describe('Instability i18n keys (B8)', () => {
+  // Frozen literal keys under the top-level `instability` namespace.
+  // UI writers consume these exact paths: do not rename or drop them.
+  const INSTABILITY_KEYS = [
+    'title', 'description', 'informationalNotice', 'selectFiles', 'preview', 'apply',
+    'remove', 'removeAll', 'recompute', 'units', 'benchLevel', 'unknownUnits',
+    'confirmUnits', 'noBenchLevel', 'detectedBank', 'files', 'polygons', 'area',
+    'sourceFile', 'warnings', 'skipped', 'show3d', 'showPlan', 'showProfiles',
+    'statusCurrent', 'statusStale', 'statusUnavailable', 'refreshRequired', 'noFiles',
+    'noResults', 'notEvaluable', 'affected', 'notAffected', 'onlyAffected', 'allRows',
+    'overlap', 'declaredLevelMatch', 'unsampled', 'globalZNotice', 'clippedNotice',
+    'summaryTitle', 'totalPolygons', 'affectedRows', 'evaluableRows', 'unevaluableRows',
+    'meanScoreAffected', 'meanScoreUnaffected', 'affectedLength', 'loading', 'working',
+    'demoUnavailable', 'previewRejected', 'applyFailed', 'revisionConflict', 'busy',
+    'timeout', 'tooLarge', 'unitsRequired', 'invalidFile', 'requestFailed', 'previewFirst',
+    'cancel', 'confirmRemoveAll', 'summaryNotice',
+  ];
+
+  const esInstability = (es as Record<string, unknown>).instability as Record<string, unknown>;
+  const enInstability = (en as Record<string, unknown>).instability as Record<string, unknown>;
+
+  it('freezes the exact instability key set in es.json and en.json', () => {
+    expect(Object.keys(esInstability).sort()).toEqual([...INSTABILITY_KEYS].sort());
+    expect(Object.keys(enInstability).sort()).toEqual([...INSTABILITY_KEYS].sort());
+  });
+
+  for (const key of INSTABILITY_KEYS) {
+    it(`es.json has non-empty "instability.${key}"`, () => {
+      const v = esInstability[key];
+      expect(typeof v === 'string' && v.trim().length > 0, `Missing or empty in es.json: instability.${key}`).toBe(true);
+    });
+    it(`en.json has non-empty "instability.${key}"`, () => {
+      const v = enInstability[key];
+      expect(typeof v === 'string' && v.trim().length > 0, `Missing or empty in en.json: instability.${key}`).toBe(true);
+    });
+  }
+
+  it('keeps interpolation placeholders identical in es and en', () => {
+    const placeholders = (s: string) =>
+      [...s.matchAll(/\{\{\s*(\w+)\s*\}\}/g)].map((m) => m[1]).sort();
+    for (const key of INSTABILITY_KEYS) {
+      expect(placeholders(String(enInstability[key])), `placeholders for instability.${key}`).toEqual(
+        placeholders(String(esInstability[key])),
+      );
+    }
+  });
+});
