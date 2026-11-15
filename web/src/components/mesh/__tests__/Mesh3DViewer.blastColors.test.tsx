@@ -61,6 +61,11 @@ vi.mock('../../../api/hooks', () => ({
   useHorizontalDeviationMesh: () => ({ data: undefined, isFetching: false, isError: false, refetch: vi.fn() }),
 }));
 
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityFiles: () => ({ data: null, isFetching: false, isError: false }),
+  useInstabilityOverlay: () => ({ data: null, isFetching: false, isError: false }),
+}));
+
 vi.mock('../useBlastHoles3D', () => ({
   useBlastHoles3D: () => ({ data: blastHolesData, isLoading: false, isError: false }),
 }));

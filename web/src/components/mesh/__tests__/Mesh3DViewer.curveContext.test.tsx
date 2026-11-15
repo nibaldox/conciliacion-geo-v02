@@ -62,6 +62,11 @@ vi.mock('../../../api/hooks', () => ({
   }),
 }));
 
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityFiles: () => ({ data: null, isFetching: false, isError: false }),
+  useInstabilityOverlay: () => ({ data: null, isFetching: false, isError: false }),
+}));
+
 vi.mock('../useBlastHoles3D', () => ({
   useBlastHoles3D: (enabled: boolean, sectionId: number | null, sectionGeometry: string) => {
     blastHoleHookCalls.push([enabled, sectionId, sectionGeometry]);
