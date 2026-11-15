@@ -166,20 +166,24 @@ interface SessionRequestConfig {
   headers?: unknown;
 }
 
+export const SESSION_ID_MISMATCH = 'SESSION_ID_MISMATCH';
+
 /**
- * Accept the server-issued SID only when the response belongs to the session
- * that is still current. A delayed response from a request explicitly bound to
- * an older SID must never roll the global session back; a response to the
- * current (or session-less bootstrap) request keeps the legacy behaviour of
- * adopting/rotating the server SID.
+ * Bind a response to the SID its request carried. A response whose SID differs
+ * from the request SID is rejected before its body can reach the caller or any
+ * cache. A session-less bootstrap response is still allowed to establish the
+ * global SID, and a delayed response from an older request never rolls the
+ * current global session back.
  */
-function acceptResponseSessionId(headers: unknown, config: unknown): void {
-  const sid = readHeaderValue(headers, 'x-session-id');
-  if (sid === null) return;
+function enforceResponseSessionId(headers: unknown, config: unknown): void {
+  const responseSid = readHeaderValue(headers, 'x-session-id');
   const requestHeaders = (config as SessionRequestConfig | undefined)?.headers;
   const requestSid = readHeaderValue(requestHeaders, 'X-Session-ID');
-  if (requestSid !== null && requestSid !== currentSessionId) return;
-  setSessionId(sid);
+  if (requestSid !== null && responseSid !== null && requestSid !== responseSid) {
+    throw new Error(SESSION_ID_MISMATCH);
+  }
+  if (responseSid === null) return;
+  if (requestSid === null || requestSid === currentSessionId) setSessionId(responseSid);
 }
 
 // Session middleware: preserve an explicit X-Session-ID (query/mutation
@@ -196,7 +200,7 @@ client.interceptors.request.use((config) => {
 // panel never receives binary as a successful JSON payload (V6-03).
 client.interceptors.response.use(
   async (response) => {
-    acceptResponseSessionId(response.headers, response.config);
+    enforceResponseSessionId(response.headers, response.config);
     if (!(response.data instanceof Blob)) {
       response.data = await normalizeJsonResponse(response.data);
     }
@@ -204,7 +208,7 @@ client.interceptors.response.use(
   },
   (error) => {
     // Preserve session ID even on errors, with the same stale-response guard.
-    acceptResponseSessionId(error.response?.headers, error.config);
+    enforceResponseSessionId(error.response?.headers, error.config);
     return Promise.reject(error);
   }
 );

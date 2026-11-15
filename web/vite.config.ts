@@ -47,6 +47,7 @@ export default defineConfig({
         globIgnores: ['**/vendor-plotly*.*', '**/Cesium/**'],
         additionalManifestEntries: [],
         cleanupOutdatedCaches: true,
+        importScripts: ['sw-api-cache-cleanup.js'],
         navigateFallbackDenylist: [/assets\/.*-plotly/],
         runtimeCaching: [
           {
@@ -65,15 +66,6 @@ export default defineConfig({
             options: {
               cacheName: 'plotly-js',
               expiration: { maxEntries: 5, maxAgeSeconds: 60 * 60 * 24 * 30 },
-            },
-          },
-          {
-            // API responses (stale-while-revalidate for 1 day).
-            urlPattern: /\/api\/v1\/.*/,
-            handler: 'StaleWhileRevalidate',
-            options: {
-              cacheName: 'api-cache',
-              expiration: { maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 },
             },
           },
           {

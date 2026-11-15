@@ -44,6 +44,7 @@ const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 const MULTIPART_HEADERS = { 'Content-Type': 'multipart/form-data' } as const;
 const DEMO_MUTATION_MESSAGE = 'Las inestabilidades no están disponibles en modo demo.';
 const SESSION_MESSAGE = 'No hay una sesión canónica (X-Session-ID) para operar inestabilidades.';
+export const INSTABILITY_SESSION_MISMATCH = 'INSTABILITY_SESSION_MISMATCH';
 
 interface InstabilityMutationContext {
   sessionId: string;
@@ -51,6 +52,22 @@ interface InstabilityMutationContext {
 
 function isCanonicalSessionId(sessionId: string | null): sessionId is string {
   return sessionId !== null && CANONICAL_UUID.test(sessionId);
+}
+
+/**
+ * Reject a response explicitly bound to a different SID before its body is
+ * returned or cached. A missing response header is accepted for legacy
+ * transports that do not expose headers; a present header must match exactly.
+ */
+function requireSessionBoundData<T>(
+  response: { data: T; headers?: unknown },
+  expectedSessionId: string,
+): T {
+  const responseSid = readHeader(response.headers, 'x-session-id');
+  if (typeof responseSid === 'string' && responseSid.length > 0 && responseSid !== expectedSessionId) {
+    throw new Error(INSTABILITY_SESSION_MISMATCH);
+  }
+  return response.data;
 }
 
 /** Reactive read of the client-owned SID (no session-store duplication). */
@@ -77,12 +94,11 @@ function useInstabilityQuery<T>(baseKey: readonly string[], path: string) {
     queryKey: [...baseKey, sessionId],
     queryFn: async ({ signal }) => {
       if (!isCanonicalSessionId(sessionId)) throw new Error(SESSION_MESSAGE);
-      return (
-        await client.get<T>(path, {
-          headers: { 'X-Session-ID': sessionId },
-          signal,
-        })
-      ).data;
+      const response = await client.get<T>(path, {
+        headers: { 'X-Session-ID': sessionId },
+        signal,
+      });
+      return requireSessionBoundData(response, sessionId);
     },
     enabled,
     // A 503 is a real, user-visible state; never turn it into a retry loop.
@@ -237,7 +253,7 @@ export function usePreviewInstabilityFiles() {
         .post<InstabilityPreviewResponse>('/instabilities/preview', form, {
           headers: sessionHeaders(sessionId, MULTIPART_HEADERS),
         })
-        .then((response) => response.data);
+        .then((response) => requireSessionBoundData(response, sessionId));
     },
     onMutate: (_payload, context) => beginInstabilityMutation(context),
     // Preview neither persists files nor changes any cached read model.
@@ -255,7 +271,7 @@ export function useApplyInstabilityFiles() {
         .put<InstabilityFilesResponse>('/instabilities/files', form, {
           headers: sessionHeaders(sessionId, MULTIPART_HEADERS),
         })
-        .then((response) => response.data);
+        .then((response) => requireSessionBoundData(response, sessionId));
     },
     onMutate: (_payload, context) => {
       const plan = beginInstabilityMutation(context);
@@ -281,7 +297,7 @@ export function useRemoveInstabilityFile() {
         .delete<InstabilityFilesResponse>(`/instabilities/files/${encodeURIComponent(payload.fileId)}`, {
           headers: sessionHeaders(sessionId, ifMatchHeaders(payload.expectedRevision)),
         })
-        .then((response) => response.data);
+        .then((response) => requireSessionBoundData(response, sessionId));
     },
     onMutate: (_payload, context) => {
       const plan = beginInstabilityMutation(context);
@@ -307,7 +323,7 @@ export function useClearInstabilityFiles() {
         .delete<InstabilityFilesResponse>('/instabilities/files', {
           headers: sessionHeaders(sessionId, ifMatchHeaders(payload?.expectedRevision)),
         })
-        .then((response) => response.data);
+        .then((response) => requireSessionBoundData(response, sessionId));
     },
     onMutate: (_payload, context) => {
       const plan = beginInstabilityMutation(context);
@@ -333,7 +349,7 @@ export function useRecomputeInstabilities() {
         .post<InstabilityStorageResponse>('/instabilities/recompute', undefined, {
           headers: sessionHeaders(sessionId),
         })
-        .then((response) => response.data);
+        .then((response) => requireSessionBoundData(response, sessionId));
     },
     onMutate: (_variables, context) => {
       const plan = beginInstabilityMutation(context);

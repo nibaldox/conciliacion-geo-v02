@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import client, { setSessionId } from './client';
+import client, { getSessionId, setSessionId } from './client';
 import { useSession } from '../stores/session';
 import {
   INSTABILITY_QUERY_KEYS,
@@ -242,6 +242,38 @@ describe('instability queries', () => {
     }));
   });
 
+  it('rejects a CURRENT payload whose response SID belongs to another session', async () => {
+    setSessionId(SID_B);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const get = vi.spyOn(client, 'get').mockResolvedValue({
+      data: currentResponse,
+      headers: { 'x-session-id': SID_A },
+    });
+    const { result } = renderHook(() => useInstabilityCrossing(), { wrapper: wrapper(qc) });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect((result.current.error as Error).message).toBe('INSTABILITY_SESSION_MISMATCH');
+    expect(qc.getQueryData([...INSTABILITY_QUERY_KEYS.crossing, SID_B])).toBeUndefined();
+    expect(getSessionId()).toBe(SID_B);
+    expect(get).toHaveBeenCalledWith('/instabilities/crossing', expect.objectContaining({
+      headers: { 'X-Session-ID': SID_B },
+    }));
+  });
+
+  it('accepts a payload whose response SID matches the request SID', async () => {
+    setSessionId(SID_A);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.spyOn(client, 'get').mockResolvedValue({
+      data: currentResponse,
+      headers: { 'x-session-id': SID_A },
+    });
+    const { result } = renderHook(() => useInstabilityCrossing(), { wrapper: wrapper(qc) });
+
+    await waitFor(() => expect(result.current.data).toEqual(currentResponse));
+    expect(qc.getQueryData([...INSTABILITY_QUERY_KEYS.crossing, SID_A])).toEqual(currentResponse);
+    expect(getSessionId()).toBe(SID_A);
+  });
+
   it('binds each request to the SID in its key and keeps an old response out of the new session', async () => {
     setSessionId(SID_A);
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -397,6 +429,53 @@ describe('instability uploads', () => {
     expect(qc.getQueryData([...INSTABILITY_QUERY_KEYS.crossing, SID_A])).toEqual(currentResponse);
     expect(qc.getQueryState([...INSTABILITY_QUERY_KEYS.files, SID_A])?.isInvalidated).toBe(true);
     expect(qc.getQueryState([...INSTABILITY_QUERY_KEYS.overlay, SID_A])?.isInvalidated).toBe(false);
+  });
+
+  it('rejects a recompute response from another session before publishing it as CURRENT', async () => {
+    setSessionId(SID_B);
+    const qc = new QueryClient();
+    qc.setQueryData([...INSTABILITY_QUERY_KEYS.crossing, SID_B], staleResponse);
+    const post = vi.spyOn(client, 'post').mockResolvedValue({
+      data: currentResponse,
+      headers: { 'x-session-id': SID_A },
+    });
+    const { result } = renderHook(() => useRecomputeInstabilities(), { wrapper: wrapper(qc) });
+
+    await act(async () => {
+      await expect(result.current.mutateAsync()).rejects.toThrow('INSTABILITY_SESSION_MISMATCH');
+    });
+
+    expect(post).toHaveBeenCalledWith(
+      '/instabilities/recompute',
+      undefined,
+      expect.objectContaining({ headers: { 'X-Session-ID': SID_B } }),
+    );
+    expect(qc.getQueryData([...INSTABILITY_QUERY_KEYS.crossing, SID_B])).toEqual(staleResponse);
+    expect(getSessionId()).toBe(SID_B);
+  });
+
+  it('rejects an apply response from another session without touching the other session cache', async () => {
+    setSessionId(SID_B);
+    const qc = new QueryClient();
+    qc.setQueryData([...INSTABILITY_QUERY_KEYS.files, SID_A], filesResponse);
+    qc.setQueryData([...INSTABILITY_QUERY_KEYS.files, SID_B], filesResponse);
+    vi.spyOn(client, 'put').mockResolvedValue({
+      data: { ...filesResponse, revision: REV_B },
+      headers: { 'x-session-id': SID_A },
+    });
+    const { result } = renderHook(() => useApplyInstabilityFiles(), { wrapper: wrapper(qc) });
+
+    await act(async () => {
+      await expect(result.current.mutateAsync({
+        files: files('F12.dxf'),
+        manifest: [{ units: 1, bench_level: null }],
+        expectedRevision: REV_A,
+      })).rejects.toThrow('INSTABILITY_SESSION_MISMATCH');
+    });
+
+    expect(qc.getQueryData([...INSTABILITY_QUERY_KEYS.files, SID_A])).toEqual(filesResponse);
+    expect(qc.getQueryState([...INSTABILITY_QUERY_KEYS.files, SID_A])?.isInvalidated).toBe(false);
+    expect(getSessionId()).toBe(SID_B);
   });
 
   it('rejects every mutation in demo mode or without a canonical session before any network call', async () => {

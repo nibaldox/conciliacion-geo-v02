@@ -161,12 +161,36 @@ describe('session identity', () => {
     expect(getSessionId()).toBeNull();
   });
 
-  it('injects the current SID by default and still adopts a server SID on matching requests', async () => {
+  it('rejects a response whose SID differs from the request SID and never rolls back', async () => {
     setSessionId('session-1');
     const seen: string[] = [];
     installAdapter('session-2', seen);
 
-    await client.get('/probe');
+    await expect(client.get('/probe')).rejects.toThrow('SESSION_ID_MISMATCH');
+
+    expect(seen).toEqual(['session-1']);
+    expect(getSessionId()).toBe('session-1');
+  });
+
+  it('accepts a response that echoes the request SID', async () => {
+    setSessionId('session-1');
+    const seen: string[] = [];
+    installAdapter('session-1', seen);
+
+    await expect(client.get('/probe')).resolves.toMatchObject({ data: { ok: true } });
+
+    expect(seen).toEqual(['session-1']);
+    expect(getSessionId()).toBe('session-1');
+  });
+
+  it('returns data bound to an older request without rolling the current SID back', async () => {
+    setSessionId('session-2');
+    const seen: string[] = [];
+    installAdapter('session-1', seen);
+
+    await expect(
+      client.get('/probe', { headers: { 'X-Session-ID': 'session-1' } }),
+    ).resolves.toMatchObject({ data: { ok: true } });
 
     expect(seen).toEqual(['session-1']);
     expect(getSessionId()).toBe('session-2');
@@ -183,12 +207,14 @@ describe('session identity', () => {
     expect(getSessionId()).toBe('session-9');
   });
 
-  it('preserves an explicit request SID and ignores a stale response from another session', async () => {
+  it('rejects a stale response from another session instead of returning its body', async () => {
     setSessionId('session-1');
     const seen: string[] = [];
     installAdapter('session-2', seen);
 
-    await client.get('/probe', { headers: { 'X-Session-ID': 'session-9' } });
+    await expect(
+      client.get('/probe', { headers: { 'X-Session-ID': 'session-9' } }),
+    ).rejects.toThrow('SESSION_ID_MISMATCH');
 
     expect(seen).toEqual(['session-9']);
     expect(getSessionId()).toBe('session-1');
