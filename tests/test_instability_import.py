@@ -5,9 +5,16 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import ezdxf
+import numpy as np
 import pytest
+from ezdxf.math import OCS, Vec3
+from shapely.geometry import Polygon
 
 import core.instability_import as importer
+from core.instability_crossing import build_instability_crossing
+from core.profile_compliance import compare_design_vs_asbuilt
+from core.profile_extract import BenchParams, ExtractionResult
+from core.section_cutter import SectionLine
 
 
 RECT = [(0, 0, 1), (4, 0, 2), (4, 3, 3), (0, 3, 4)]
@@ -201,3 +208,110 @@ def test_polyface_and_mesh_are_unsupported(make_dxf):
     assert len(result.skipped) == 2
     assert all(s["reason"] == "UNSUPPORTED_ENTITY" for s in result.skipped)
     assert not result.polygons
+
+
+CORNERS = [(0, 0), (4, 0), (4, 3), (0, 3)]
+
+
+@pytest.mark.parametrize('kind', ['2d', 'lw'])
+def test_planar_elevation_is_applied_to_z(make_dxf, kind):
+    def build(m):
+        if kind == '2d':
+            m.add_polyline2d(CORNERS, close=True, dxfattribs={'elevation': (0, 0, 3100)})
+        else:
+            m.add_lwpolyline(CORNERS, close=True, dxfattribs={'elevation': 3100})
+    p = importer.import_instability_dxf(str(make_dxf(build))).polygons[0]
+    assert [v[2] for v in p.vertices] == [3100] * 4
+    assert (p.z_min, p.z_max, p.plan_area_m2) == (3100, 3100, 12)
+
+
+@pytest.mark.parametrize('kind', ['2d', 'lw'])
+@pytest.mark.parametrize('extrusion', [(0.6, 0, 0.8), (0, 0.6, 0.8)])
+def test_nonstandard_normal_matches_ezdxf_wcs(make_dxf, kind, extrusion):
+    def build(m):
+        if kind == '2d':
+            m.add_polyline2d(CORNERS, close=True, dxfattribs={'elevation': (0, 0, 3100), 'extrusion': extrusion})
+        else:
+            m.add_lwpolyline(CORNERS, close=True, dxfattribs={'elevation': 3100, 'extrusion': extrusion})
+    ocs = OCS(extrusion)
+    expected = np.array([tuple(ocs.to_wcs(Vec3(x, y, 3100))) for x, y in CORNERS])
+    p = importer.import_instability_dxf(str(make_dxf(build))).polygons[0]
+    np.testing.assert_allclose(np.array(p.vertices), expected, atol=1e-9)
+
+
+def test_elevation_scales_with_units(make_dxf):
+    def build(m):
+        m.add_polyline2d([(0, 0), (4000, 0), (4000, 3000), (0, 3000)], close=True,
+                         dxfattribs={'elevation': (0, 0, 3100000)})
+    p = importer.import_instability_dxf(str(make_dxf(build, units=4))).polygons[0]
+    assert [v[2] for v in p.vertices] == pytest.approx([3100] * 4)
+    assert p.plan_area_m2 == pytest.approx(12)
+
+
+def test_bowtie_keeps_both_lobes_in_either_order(make_dxf):
+    bowtie = [(0, 0, 0), (10, 10, 0), (0, 10, 0), (10, 0, 0)]
+    for name, points in (('bow_direct.dxf', bowtie), ('bow_reversed.dxf', bowtie[::-1])):
+        def build(m, points=points):
+            m.add_polyline3d(points, close=True)
+        result = importer.import_instability_dxf(str(make_dxf(build, name=name)))
+        p = result.polygons[0]
+        assert 'PLAN_POLYGON_REPAIRED' in result.warnings
+        assert p.vertices == tuple(points)
+        assert p.plan_area_m2 == pytest.approx(50, abs=1e-9)
+        assert len(getattr(importer.plan_geometry(p), 'geoms', ())) == 2
+
+
+SLIVER = [(0, 0, 3100), (10, 10, 3100), (10, 0, 3100), (0, 0.1, 3125)]
+TOL = {"bench_height": {"neg": 1.0, "pos": 1.0}, "face_angle": {"neg": 1.0, "pos": 1.0}, "berm_width": {"min": 7.0}}
+
+
+def _bench_rows(toe, crest, a, b):
+    params = BenchParams(1, crest, a, toe, b, crest - toe, 70.0, 8.0)
+    return compare_design_vs_asbuilt(ExtractionResult('S1', 'N', [params]), ExtractionResult('S1', 'N', [params]), TOL)
+
+
+def test_discarded_sliver_does_not_extend_z_range(make_dxf):
+    def build(m):
+        m.add_polyline3d(SLIVER, close=True)
+    result = importer.import_instability_dxf(str(make_dxf(build)))
+    p = result.polygons[0]
+    assert 'PLAN_POLYGON_REPAIRED' in result.warnings
+    assert p.vertices == tuple(SLIVER)
+    assert p.plan_area_m2 == pytest.approx(49.50495, abs=1e-5)
+    assert (p.z_min, p.z_max) == (3100, 3100)
+
+
+def test_discarded_sliver_does_not_flag_bench_above_footprint(make_dxf):
+    def build(m):
+        m.add_polyline3d(SLIVER, close=True)
+    instability = importer.import_instability_dxf(str(make_dxf(build)))
+    section = SectionLine(name='S1', origin=np.array([0.0, 5.0]), azimuth=90.0, length=30.0, length_up=20.0, length_down=10.0)
+    result = build_instability_crossing([section], _bench_rows(3110, 3120, 0, 20), [instability])
+    flag, = result.bench_flags
+    assert flag.affected is False
+
+
+def test_both_significant_lobes_keep_their_elevations(make_dxf):
+    points = [(0, 0, 3100), (10, 10, 3130), (10, 0, 3120), (0, 10, 3110)]
+    def build(m):
+        m.add_polyline3d(points, close=True)
+    result = importer.import_instability_dxf(str(make_dxf(build)))
+    p = result.polygons[0]
+    assert len(getattr(importer.plan_geometry(p), 'geoms', ())) == 2
+    assert p.plan_area_m2 == pytest.approx(50, abs=1e-9)
+    assert (p.z_min, p.z_max) == (3100, 3130)
+
+
+def test_retained_footprint_without_vertices_uses_crossing_elevations():
+    square = [(0, 0, 0), (4, 0, 4), (4, 4, 8), (0, 4, 4)]
+    triangle = Polygon([(2, 0), (4, 2), (0, 2)])
+    assert importer._retained_z_range(square, triangle) == pytest.approx((2, 6))
+
+
+def test_real_f9_repaired_polygon_keeps_elevation_extremes():
+    path = Path(__file__).resolve().parents[1] / 'data-input' / 'INES_F9_B2930_M33.dxf'
+    if not path.exists():
+        pytest.skip('Real DXF not available')
+    result = importer.import_instability_dxf(str(path))
+    p = next(p for p in result.polygons if p.index == 4)
+    assert (p.z_min, p.z_max) == pytest.approx((2933.9372, 2945.0), abs=1e-4)

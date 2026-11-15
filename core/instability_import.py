@@ -9,16 +9,20 @@ import math
 from dataclasses import dataclass
 
 import ezdxf
+import numpy as np
+import shapely
+from shapely import make_valid
 from shapely.geometry import MultiPolygon, Polygon
 
 from core.config import INSTABILITY
 
-IMPORTER_VERSION = "instability-dxf.v1"
+IMPORTER_VERSION = "instability-dxf.v2"
 
 _SEPARATORS = re.compile(r"[_\-\s]+")
 _PHASE = re.compile(r"F[0-9]+", re.IGNORECASE)
 _BENCH = re.compile(r"B[0-9]{3,5}", re.IGNORECASE)
 _PATTERN = re.compile(r"M[0-9]+", re.IGNORECASE)
+_COVER_TOLERANCE_M = 1e-8
 
 
 def parse_instability_filename(name: str) -> dict:
@@ -48,6 +52,8 @@ def parse_instability_filename(name: str) -> dict:
 
 @dataclass(frozen=True)
 class InstabilityPolygon:
+    """z_min y z_max cubren solo las cotas de la huella retenida para evaluar bancos; no describen una superficie interpolada."""
+
     instability_id: str
     source_file: str
     layer: str
@@ -73,19 +79,62 @@ class InstabilityFile:
     warnings: tuple[str, ...]
 
 
+def _polygon_parts(geometry):
+    if isinstance(geometry, Polygon):
+        yield geometry
+    for part in getattr(geometry, "geoms", ()):
+        yield from _polygon_parts(part)
+
+
 def _plan_geometry(vertices: tuple[tuple[float, float, float], ...]) -> tuple[Polygon | MultiPolygon, bool]:
     geometry = Polygon([(x, y) for x, y, _ in vertices])
     repaired = not geometry.is_valid
     if repaired:
-        geometry = geometry.buffer(0)
-        parts = [geometry] if isinstance(geometry, Polygon) else list(getattr(geometry, "geoms", ()))
-        parts = [part for part in parts if isinstance(part, Polygon) and part.area >= 0.01]
+        parts = [part for part in _polygon_parts(make_valid(geometry)) if part.area >= 0.01]
         geometry = parts[0] if len(parts) == 1 else MultiPolygon(parts)
     return geometry, repaired
 
 
 def plan_geometry(polygon: InstabilityPolygon) -> Polygon | MultiPolygon:
     return _plan_geometry(polygon.vertices)[0]
+
+
+def _crossing_elevations(part: Polygon, xy: np.ndarray, z: np.ndarray) -> list[float]:
+    starts = xy
+    ends = np.roll(xy, -1, axis=0)
+    direction = ends - starts
+    length_sq = np.einsum("ij,ij->i", direction, direction)
+    usable = length_sq > 0
+    safe_length = np.where(usable, length_sq, 1.0)
+    z_start = z
+    z_end = np.roll(z, -1)
+    values: list[float] = []
+    for ring in (part.exterior, *part.interiors):
+        points = np.asarray(ring.coords, dtype=float)[:, :2]
+        relative = points[:, None, :] - starts[None, :, :]
+        t = np.clip(np.einsum("mnk,nk->mn", relative, direction) / safe_length, 0.0, 1.0)
+        closest = starts[None, :, :] + t[:, :, None] * direction[None, :, :]
+        distance = np.linalg.norm(points[:, None, :] - closest, axis=2)
+        on_edge = (distance <= _COVER_TOLERANCE_M) & usable[None, :]
+        elevation = z_start[None, :] + t * (z_end - z_start)[None, :]
+        values.extend(elevation[on_edge].tolist())
+    return values
+
+
+def _retained_z_range(vertices: tuple[tuple[float, float, float], ...], geometry) -> tuple[float, float]:
+    xy = np.asarray([(x, y) for x, y, _ in vertices], dtype=float)
+    z = np.asarray([v[2] for v in vertices], dtype=float)
+    points = shapely.points(xy)
+    values: list[float] = []
+    for part in _polygon_parts(geometry):
+        covered = shapely.distance(part, points) <= _COVER_TOLERANCE_M
+        if covered.any():
+            values.extend(z[covered].tolist())
+        else:
+            values.extend(_crossing_elevations(part, xy, z))
+    if not values:
+        values = z.tolist()
+    return min(values), max(values)
 
 
 def import_instability_dxf(filepath: str, *, source_name: str | None = None, bench_level: float | None = None, units: int | None = None) -> InstabilityFile:
@@ -139,11 +188,10 @@ def import_instability_dxf(filepath: str, *, source_name: str | None = None, ben
             warn(reason)
 
         if entity_type == "POLYLINE" and (entity.is_3d_polyline or entity.is_2d_polyline):
-            vertices = tuple(tuple(float(c) * factor for c in vertex.dxf.location) for vertex in entity.vertices)
+            vertices = tuple((float(p.x) * factor, float(p.y) * factor, float(p.z) * factor) for p in entity.points_in_wcs())
             closed = entity.is_closed
         elif entity_type == "LWPOLYLINE":
-            elevation = float(entity.dxf.get("elevation", 0.0))
-            vertices = tuple((float(x) * factor, float(y) * factor, elevation * factor) for x, y in entity.get_points("xy"))
+            vertices = tuple((float(p.x) * factor, float(p.y) * factor, float(p.z) * factor) for p in entity.vertices_in_wcs())
             closed = entity.closed
         else:
             skip("UNSUPPORTED_ENTITY")
@@ -167,10 +215,11 @@ def import_instability_dxf(filepath: str, *, source_name: str | None = None, ben
         if repaired:
             warn("PLAN_POLYGON_REPAIRED")
         index = len(polygons) + 1
+        z_min, z_max = _retained_z_range(vertices, geometry)
         polygons.append(InstabilityPolygon(
             instability_id=f"{os.path.splitext(source_file)[0]}#{index}",
             source_file=source_file, layer=layer, index=index, vertices=vertices,
-            z_min=min(v[2] for v in vertices), z_max=max(v[2] for v in vertices),
+            z_min=z_min, z_max=z_max,
             plan_area_m2=float(geometry.area), declared_bench_level=level,
         ))
     if not polygons:

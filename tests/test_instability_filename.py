@@ -88,7 +88,7 @@ def test_none_returns_empty_result_without_raising():
 
 
 def test_importer_version_value():
-    assert IMPORTER_VERSION == "instability-dxf.v1"
+    assert IMPORTER_VERSION == "instability-dxf.v2"
 
 
 def test_returned_dict_has_exactly_three_keys():
