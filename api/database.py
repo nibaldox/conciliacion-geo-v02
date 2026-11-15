@@ -259,6 +259,9 @@ def init_db():
         conn.execute("ALTER TABLE meshes ADD COLUMN import_report TEXT")
     _ensure_settings_version_column(conn)
     _ensure_horizontal_deviation_results_table(conn)
+    from api.instability_db import ensure_instability_schema
+
+    ensure_instability_schema(conn)
     conn.commit()
     conn.close()
 
@@ -901,12 +904,12 @@ def get_results(session_id: str, section: Optional[str] = None) -> List[Dict]:
     conn = get_connection()
     if section:
         rows = conn.execute(
-            "SELECT data FROM results WHERE session_id = ? AND section_name = ?",
+            "SELECT data FROM results WHERE session_id = ? AND section_name = ? ORDER BY id",
             (session_id, section),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT data FROM results WHERE session_id = ?", (session_id,)
+            "SELECT data FROM results WHERE session_id = ? ORDER BY id", (session_id,)
         ).fetchall()
     conn.close()
     return [json.loads(r["data"]) for r in rows]
