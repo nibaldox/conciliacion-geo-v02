@@ -207,6 +207,18 @@ describe('session identity', () => {
     expect(getSessionId()).toBe('session-9');
   });
 
+  it('does not let a session-less response replace an SID established meanwhile', async () => {
+    setSessionId(null);
+    client.defaults.adapter = async (config) => {
+      setSessionId('session-1');
+      return { data: { ok: true }, status: 200, statusText: 'OK', headers: { 'x-session-id': 'session-2' }, config };
+    };
+
+    await client.get('/bootstrap');
+
+    expect(getSessionId()).toBe('session-1');
+  });
+
   it('rejects a stale response from another session instead of returning its body', async () => {
     setSessionId('session-1');
     const seen: string[] = [];

@@ -48,7 +48,7 @@ export default defineConfig({
         additionalManifestEntries: [],
         cleanupOutdatedCaches: true,
         importScripts: ['sw-api-cache-cleanup.js'],
-        navigateFallbackDenylist: [/assets\/.*-plotly/],
+        navigateFallbackDenylist: [/assets\/.*-plotly/, /\/api\//],
         runtimeCaching: [
           {
             // Demo data + small static assets: cache-first

@@ -18,7 +18,17 @@ export function getSessionId(): string | null {
 export function setSessionId(sessionId: string | null): void {
   if (currentSessionId === sessionId) return;
   currentSessionId = sessionId;
+  persistSessionId(sessionId);
   for (const listener of [...sessionIdListeners]) listener();
+}
+
+function persistSessionId(sessionId: string | null): void {
+  try {
+    if (sessionId === null) localStorage.removeItem('conciliacion.sessionId');
+    else localStorage.setItem('conciliacion.sessionId', sessionId);
+  } catch {
+    return;
+  }
 }
 
 /** Narrow, React-free subscription used by session-aware query hooks. */
@@ -183,7 +193,7 @@ function enforceResponseSessionId(headers: unknown, config: unknown): void {
     throw new Error(SESSION_ID_MISMATCH);
   }
   if (responseSid === null) return;
-  if (requestSid === null || requestSid === currentSessionId) setSessionId(responseSid);
+  if (requestSid === null && currentSessionId === null) setSessionId(responseSid);
 }
 
 // Session middleware: preserve an explicit X-Session-ID (query/mutation

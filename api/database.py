@@ -2,7 +2,6 @@ import sqlite3
 import json
 import uuid
 import zlib
-import functools
 import tempfile
 import os
 import threading
@@ -12,8 +11,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 
+import numpy as np
 import trimesh
 from core import load_mesh
+from core.config import DEPLOY
+from api.byte_cache import ByteBudget, ByteLruCache, trimesh_nbytes
 
 _DATA_DIR = Path(
     os.environ.get(
@@ -27,7 +29,7 @@ DB_PATH = _DATA_DIR / "conciliacion.db"
 def get_connection() -> sqlite3.Connection:
     """Get a connection to the SQLite database."""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(DB_PATH), timeout=DEPLOY.sqlite_busy_timeout_s)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -207,6 +209,16 @@ def init_db():
             import_report TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS mesh_arrays (
+            mesh_id TEXT PRIMARY KEY REFERENCES meshes(id) ON DELETE CASCADE,
+            format INTEGER NOT NULL,
+            n_vertices INTEGER NOT NULL,
+            n_faces INTEGER NOT NULL,
+            vertices BLOB NOT NULL,
+            faces BLOB NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE TABLE IF NOT EXISTS results (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
@@ -350,15 +362,67 @@ def session_exists(session_id: str) -> bool:
         conn.close()
 
 
-def cleanup_old_sessions(max_age_hours: int = 24):
-    """Delete sessions older than max_age_hours."""
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
-    # Use same format as SQLite CURRENT_TIMESTAMP: 'YYYY-MM-DD HH:MM:SS'
-    cutoff_str = cutoff.strftime("%Y-%m-%d %H:%M:%S")
+def touch_session(session_id: str) -> None:
     conn = get_connection()
-    conn.execute("DELETE FROM sessions WHERE created_at < ?", (cutoff_str,))
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("UPDATE sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", (session_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def cleanup_old_sessions(max_age_days: int | None = None) -> int:
+    from core import config
+
+    days = config.DEPLOY.session_ttl_days if max_age_days is None else max_age_days
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    empty_cutoff = (now - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        predicate = """
+            COALESCE(updated_at, created_at) < ?
+               OR (COALESCE(updated_at, created_at) < ?
+                   AND (sections IS NULL OR sections IN ('', '[]'))
+                   AND (settings IS NULL OR settings IN ('', '{}'))
+                   AND NOT EXISTS (SELECT 1 FROM meshes WHERE session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM results WHERE session_id = sessions.id))
+        """
+        conn.execute(
+            f"DELETE FROM ai_conversations WHERE session_id IN (SELECT id FROM sessions WHERE {predicate})",
+            (cutoff, empty_cutoff),
+        )
+        cursor = conn.execute(f"DELETE FROM sessions WHERE {predicate}", (cutoff, empty_cutoff))
+        conn.commit()
+        return cursor.rowcount
+    finally:
+        conn.close()
+
+
+def list_recent_sessions(limit: int) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute("""
+            SELECT s.id AS session_id, s.created_at,
+                   COALESCE(s.updated_at, s.created_at) AS last_used_at,
+                   (SELECT filename FROM meshes m WHERE m.session_id = s.id AND m.type = 'design'
+                    ORDER BY m.uploaded_at DESC, m.rowid DESC LIMIT 1) AS design_filename,
+                   (SELECT filename FROM meshes m WHERE m.session_id = s.id AND m.type = 'topo'
+                    ORDER BY m.uploaded_at DESC, m.rowid DESC LIMIT 1) AS topo_filename,
+                   CASE WHEN json_valid(s.sections) THEN
+                       CASE WHEN json_type(s.sections) = 'array' THEN json_array_length(s.sections) ELSE 0 END
+                   ELSE 0 END AS n_sections,
+                   (SELECT count(*) FROM results r WHERE r.session_id = s.id) AS n_results,
+                   s.process_status
+            FROM sessions s
+            WHERE EXISTS (SELECT 1 FROM meshes m WHERE m.session_id = s.id)
+            ORDER BY COALESCE(s.updated_at, s.created_at) DESC, s.id
+            LIMIT ?
+        """, (limit,)).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
 
 
 # --- Horizontal deviation (3D heatmap) results ---
@@ -479,6 +543,48 @@ def _horizontal_deviation_from_row(row: sqlite3.Row) -> Dict[str, Any]:
 
 
 _MESH_BLOB_CHUNK_BYTES = 1024 * 1024
+MESH_ARRAYS_FORMAT = 1
+
+
+def save_mesh_arrays(mesh_id: str, mesh: trimesh.Trimesh) -> None:
+    vertices = np.ascontiguousarray(mesh.vertices, dtype='<f8')
+    faces = np.ascontiguousarray(mesh.faces, dtype='<i8')
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "INSERT OR REPLACE INTO mesh_arrays (mesh_id, format, n_vertices, n_faces, vertices, faces) VALUES (?, ?, ?, ?, zeroblob(?), zeroblob(?))",
+            (mesh_id, MESH_ARRAYS_FORMAT, len(vertices), len(faces), vertices.nbytes, faces.nbytes),
+        )
+        for column, array in (("vertices", vertices), ("faces", faces)):
+            data = memoryview(array).cast('B')
+            with conn.blobopen('mesh_arrays', column, cur.lastrowid) as blob:
+                for start in range(0, len(data), _MESH_BLOB_CHUNK_BYTES):
+                    blob.write(data[start:start + _MESH_BLOB_CHUNK_BYTES])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_mesh_arrays(mesh_id: str) -> Optional[trimesh.Trimesh]:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT rowid, format, n_vertices, n_faces, length(vertices) AS vl, length(faces) AS fl FROM mesh_arrays WHERE mesh_id = ?", (mesh_id,)
+        ).fetchone()
+        if (row is None or row['format'] != MESH_ARRAYS_FORMAT
+                or row['n_vertices'] < 0 or row['n_faces'] < 0
+                or row['vl'] != row['n_vertices'] * 24 or row['fl'] != row['n_faces'] * 24):
+            return None
+        vertices = np.empty((row['n_vertices'], 3), dtype='<f8')
+        faces = np.empty((row['n_faces'], 3), dtype='<i8')
+        for column, array in (("vertices", vertices), ("faces", faces)):
+            data = memoryview(array).cast('B')
+            with conn.blobopen('mesh_arrays', column, row['rowid'], readonly=True) as blob:
+                for start in range(0, len(data), _MESH_BLOB_CHUNK_BYTES):
+                    data[start:start + _MESH_BLOB_CHUNK_BYTES] = blob.read(min(_MESH_BLOB_CHUNK_BYTES, len(data) - start))
+        return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    finally:
+        conn.close()
 
 
 def save_mesh(
@@ -604,9 +710,16 @@ def get_mesh_by_id(mesh_id: str) -> Optional[Dict[str, Any]]:
     }
 
 
-@functools.lru_cache(maxsize=4)
+@ByteLruCache(ByteBudget(DEPLOY.trimesh_cache_mb * _MIB), name="trimesh", sizer=trimesh_nbytes)
 def get_trimesh_by_id(mesh_id: str) -> trimesh.Trimesh:
-    """Get trimesh by its ID, cached in memory (max 4 meshes ~ 4x196 MB)."""
+    """Get a mesh by ID, cached under a dedicated byte budget."""
+    mesh = load_mesh_arrays(mesh_id)
+    if mesh is not None:
+        from core import config
+        from core.section_index import get_face_grid_index
+        if len(mesh.faces) >= config.SECTION_INDEX.min_faces:
+            get_face_grid_index(mesh)
+        return mesh
     conn = get_connection()
     row = conn.execute(
         "SELECT filename, data, import_options FROM meshes WHERE id = ?", (mesh_id,)
@@ -629,6 +742,10 @@ def get_trimesh_by_id(mesh_id: str) -> trimesh.Trimesh:
             mesh, _ = import_dxf_surface(tmp, layers=options.get("layers"), units=options.get("units"))
         else:
             mesh = load_mesh(tmp)
+        from core import config
+        from core.section_index import get_face_grid_index
+        if len(mesh.faces) >= config.SECTION_INDEX.min_faces:
+            get_face_grid_index(mesh)
         # Force evaluation to cache in-memory
         _ = mesh.vertices
         _ = mesh.faces

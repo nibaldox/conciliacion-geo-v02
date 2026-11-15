@@ -1,6 +1,8 @@
 """Centralized configuration defaults for the geotechnical pipeline."""
 
 import math
+import logging
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import os
 from dataclasses import dataclass, field
 from typing import Dict, Optional
@@ -55,6 +57,27 @@ def _env_max_upload_mb(name: str, default: int = 500, ceiling: int = 10240) -> i
     return value
 
 
+_DEFAULT_REPORT_TIMEZONE = "America/Santiago"
+
+
+def _report_timezone_name() -> str:
+    name = os.environ.get("CONCILIACION_TIMEZONE", _DEFAULT_REPORT_TIMEZONE)
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        logging.getLogger(__name__).warning("Invalid report timezone %r; using %s", name, _DEFAULT_REPORT_TIMEZONE)
+        return _DEFAULT_REPORT_TIMEZONE
+    return name
+
+
+def report_tz() -> ZoneInfo:
+    try:
+        return ZoneInfo(DEPLOY.report_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        logging.getLogger(__name__).warning("Invalid report timezone %r; using %s", DEPLOY.report_timezone, _DEFAULT_REPORT_TIMEZONE)
+        return ZoneInfo(_DEFAULT_REPORT_TIMEZONE)
+
+
 @dataclass(frozen=True)
 class Tolerances:
     """Default tolerances for compliance evaluation."""
@@ -104,6 +127,7 @@ class DetectionDefaults:
 @dataclass(frozen=True)
 class PipelineDefaults:
     """Defaults for the processing pipeline."""
+    process_status_min_interval_s: float = 0.5
     section_length: float = 200.0     # meters
     section_spacing: float = 20.0     # meters (for auto-generation)
     target_faces_visual: int = 30000  # target faces for mesh decimation
@@ -135,6 +159,10 @@ class DeployDefaults:
     (Supabase, R2, auth) default to False so enabling them requires
     an explicit decision.
     """
+    report_timezone: str = field(default_factory=_report_timezone_name)
+    session_ttl_days: int = field(default_factory=lambda: _env_int("CONCILIACION_SESSION_TTL_DAYS", 30) if _env_int("CONCILIACION_SESSION_TTL_DAYS", 30) > 0 else 30)
+    session_list_enabled: bool = field(default_factory=lambda: _env_bool("CONCILIACION_SESSION_LIST_ENABLED", False))
+
     # Logging
     log_level: str = field(default_factory=lambda: os.environ.get("CONCILIACION_LOG_LEVEL", "INFO"))
     log_format: str = field(default_factory=lambda: os.environ.get("CONCILIACION_LOG_FORMAT", "plain"))
@@ -153,7 +181,12 @@ class DeployDefaults:
 
     # Runtime
     workers: int = field(default_factory=lambda: _env_int("CONCILIACION_WORKERS", 1))
+    trimesh_cache_mb: int = field(default_factory=lambda: _env_int("CONCILIACION_TRIMESH_CACHE_MB", 2048) if _env_int("CONCILIACION_TRIMESH_CACHE_MB", 2048) > 0 else 2048)
+    upload_parse_concurrency: int = field(default_factory=lambda: _env_int("CONCILIACION_UPLOAD_PARSE_CONCURRENCY", 2) if _env_int("CONCILIACION_UPLOAD_PARSE_CONCURRENCY", 2) > 0 else 2)
+    process_threads: int = field(default_factory=lambda: _env_int("CONCILIACION_PROCESS_THREADS", 4) if _env_int("CONCILIACION_PROCESS_THREADS", 4) > 0 else 4)
+    process_concurrency: int = field(default_factory=lambda: _env_int("CONCILIACION_PROCESS_CONCURRENCY", 2) if _env_int("CONCILIACION_PROCESS_CONCURRENCY", 2) > 0 else 2)
     data_dir: str = field(default_factory=lambda: os.environ.get("CONCILIACION_DATA_DIR", ""))
+    sqlite_busy_timeout_s: float = 30.0
 
 
 def _env_free_ratio(name: str, default: float) -> float:
@@ -492,3 +525,13 @@ HORIZONTAL_DEVIATION = HorizontalDeviationDefaults()
 INSTABILITY = InstabilityDefaults()
 BACKBREAK = BackbreakDefaults()
 SIMULATION = SimulationDefaults()
+
+
+@dataclass(frozen=True)
+class SectionIndexDefaults:
+    cell_size_m: float = 5.0
+    min_faces: int = 50_000
+    pad_m: float = 1.0
+
+
+SECTION_INDEX = SectionIndexDefaults()
