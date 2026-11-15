@@ -47,6 +47,10 @@ vi.mock('../../../api/hooks', () => ({
   useResults: () => ({ data: fakeResults, isLoading: false, error: null }),
 }));
 
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityCrossing: () => ({ data: null, isFetching: false, isError: false }),
+}));
+
 beforeEach(() => {
   useSession.setState({ filters: { sector: [], section: [], level: [], bench: [] } });
 });
