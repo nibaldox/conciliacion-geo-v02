@@ -37,6 +37,9 @@ const UNIT_OPTIONS = [
 
 const UNIT_VALUES = new Set(UNIT_OPTIONS.map((option) => Number(option.value)));
 
+// sha256 hex digest, the format of the server's files revision (api/instability_db.py).
+const REVISION_DIGEST = /^[0-9a-f]{64}$/;
+
 interface LocalFile {
   id: string;
   file: File;
@@ -151,7 +154,18 @@ export function InstabilityUploader() {
   const currentSignature = useMemo(() => signatureOf(localFiles), [localFiles]);
   const savedFiles = filesQuery.data?.files ?? [];
   const hasSavedFiles = savedFiles.length > 0;
+  // The bank revision is usable only when it is a known digest from a settled, non-failed
+  // query. Otherwise preview and apply stay disabled; no revision is invented.
   const filesRevision = filesQuery.data?.revision;
+  const bankRevision =
+    !filesQuery.isFetching &&
+    !filesQuery.isError &&
+    typeof filesRevision === 'string' &&
+    REVISION_DIGEST.test(filesRevision)
+      ? filesRevision
+      : null;
+  const revisionState: 'ready' | 'loading' | 'error' =
+    bankRevision !== null ? 'ready' : filesQuery.isError && !filesQuery.isFetching ? 'error' : 'loading';
 
   const invalidatePreview = () => {
     generationRef.current += 1;
@@ -246,7 +260,8 @@ export function InstabilityUploader() {
   };
 
   const handlePreview = () => {
-    if (demoMode || localFiles.length === 0) return;
+    const revision = bankRevision;
+    if (demoMode || localFiles.length === 0 || revision === null) return;
     invalidatePreview();
     setApplyError(null);
     setFileError(null);
@@ -261,7 +276,7 @@ export function InstabilityUploader() {
           if (generationRef.current !== token) return;
           setPreview(data);
           setPreviewSignature(signature);
-          setPreviewRevision(filesRevision ?? null);
+          setPreviewRevision(revision);
         },
         onError: (error) => {
           if (generationRef.current !== token) return;
@@ -280,10 +295,11 @@ export function InstabilityUploader() {
     preview.can_apply &&
     localFiles.length > 0 &&
     previewRevision !== null &&
-    filesRevision === previewRevision;
+    bankRevision !== null &&
+    bankRevision === previewRevision;
 
   const handleApply = () => {
-    if (!canApply || previewRevision === null) return;
+    if (!canApply || previewRevision === null || bankRevision !== previewRevision) return;
     setApplyError(null);
     setFileError(null);
     applyMutation.mutate(
@@ -346,7 +362,7 @@ export function InstabilityUploader() {
     recomputeMutation.isPending;
 
   const controlsDisabled = demoMode || applyMutation.isPending;
-  const previewDisabled = demoMode || localFiles.length === 0 || mutationBusy;
+  const previewDisabled = demoMode || localFiles.length === 0 || mutationBusy || bankRevision === null;
   const applyDisabled = demoMode || !canApply || mutationBusy;
   const recomputeDisabled = demoMode || !hasSavedFiles || mutationBusy;
 
@@ -441,7 +457,7 @@ export function InstabilityUploader() {
                       disabled={controlsDisabled}
                       className={PROJECT_INPUT_CLASS}
                     >
-                      <option value="">{t('dxf.choose_units')}</option>
+                      <option value="">{t('step1.dxf.choose_units')}</option>
                       {UNIT_OPTIONS.map((option) => (
                         <option key={option.value} value={option.value}>
                           {t(option.labelKey)}
@@ -549,6 +565,16 @@ export function InstabilityUploader() {
       )}
 
       <div className="space-y-1">
+        {localFiles.length > 0 && revisionState !== 'ready' && (
+          <p
+            role="status"
+            data-testid="instability-revision-state"
+            data-state={revisionState}
+            className="text-[11px] text-text-muted"
+          >
+            {revisionState === 'error' ? t('instability.requestFailed') : t('instability.loading')}
+          </p>
+        )}
         <Button
           variant="secondary"
           size="sm"

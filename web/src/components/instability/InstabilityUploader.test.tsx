@@ -21,6 +21,8 @@ const FILE_B = '22222222-2222-4222-8222-222222222222';
 const state = vi.hoisted(() => ({
   filesData: null as unknown,
   filesLoading: false,
+  filesFetching: false,
+  filesError: false,
   crossingData: null as unknown,
   crossingLoading: false,
   previewMutate: vi.fn(),
@@ -34,7 +36,12 @@ vi.mock('../../api/instabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api/instabilities')>();
   return {
     ...actual,
-    useInstabilityFiles: () => ({ data: state.filesData, isLoading: state.filesLoading }),
+    useInstabilityFiles: () => ({
+      data: state.filesData,
+      isLoading: state.filesLoading,
+      isFetching: state.filesFetching,
+      isError: state.filesError,
+    }),
     useInstabilityCrossing: () => ({ data: state.crossingData, isLoading: state.crossingLoading }),
     usePreviewInstabilityFiles: () => ({ mutate: state.previewMutate, isPending: false }),
     useApplyInstabilityFiles: () => ({ mutate: state.applyMutate, isPending: false }),
@@ -47,12 +54,16 @@ vi.mock('../../api/instabilities', async (importOriginal) => {
 const i18n = createInstance();
 void i18n.init({ lng: 'es', resources: { es: { translation: es } }, initAsync: false });
 
-function renderUploader() {
-  return render(
+function uploaderTree() {
+  return (
     <I18nextProvider i18n={i18n}>
       <InstabilityUploader />
-    </I18nextProvider>,
+    </I18nextProvider>
   );
+}
+
+function renderUploader() {
+  return render(uploaderTree());
 }
 
 async function uploadFiles(names: string[]) {
@@ -147,6 +158,8 @@ function callbacksAt(mock: ReturnType<typeof vi.fn>, index = 0) {
 beforeEach(() => {
   state.filesData = null;
   state.filesLoading = false;
+  state.filesFetching = false;
+  state.filesError = false;
   state.crossingData = null;
   state.crossingLoading = false;
   state.previewMutate.mockReset();
@@ -174,6 +187,16 @@ describe('InstabilityUploader — carga múltiple y unidades', () => {
     expect(screen.getByLabelText('Unidades DXF — F9.dxf')).toHaveValue('');
     expect(screen.getByLabelText('Cota de banco — F12.dxf')).toHaveValue(null);
     expect(screen.getByTestId('instability-uploader')).toHaveTextContent('Archivos: 2 / 16');
+  });
+
+  it('muestra la opción vacía de unidades con texto traducido y sin clave cruda', async () => {
+    renderUploader();
+    await uploadFiles(['F12.dxf']);
+
+    const select = screen.getByLabelText('Unidades DXF — F12.dxf') as HTMLSelectElement;
+    const placeholder = select.querySelector('option[value=""]');
+    expect(placeholder?.textContent).toBe('Seleccione las unidades');
+    expect(select.textContent).not.toMatch(/dxf\.choose_units/);
   });
 
   it('limita el lote a 16 archivos DXF y rechaza los que no son DXF', async () => {
@@ -262,6 +285,7 @@ describe('InstabilityUploader — carga múltiple y unidades', () => {
 
   it('ignora una respuesta de preview vieja cuando cambian los archivos u opciones', async () => {
     const user = userEvent.setup();
+    state.filesData = filesResponse([]);
     renderUploader();
     await uploadFiles(['F12.dxf']);
     await user.click(screen.getByRole('button', { name: 'Previsualizar' }));
@@ -279,6 +303,7 @@ describe('InstabilityUploader — carga múltiple y unidades', () => {
 
   it('mapea errores técnicos a claves traducidas sin filtrar rutas internas', async () => {
     const user = userEvent.setup();
+    state.filesData = filesResponse([]);
     renderUploader();
     await uploadFiles(['F12.dxf']);
     state.previewMutate.mockImplementation((_payload, callbacks: { onError?: (error: unknown) => void }) => {
@@ -470,5 +495,127 @@ describe('InstabilityUploader — estado del cálculo', () => {
     expect(screen.getByRole('button', { name: 'Recalcular' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Quitar todos' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Quitar A.dxf' })).toBeDisabled();
+  });
+});
+
+
+describe('InstabilityUploader — revisión del banco antes de previsualizar', () => {
+  const REV_NEXT = 'c'.repeat(64);
+  const previewButton = () => screen.getByRole('button', { name: 'Previsualizar' });
+  const revisionState = () => screen.getByTestId('instability-revision-state');
+
+  it('deshabilita Previsualizar mientras la revisión del banco está pendiente', async () => {
+    const user = userEvent.setup();
+    state.filesLoading = true;
+    renderUploader();
+    await uploadFiles(['F12.dxf']);
+
+    expect(previewButton()).toBeDisabled();
+    expect(revisionState()).toHaveAttribute('data-state', 'loading');
+    expect(revisionState()).toHaveTextContent(es.instability.loading);
+    await user.click(previewButton());
+    expect(state.previewMutate).not.toHaveBeenCalled();
+  });
+
+  it('recupera Previsualizar al llegar la revisión y aplica con esa revisión exacta', async () => {
+    const user = userEvent.setup();
+    state.filesLoading = true;
+    const view = renderUploader();
+    await uploadFiles(['F12.dxf']);
+    await user.click(previewButton());
+    expect(state.previewMutate).not.toHaveBeenCalled();
+
+    state.filesLoading = false;
+    state.filesData = filesResponse([summary({ id: FILE_A, source_file: 'guardado.dxf' })]);
+    view.rerender(uploaderTree());
+    expect(screen.queryByTestId('instability-revision-state')).not.toBeInTheDocument();
+    expect(previewButton()).toBeEnabled();
+
+    state.previewMutate.mockImplementation((_payload, callbacks: { onSuccess?: (data: InstabilityPreviewResponse) => void }) => {
+      callbacks.onSuccess?.(previewResponse([previewPart(0)], true));
+    });
+    await user.click(previewButton());
+    await user.click(screen.getByRole('button', { name: 'Aplicar' }));
+
+    expect(state.applyMutate).toHaveBeenCalledTimes(1);
+    expect((state.applyMutate.mock.calls[0][0] as { expectedRevision?: string }).expectedRevision).toBe(REV);
+  });
+
+  it('no habilita Aplicar si la revisión cambia durante el preview, aunque la respuesta llegue', async () => {
+    const user = userEvent.setup();
+    state.filesData = filesResponse([]);
+    const view = renderUploader();
+    await uploadFiles(['F12.dxf']);
+    await user.click(previewButton());
+    expect(state.previewMutate).toHaveBeenCalledTimes(1);
+
+    state.filesData = { revision: REV_NEXT, files: [] };
+    view.rerender(uploaderTree());
+    act(() => {
+      callbacksAt(state.previewMutate).onSuccess?.(previewResponse([previewPart(0)], true));
+    });
+
+    expect(screen.getByText('Previsualice antes de aplicar.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Aplicar' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Aplicar' }));
+    expect(state.applyMutate).not.toHaveBeenCalled();
+  });
+
+  it('descarta una respuesta de una generación anterior aunque la revisión siga igual', async () => {
+    const user = userEvent.setup();
+    state.filesData = filesResponse([]);
+    renderUploader();
+    await uploadFiles(['F12.dxf']);
+    await user.click(previewButton());
+    await user.selectOptions(screen.getByLabelText('Unidades DXF — F12.dxf'), '6');
+
+    act(() => {
+      callbacksAt(state.previewMutate, 0).onSuccess?.(previewResponse([previewPart(0)], true));
+    });
+    expect(screen.getByRole('button', { name: 'Aplicar' })).toBeDisabled();
+    expect(screen.queryByText('Previsualice antes de aplicar.')).not.toBeInTheDocument();
+
+    await user.click(previewButton());
+    act(() => {
+      callbacksAt(state.previewMutate, 1).onSuccess?.(previewResponse([previewPart(0)], true));
+    });
+    expect(screen.getByRole('button', { name: 'Aplicar' })).toBeEnabled();
+  });
+
+  it('no previsualiza contra una revisión que no es un digest sha256', async () => {
+    const user = userEvent.setup();
+    state.filesData = { revision: 'pendiente', files: [] };
+    renderUploader();
+    await uploadFiles(['F12.dxf']);
+
+    expect(previewButton()).toBeDisabled();
+    await user.click(previewButton());
+    expect(state.previewMutate).not.toHaveBeenCalled();
+  });
+
+  it('mantiene Previsualizar deshabilitado y explica el fallo al consultar la revisión', async () => {
+    state.filesData = filesResponse([]);
+    state.filesError = true;
+    renderUploader();
+    await uploadFiles(['F12.dxf']);
+
+    expect(previewButton()).toBeDisabled();
+    expect(revisionState()).toHaveAttribute('data-state', 'error');
+    expect(revisionState()).toHaveTextContent(es.instability.requestFailed);
+  });
+
+  it('desactiva Previsualizar durante una consulta en curso y lo reactiva al terminar', async () => {
+    state.filesData = filesResponse([]);
+    state.filesFetching = true;
+    const view = renderUploader();
+    await uploadFiles(['F12.dxf']);
+
+    expect(previewButton()).toBeDisabled();
+    expect(revisionState()).toHaveAttribute('data-state', 'loading');
+
+    state.filesFetching = false;
+    view.rerender(uploaderTree());
+    expect(previewButton()).toBeEnabled();
+    expect(screen.queryByTestId('instability-revision-state')).not.toBeInTheDocument();
   });
 });
