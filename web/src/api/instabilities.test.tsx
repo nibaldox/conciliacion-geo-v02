@@ -145,6 +145,14 @@ function files(...names: string[]): File[] {
   return names.map((name) => new File(['dxf'], name));
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 afterEach(() => {
   useSession.getState().reset();
   setSessionId(null);
@@ -168,9 +176,15 @@ describe('instability queries', () => {
     }), { wrapper: wrapper(qc) });
 
     await waitFor(() => expect(result.current.crossing.data?.storage_state).toBe('CURRENT'));
-    expect(get).toHaveBeenCalledWith('/instabilities/files');
-    expect(get).toHaveBeenCalledWith('/instabilities/overlay');
-    expect(get).toHaveBeenCalledWith('/instabilities/crossing');
+    expect(get.mock.calls.map(([url]) => url)).toEqual([
+      '/instabilities/files',
+      '/instabilities/overlay',
+      '/instabilities/crossing',
+    ]);
+    for (const [, config] of get.mock.calls) {
+      expect(config).toMatchObject({ headers: { 'X-Session-ID': SID_A } });
+      expect(config?.signal).toBeInstanceOf(AbortSignal);
+    }
     expect(post).not.toHaveBeenCalled();
     expect(result.current.files.data).toEqual(filesResponse);
     expect(result.current.overlay.data).toEqual(overlayResponse);
@@ -207,6 +221,54 @@ describe('instability queries', () => {
     await waitFor(() => expect(result.current.isError).toBe(true));
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it('enables the query when a server bootstrap sets the SID without a parent rerender', async () => {
+    setSessionId(null);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const get = vi.spyOn(client, 'get').mockResolvedValue({ data: filesResponse });
+    const { result } = renderHook(() => useInstabilityFiles(), { wrapper: wrapper(qc) });
+
+    expect(result.current.data).toBeNull();
+    await Promise.resolve();
+    expect(get).not.toHaveBeenCalled();
+
+    act(() => setSessionId(SID_A));
+
+    await waitFor(() => expect(result.current.data).toEqual(filesResponse));
+    expect(qc.getQueryData([...INSTABILITY_QUERY_KEYS.files, SID_A])).toEqual(filesResponse);
+    expect(get).toHaveBeenCalledWith('/instabilities/files', expect.objectContaining({
+      headers: { 'X-Session-ID': SID_A },
+    }));
+  });
+
+  it('binds each request to the SID in its key and keeps an old response out of the new session', async () => {
+    setSessionId(SID_A);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const responseA = { ...filesResponse, revision: 'f'.repeat(64) };
+    const responseB = { ...filesResponse, revision: 'b'.repeat(64) };
+    const first = deferred<{ data: InstabilityFilesResponse }>();
+    const second = deferred<{ data: InstabilityFilesResponse }>();
+    const get = vi.spyOn(client, 'get')
+      .mockImplementationOnce(() => first.promise as never)
+      .mockImplementationOnce(() => second.promise as never);
+    const { result } = renderHook(() => useInstabilityFiles(), { wrapper: wrapper(qc) });
+
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+    act(() => setSessionId(SID_B));
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+
+    expect((get.mock.calls[0][1] as { headers: Record<string, string> }).headers['X-Session-ID']).toBe(SID_A);
+    expect((get.mock.calls[1][1] as { headers: Record<string, string> }).headers['X-Session-ID']).toBe(SID_B);
+
+    second.resolve({ data: responseB });
+    await waitFor(() => expect(result.current.data).toEqual(responseB));
+    expect(qc.getQueryData([...INSTABILITY_QUERY_KEYS.files, SID_B])).toEqual(responseB);
+
+    first.resolve({ data: responseA });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(result.current.data).toEqual(responseB);
+    expect(qc.getQueryData([...INSTABILITY_QUERY_KEYS.files, SID_B])).toEqual(responseB);
   });
 });
 
@@ -280,6 +342,7 @@ describe('instability uploads', () => {
       result.current.mutate({ files: files('F12.dxf'), manifest: [{ units: 1, bench_level: null }] });
     });
     await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
+    expect((put.mock.calls[0][2] as { headers: Record<string, string> }).headers['X-Session-ID']).toBe(SID_A);
     setSessionId(SID_B);
     await act(async () => {
       resolvePut({ data: filesResponse });
@@ -326,7 +389,11 @@ describe('instability uploads', () => {
       await result.current.mutateAsync();
     });
 
-    expect(post).toHaveBeenCalledWith('/instabilities/recompute');
+    expect(post).toHaveBeenCalledWith(
+      '/instabilities/recompute',
+      undefined,
+      expect.objectContaining({ headers: { 'X-Session-ID': SID_A } }),
+    );
     expect(qc.getQueryData([...INSTABILITY_QUERY_KEYS.crossing, SID_A])).toEqual(currentResponse);
     expect(qc.getQueryState([...INSTABILITY_QUERY_KEYS.files, SID_A])?.isInvalidated).toBe(true);
     expect(qc.getQueryState([...INSTABILITY_QUERY_KEYS.overlay, SID_A])?.isInvalidated).toBe(false);

@@ -22,6 +22,7 @@ import {
 } from '../api/aiChat';
 import type { AgentEvent } from '../api/agentChat';
 import { getSessionId } from '../api/client';
+import { INSTABILITY_QUERY_KEYS } from '../api/instabilityKeys';
 import {
   resolveChatModelSelection,
   shouldClearSessionModel,
@@ -73,13 +74,24 @@ export const SECTION_DEPENDENT_QUERY_KEYS: ReadonlyArray<ReadonlyArray<string>> 
   ['blast-damage-model'],
   ['horizontal-deviation-mesh'],
   ['export-levels'],
+  [...INSTABILITY_QUERY_KEYS.files],
+  [...INSTABILITY_QUERY_KEYS.overlay],
+  [...INSTABILITY_QUERY_KEYS.crossing],
 ];
 
 export const WRITE_TOOL_QUERY_KEYS: Record<string, ReadonlyArray<ReadonlyArray<string>>> = {
   generate_sections_auto: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
   generate_sections_manual: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
   add_section_click: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
-  run_reconciliation: [['process-status'], ['results'], ['profile'], ['export-levels']],
+  run_reconciliation: [
+    ['process-status'],
+    ['results'],
+    ['profile'],
+    ['export-levels'],
+    [...INSTABILITY_QUERY_KEYS.files],
+    [...INSTABILITY_QUERY_KEYS.overlay],
+    [...INSTABILITY_QUERY_KEYS.crossing],
+  ],
 };
 
 const INFORMATIONAL_OBSERVATION_CODES: ReadonlySet<string> = new Set([

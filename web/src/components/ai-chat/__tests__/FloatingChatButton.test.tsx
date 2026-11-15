@@ -177,6 +177,9 @@ describe('FloatingChatButton', () => {
       ['results'],
       ['profile'],
       ['export-levels'],
+      ['instability-files'],
+      ['instability-overlay'],
+      ['instability-crossing'],
     ]);
     vi.unstubAllEnvs();
   });
@@ -214,6 +217,9 @@ describe('FloatingChatButton', () => {
       ['blast-damage-model'],
       ['horizontal-deviation-mesh'],
       ['export-levels'],
+      ['instability-files'],
+      ['instability-overlay'],
+      ['instability-crossing'],
       ['process-status'],
     ]);
     vi.unstubAllEnvs();

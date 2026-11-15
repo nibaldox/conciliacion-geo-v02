@@ -1,7 +1,9 @@
 import axios from 'axios';
+import { useSyncExternalStore } from 'react';
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useSession } from '../stores/session';
-import client, { getSessionId } from './client';
+import client, { getSessionId, subscribeSessionId } from './client';
+import { INSTABILITY_QUERY_KEYS } from './instabilityKeys';
 import type {
   InstabilityFilesResponse,
   InstabilityIssue,
@@ -11,16 +13,7 @@ import type {
   InstabilityStorageResponse,
 } from './types';
 
-/**
- * Base keys for the three read-only instability queries. The live key is
- * always `[...baseKey, sessionId]`: invalidation is scoped to the session that
- * produced the mutation and never touches another session's cache entry.
- */
-export const INSTABILITY_QUERY_KEYS = {
-  files: ['instability-files'],
-  overlay: ['instability-overlay'],
-  crossing: ['instability-crossing'],
-} as const;
+export { INSTABILITY_QUERY_KEYS } from './instabilityKeys';
 
 export interface InstabilityPreviewPayload {
   files: File[];
@@ -56,26 +49,48 @@ interface InstabilityMutationContext {
   sessionId: string;
 }
 
+function isCanonicalSessionId(sessionId: string | null): sessionId is string {
+  return sessionId !== null && CANONICAL_UUID.test(sessionId);
+}
+
+/** Reactive read of the client-owned SID (no session-store duplication). */
+function useReactiveSessionId(): string | null {
+  return useSyncExternalStore(subscribeSessionId, getSessionId, getSessionId);
+}
+
 /**
- * `getSessionId()` is the established client-wide source of truth and is not a
- * reactive store value. The session store intentionally has no `sessionId`, so
- * these hooks read it at render time and the app re-renders through the normal
- * session/demo transitions. Queries keep the SID in the key, which isolates
- * sessions even when the global interceptor changes the current session.
+ * The SID lives in the axios client (not in the Zustand session store), so
+ * these hooks subscribe to it directly. A server bootstrap or a response
+ * header that adopts a SID now re-renders the hooks and enables the query
+ * without any parent re-render.
+ *
+ * Every request carries the SID captured in its query key as an explicit
+ * `X-Session-ID`, and the query function forwards TanStack's abort signal, so
+ * a delayed response from an old session can only populate that old session's
+ * cache entry.
  */
 function useInstabilityQuery<T>(baseKey: readonly string[], path: string) {
   const demoMode = useSession((state) => state.demoMode);
-  const sessionId = getSessionId();
+  const sessionId = useReactiveSessionId();
+  const enabled = !demoMode && isCanonicalSessionId(sessionId);
   return useQuery<T | null>({
     queryKey: [...baseKey, sessionId],
-    queryFn: async () => (await client.get<T>(path)).data,
-    enabled: !demoMode && sessionId !== null,
+    queryFn: async ({ signal }) => {
+      if (!isCanonicalSessionId(sessionId)) throw new Error(SESSION_MESSAGE);
+      return (
+        await client.get<T>(path, {
+          headers: { 'X-Session-ID': sessionId },
+          signal,
+        })
+      ).data;
+    },
+    enabled,
     // A 503 is a real, user-visible state; never turn it into a retry loop.
     retry: false,
     // Disabled hooks expose `null` instead of inventing a CURRENT/NO snapshot.
     // Enabled queries keep the normal undefined-while-loading semantics; a new
     // session key never flashes another session's cached payload.
-    placeholderData: !demoMode && sessionId !== null ? undefined : null,
+    placeholderData: enabled ? undefined : null,
   });
 }
 
@@ -100,15 +115,35 @@ function requireCanonicalSessionId(): string {
 }
 
 /**
+ * TanStack hands the same `mutationFnContext` object to `onMutate` and to
+ * `mutationFn`. Recording the captured SID against that context gives the
+ * request an identity that cannot be clobbered by another concurrent mutation
+ * or by a later global session switch.
+ */
+const requestPlans = new WeakMap<object, InstabilityMutationContext>();
+
+/**
  * Captured when the mutation starts (not when it succeeds), so a session
  * change while the request is in flight never invalidates the new session.
  * Throws in demo mode or without a canonical SID, before any network call.
  */
-function beginInstabilityMutation(): InstabilityMutationContext {
+function beginInstabilityMutation(context: object): InstabilityMutationContext {
   if (useSession.getState().demoMode) {
     throw new Error(DEMO_MUTATION_MESSAGE);
   }
-  return { sessionId: requireCanonicalSessionId() };
+  const plan = { sessionId: requireCanonicalSessionId() };
+  requestPlans.set(context, plan);
+  return plan;
+}
+
+function requestPlan(context: object): InstabilityMutationContext {
+  const plan = requestPlans.get(context);
+  if (!plan) throw new Error(SESSION_MESSAGE);
+  return plan;
+}
+
+function sessionHeaders(sessionId: string, extra?: Record<string, string>): Record<string, string> {
+  return { ...extra, 'X-Session-ID': sessionId };
 }
 
 function serializeManifest(manifest: readonly InstabilityManifestEntry[]): string {
@@ -146,15 +181,65 @@ function invalidateInstabilityQueries(queryClient: QueryClient, sessionId: strin
   }
 }
 
+/**
+ * Conservative local mask used while an upstream input mutation is pending.
+ * A cached CURRENT snapshot must never stay visible as vigente after the user
+ * changed sections/results/process/meshes/settings or reconciled benches; it is
+ * converted to a STALE payload with every analysis field nulled. The previous
+ * `analysis_revision`/`versions` are preserved verbatim (never fabricated) and
+ * the authoritative state is obtained from the next GET.
+ */
+function localStaleCrossing(data: InstabilityStorageResponse): InstabilityStorageResponse {
+  return {
+    ...data,
+    storage_state: 'STALE',
+    reasons: ['LOCAL_INPUTS_CHANGED'],
+    fingerprint: null,
+    summary: null,
+    bench_flags: null,
+    crossings: null,
+    row_bindings: null,
+    unsampled_instability_ids: [],
+    warnings: [],
+  };
+}
+
+/** Hide CURRENT crossing payloads, optionally only for one captured session. */
+export function maskInstabilityCrossing(queryClient: QueryClient, sessionId?: string): void {
+  const queryKey = sessionId === undefined
+    ? [...INSTABILITY_QUERY_KEYS.crossing]
+    : [...INSTABILITY_QUERY_KEYS.crossing, sessionId];
+  // Abort an in-flight GET first: a response started before the input change
+  // must not write an old CURRENT snapshot back over the local mask.
+  void queryClient.cancelQueries({ queryKey });
+  queryClient.setQueriesData<InstabilityStorageResponse | null>({ queryKey }, (data) =>
+    data && data.storage_state === 'CURRENT' ? localStaleCrossing(data) : data,
+  );
+}
+
+/**
+ * Invalidate the instability read models after a source mutation that already
+ * invalidates other analysis dependents. Prefix invalidation is intentional:
+ * only active queries refetch, and every session keeps its own key.
+ */
+export function invalidateInstabilityInputs(queryClient: QueryClient): void {
+  for (const baseKey of Object.values(INSTABILITY_QUERY_KEYS)) {
+    void queryClient.invalidateQueries({ queryKey: [...baseKey] });
+  }
+}
+
 export function usePreviewInstabilityFiles() {
   return useMutation<InstabilityPreviewResponse, Error, InstabilityPreviewPayload, InstabilityMutationContext>({
-    mutationFn: (payload) => {
+    mutationFn: (payload, context) => {
+      const { sessionId } = requestPlan(context);
       const form = buildInstabilityFormData(payload.files, payload.manifest);
       return client
-        .post<InstabilityPreviewResponse>('/instabilities/preview', form, { headers: MULTIPART_HEADERS })
+        .post<InstabilityPreviewResponse>('/instabilities/preview', form, {
+          headers: sessionHeaders(sessionId, MULTIPART_HEADERS),
+        })
         .then((response) => response.data);
     },
-    onMutate: () => beginInstabilityMutation(),
+    onMutate: (_payload, context) => beginInstabilityMutation(context),
     // Preview neither persists files nor changes any cached read model.
     retry: false,
   });
@@ -163,15 +248,25 @@ export function usePreviewInstabilityFiles() {
 export function useApplyInstabilityFiles() {
   const queryClient = useQueryClient();
   return useMutation<InstabilityFilesResponse, Error, InstabilityApplyFilesPayload, InstabilityMutationContext>({
-    mutationFn: (payload) => {
+    mutationFn: (payload, context) => {
+      const { sessionId } = requestPlan(context);
       const form = buildInstabilityFormData(payload.files, payload.manifest, payload.expectedRevision);
       return client
-        .put<InstabilityFilesResponse>('/instabilities/files', form, { headers: MULTIPART_HEADERS })
+        .put<InstabilityFilesResponse>('/instabilities/files', form, {
+          headers: sessionHeaders(sessionId, MULTIPART_HEADERS),
+        })
         .then((response) => response.data);
     },
-    onMutate: () => beginInstabilityMutation(),
+    onMutate: (_payload, context) => {
+      const plan = beginInstabilityMutation(context);
+      maskInstabilityCrossing(queryClient, plan.sessionId);
+      return plan;
+    },
     onSuccess: (_data, _payload, context) => {
       invalidateInstabilityQueries(queryClient, context.sessionId);
+    },
+    onError: (_error, _payload, context) => {
+      if (context) invalidateInstabilityQueries(queryClient, context.sessionId);
     },
     retry: false,
   });
@@ -180,15 +275,24 @@ export function useApplyInstabilityFiles() {
 export function useRemoveInstabilityFile() {
   const queryClient = useQueryClient();
   return useMutation<InstabilityFilesResponse, Error, InstabilityRemoveFilePayload, InstabilityMutationContext>({
-    mutationFn: (payload) =>
-      client
+    mutationFn: (payload, context) => {
+      const { sessionId } = requestPlan(context);
+      return client
         .delete<InstabilityFilesResponse>(`/instabilities/files/${encodeURIComponent(payload.fileId)}`, {
-          headers: ifMatchHeaders(payload.expectedRevision),
+          headers: sessionHeaders(sessionId, ifMatchHeaders(payload.expectedRevision)),
         })
-        .then((response) => response.data),
-    onMutate: () => beginInstabilityMutation(),
+        .then((response) => response.data);
+    },
+    onMutate: (_payload, context) => {
+      const plan = beginInstabilityMutation(context);
+      maskInstabilityCrossing(queryClient, plan.sessionId);
+      return plan;
+    },
     onSuccess: (_data, _payload, context) => {
       invalidateInstabilityQueries(queryClient, context.sessionId);
+    },
+    onError: (_error, _payload, context) => {
+      if (context) invalidateInstabilityQueries(queryClient, context.sessionId);
     },
     retry: false,
   });
@@ -197,15 +301,24 @@ export function useRemoveInstabilityFile() {
 export function useClearInstabilityFiles() {
   const queryClient = useQueryClient();
   return useMutation<InstabilityFilesResponse, Error, InstabilityClearFilesPayload | void, InstabilityMutationContext>({
-    mutationFn: (payload) =>
-      client
+    mutationFn: (payload, context) => {
+      const { sessionId } = requestPlan(context);
+      return client
         .delete<InstabilityFilesResponse>('/instabilities/files', {
-          headers: ifMatchHeaders(payload?.expectedRevision),
+          headers: sessionHeaders(sessionId, ifMatchHeaders(payload?.expectedRevision)),
         })
-        .then((response) => response.data),
-    onMutate: () => beginInstabilityMutation(),
+        .then((response) => response.data);
+    },
+    onMutate: (_payload, context) => {
+      const plan = beginInstabilityMutation(context);
+      maskInstabilityCrossing(queryClient, plan.sessionId);
+      return plan;
+    },
     onSuccess: (_data, _payload, context) => {
       invalidateInstabilityQueries(queryClient, context.sessionId);
+    },
+    onError: (_error, _payload, context) => {
+      if (context) invalidateInstabilityQueries(queryClient, context.sessionId);
     },
     retry: false,
   });
@@ -214,11 +327,19 @@ export function useClearInstabilityFiles() {
 export function useRecomputeInstabilities() {
   const queryClient = useQueryClient();
   return useMutation<InstabilityStorageResponse, Error, void, InstabilityMutationContext>({
-    mutationFn: () =>
-      client
-        .post<InstabilityStorageResponse>('/instabilities/recompute')
-        .then((response) => response.data),
-    onMutate: () => beginInstabilityMutation(),
+    mutationFn: (_variables, context) => {
+      const { sessionId } = requestPlan(context);
+      return client
+        .post<InstabilityStorageResponse>('/instabilities/recompute', undefined, {
+          headers: sessionHeaders(sessionId),
+        })
+        .then((response) => response.data);
+    },
+    onMutate: (_variables, context) => {
+      const plan = beginInstabilityMutation(context);
+      maskInstabilityCrossing(queryClient, plan.sessionId);
+      return plan;
+    },
     onSuccess: (data, _variables, context) => {
       // The POST already returned the authoritative snapshot (CURRENT, STALE
       // or NOT_AVAILABLE): publish it and refresh the file revision it used.
@@ -226,6 +347,9 @@ export function useRecomputeInstabilities() {
       void queryClient.invalidateQueries({
         queryKey: [...INSTABILITY_QUERY_KEYS.files, context.sessionId],
       });
+    },
+    onError: (_error, _variables, context) => {
+      if (context) invalidateInstabilityQueries(queryClient, context.sessionId);
     },
     retry: false,
   });

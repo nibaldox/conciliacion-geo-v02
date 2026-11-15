@@ -1,5 +1,12 @@
-import { describe, it, expect } from 'vitest';
-import { resolveApiBaseUrl, normalizeJsonResponse, gunzipToString } from './client.ts';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import client, {
+  getSessionId,
+  resolveApiBaseUrl,
+  normalizeJsonResponse,
+  gunzipToString,
+  setSessionId,
+  subscribeSessionId,
+} from './client.ts';
 
 describe('resolveApiBaseUrl', () => {
   it('returns the env value as-is when set (regression: Electron build sets VITE_API_URL=/api/v1)', () => {
@@ -98,5 +105,112 @@ describe('gzip response normalization (V6-03)', () => {
     // Valid gzip stream wrapping non-JSON text.
     const compressed = await gzipText('not-json');
     await expect(normalizeJsonResponse(compressed)).resolves.toBe(compressed);
+  });
+});
+
+describe('session identity', () => {
+  const originalAdapter = client.defaults.adapter;
+
+  afterEach(() => {
+    client.defaults.adapter = originalAdapter;
+    setSessionId(null);
+  });
+
+  function headerValue(headers: unknown, name: string): string | undefined {
+    if (!headers || typeof headers !== 'object') return undefined;
+    const bag = headers as Record<string, unknown> & { get?: (header: string) => unknown };
+    const viaGetter = bag.get?.(name);
+    if (typeof viaGetter === 'string') return viaGetter;
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() !== name.toLowerCase()) continue;
+      const value = (headers as Record<string, unknown>)[key];
+      if (typeof value === 'string') return value;
+    }
+    return undefined;
+  }
+
+  function installAdapter(responseSid: string | null, seen: string[]) {
+    client.defaults.adapter = async (config) => {
+      seen.push(headerValue(config.headers, 'X-Session-ID') ?? '');
+      const headers: Record<string, string> = {};
+      if (responseSid !== null) headers['x-session-id'] = responseSid;
+      return { data: { ok: true }, status: 200, statusText: 'OK', headers, config };
+    };
+  }
+
+  it('notifies listeners only on real changes and unsubscribes idempotently', () => {
+    setSessionId(null);
+    const listener = vi.fn();
+    const unsubscribe = subscribeSessionId(listener);
+
+    setSessionId(null);
+    expect(listener).not.toHaveBeenCalled();
+
+    setSessionId('session-1');
+    expect(listener).toHaveBeenCalledTimes(1);
+    setSessionId('session-1');
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    setSessionId('session-2');
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    unsubscribe();
+    unsubscribe();
+    setSessionId(null);
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(getSessionId()).toBeNull();
+  });
+
+  it('injects the current SID by default and still adopts a server SID on matching requests', async () => {
+    setSessionId('session-1');
+    const seen: string[] = [];
+    installAdapter('session-2', seen);
+
+    await client.get('/probe');
+
+    expect(seen).toEqual(['session-1']);
+    expect(getSessionId()).toBe('session-2');
+  });
+
+  it('accepts the server SID when a bootstrap request had no session header', async () => {
+    setSessionId(null);
+    const seen: string[] = [];
+    installAdapter('session-9', seen);
+
+    await client.get('/bootstrap');
+
+    expect(seen).toEqual(['']);
+    expect(getSessionId()).toBe('session-9');
+  });
+
+  it('preserves an explicit request SID and ignores a stale response from another session', async () => {
+    setSessionId('session-1');
+    const seen: string[] = [];
+    installAdapter('session-2', seen);
+
+    await client.get('/probe', { headers: { 'X-Session-ID': 'session-9' } });
+
+    expect(seen).toEqual(['session-9']);
+    expect(getSessionId()).toBe('session-1');
+  });
+
+  it('ignores a stale error response that would roll the global session back', async () => {
+    setSessionId('session-1');
+    const seen: string[] = [];
+    client.defaults.adapter = async (config) => {
+      seen.push(headerValue(config.headers, 'X-Session-ID') ?? '');
+      return Promise.reject(Object.assign(new Error('conflict'), {
+        config,
+        isAxiosError: true,
+        response: { status: 409, headers: { 'x-session-id': 'session-2' }, data: {} },
+      }));
+    };
+
+    await expect(
+      client.get('/probe', { headers: { 'X-Session-ID': 'session-9' } }),
+    ).rejects.toBeTruthy();
+
+    expect(seen).toEqual(['session-9']);
+    expect(getSessionId()).toBe('session-1');
   });
 });
