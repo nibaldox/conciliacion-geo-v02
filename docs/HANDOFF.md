@@ -1,5 +1,13 @@
 # Continuidad para agentes de codificación
 
+## Inestabilidades DXF — estado de T16
+
+Rama `feat/instabilities-dxf`, con commits locales sin push; consultar `git log` y el plan para el HEAD y la continuidad. Guía: [INESTABILIDADES_DXF.md](INESTABILIDADES_DXF.md). El coordinador verificó la suite completa final: **4809 aprobadas, 9 omitidas, 15 advertencias, 211,18 s, exit 0**; UI+dominio: **727 aprobadas**. Las omisiones corresponden a 2 pruebas legacy de blast advisor, 5 de sidecar Electron y 2 por webdist ausente; ninguna prueba DXF omitida.
+
+En navegador real `http://127.0.0.1:8503` se cargaron dos DXF (9 polígonos). F12: diseño `f12b_v2.2.stl` (237 KB), topografía `TOPO_NOVIEMBRE_031126__relimit.stl` (41,5 MB), tres secciones de control, 31 filas y 2 afectadas por fallback de diseño `MISSING`, sin confirmar material real. F9: diseño `f09w_v11.stl` (234 KB) con la misma topografía; una sección, 8 filas, ninguna afectada en esa sección y banda real 2930–2945,23 m visible. Dashboard y perfil visibles; plano con 18 trazas de inestabilidades y una leyenda. Las seis hojas del Excel core real fueron idénticas celda a celda antes y después del cruce, con filas oficiales intactas. Los datos reales no se versionan.
+
+**Pendiente:** validación del usuario y confirmación de los pares STL; esta verificación técnica acotada no es certificación operacional. Fase B web/API/IA pendiente.
+
 ## Rediseño de informes — 14 de noviembre de 2026
 
 Estado en [REPORT_REDESIGN_HANDOFF.md](REPORT_REDESIGN_HANDOFF.md): rama `feat/report-redesign` con diez commits locales sin push sobre `c229d6f`; exportaciones web rediseñadas y verificadas. Pendiente la revisión del usuario en el navegador y la decisión de reprocesar la sesión real. La tabla al pie de la página con seis perfiles es obligatoria.
