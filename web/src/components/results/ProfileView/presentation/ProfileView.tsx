@@ -2,7 +2,8 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SectionHeader } from './SectionHeader';
 import { FilterBar } from './FilterBar';
-import { ProfileChart } from './ProfileChart';
+import { ProfileChart, computeAxisRanges } from './ProfileChart';
+import { summarizeInstabilityBands } from './InstabilityProfileBands';
 import { BenchInspector } from './BenchInspector';
 import { ProfilePlanThumbnail } from '../../ProfilePlanThumbnail';
 import { BenchTable } from './BenchTable';
@@ -10,7 +11,7 @@ import { ComplianceSummary } from './ComplianceSummary';
 import { ProposalPanel } from './ProposalPanel';
 import { HorizontalDeviationLegend } from '../../HorizontalDeviationLegend';
 import { HorizontalDeviationOverview } from '../../HorizontalDeviationOverview';
-import { useFilterState, useCrossLinkState, useProfileViewModel } from '../application';
+import { useFilterState, useCrossLinkState, useProfileInstabilities, useProfileViewModel } from '../application';
 import { hasProposalData } from '../domain';
 import { useSession } from '../../../../stores/session';
 import { Spinner } from '../../../ui/Spinner';
@@ -42,6 +43,12 @@ export function ProfileView({ blastDataAvailable = false, lastRunAt }: ProfileVi
   const crossLink = useCrossLinkState();
   const clearCrossLink = crossLink.clear;
   const { viewModel, isLoading, error, refetch } = useProfileViewModel(selectedSectionId);
+  // Hooks must run before the early returns below. The band hook is a
+  // read-only GET /crossing subscription gated on CURRENT + fresh.
+  const instability = useProfileInstabilities(
+    viewModel?.section.name ?? null,
+    filter.state.showInstabilities,
+  );
 
   useEffect(() => {
     clearCrossLink();
@@ -87,6 +94,15 @@ export function ProfileView({ blastDataAvailable = false, lastRunAt }: ProfileVi
   const planToggleLabel = t('profile_plan.title');
   const proposalLayerAvailable =
     (viewModel.designBenches?.length ?? 0) > 0 && hasProposalData(viewModel.comparisons ?? []);
+  // B12 notices: the bands are visible only when enabled AND the section
+  // has crossings. The axis window is exactly the profile's own range —
+  // never expanded to fit a band — so a cropped band needs a notice.
+  const instabilityNotice = filter.state.showInstabilities && instability.crossings.length > 0
+    ? (() => {
+        const { xRange, yRange } = computeAxisRanges(viewModel, 480);
+        return summarizeInstabilityBands(instability.crossings, xRange, yRange);
+      })()
+    : null;
 
   return (
     <div data-slot="profile-view" data-section-id={selectedSectionId} className="flex flex-col gap-4">
@@ -148,7 +164,21 @@ export function ProfileView({ blastDataAvailable = false, lastRunAt }: ProfileVi
             blastDataAvailable={blastDataAvailable}
             horizontalDeviationAvailable={!!viewModel.horizontalDeviation}
             proposalLayerAvailable={proposalLayerAvailable}
+            instabilitiesAvailable={instability.available}
           />
+          {instabilityNotice && (
+            <Notice slot="profile-instability-scope" role="note" tone="info">
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <p>{t('instability.globalZNotice')}</p>
+                {instabilityNotice.clipped && <p>{t('instability.clippedNotice')}</p>}
+                {instability.unsampledInstabilityIds.length > 0 && (
+                  <p>
+                    {t('instability.unsampled')}: {instability.unsampledInstabilityIds.join(', ')}
+                  </p>
+                )}
+              </div>
+            </Notice>
+          )}
           {viewModel.horizontalDeviation && filter.state.showHorizontalDeviation && (
             <div
               data-slot="profile-horizontal-deviation-summary"
@@ -175,7 +205,12 @@ export function ProfileView({ blastDataAvailable = false, lastRunAt }: ProfileVi
             </div>
           )}
           <div data-slot="profile-chart-canvas" className="h-[440px] shrink-0 md:h-[480px]">
-            <ProfileChart viewModel={viewModel} filterState={filter.state} crossLink={crossLink} />
+            <ProfileChart
+              viewModel={viewModel}
+              filterState={filter.state}
+              crossLink={crossLink}
+              instabilityCrossings={instability.crossings}
+            />
           </div>
           <BenchInspector bench={selectedBench} />
         </div>

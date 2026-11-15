@@ -28,6 +28,16 @@ class TestDisplayColumns:
         for k, v in DISPLAY_COLUMNS.items():
             assert isinstance(v, str) and v.strip(), f"{k} -> {v!r}"
 
+    def test_instability_labels(self):
+        assert DISPLAY_COLUMNS["instability_affected"] == "Inestab."
+        assert DISPLAY_COLUMNS["instability_ids"] == "IDs inestab."
+        assert DISPLAY_COLUMNS["instability_overlap_m"] == "Traslape (m)"
+
+    def test_instability_columns_are_last_in_canonical_order(self):
+        assert list(DISPLAY_COLUMNS)[-4:] == [
+            "delta_toe", "instability_affected", "instability_ids", "instability_overlap_m",
+        ]
+
 
 class TestStatusColors:
     def test_has_all_compliance_values(self):
@@ -76,3 +86,8 @@ class TestSelectDisplayColumns:
         # Even if input order differs, output is in DISPLAY_COLUMNS order.
         out = select_display_columns(["berm_status", "sector", "height_status"])
         assert out == ["sector", "height_status", "berm_status"]
+
+    def test_instability_columns_selected_only_when_present(self):
+        out = select_display_columns(["instability_ids", "sector", "instability_overlap_m"])
+        assert out == ["sector", "instability_ids", "instability_overlap_m"]
+        assert select_display_columns(["sector", "delta_toe"]) == ["sector", "delta_toe"]

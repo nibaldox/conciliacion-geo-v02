@@ -1130,3 +1130,229 @@ declare module './designAchievement' {
     per_malla_coverage?: Record<string, DesignAchievementCoverage> | null;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Instabilities (DXF sources, overlays and crossing snapshots)
+//
+// Mirrors `api/instability_schemas.py` exactly. Field names stay in
+// snake_case because they are the JSON wire format. Nullable fields are
+// explicit: an absent bench flag or level must never be coerced to `false`,
+// `0` or an empty value by the frontend.
+// ---------------------------------------------------------------------------
+
+export type InstabilityBenchLevelSource = 'filename' | 'user';
+export type InstabilityStorageState = 'CURRENT' | 'STALE' | 'NOT_AVAILABLE';
+export type InstabilityEvaluationState = 'EVALUATED' | 'UNEVALUABLE' | 'AMBIGUOUS';
+export type InstabilitySummaryStatus = 'AVAILABLE' | 'NOT_AVAILABLE';
+
+export type InstabilityRing = [number, number][];
+export type InstabilityVertex = [number, number, number];
+export type InstabilityFace = [number, number, number];
+
+export interface InstabilityManifestEntry {
+  units: number | null;
+  bench_level: number | null;
+}
+
+export interface InstabilityVersions {
+  importer: string;
+  crossing: string;
+  storage: string;
+}
+
+export interface InstabilitySkipped {
+  entity_type: string;
+  layer: string;
+  reason: string;
+}
+
+export interface InstabilityFileSummary {
+  id: string;
+  source_file: string;
+  sha256: string;
+  size_bytes: number;
+  importer_version: string;
+  import_options: InstabilityManifestEntry;
+  phase: string | null;
+  pattern_ids: string[];
+  declared_units: number;
+  declared_bench_level: number | null;
+  bench_level_source: InstabilityBenchLevelSource | null;
+  n_polygons: number;
+  plan_area_m2_total: number;
+  warnings: string[];
+  skipped: InstabilitySkipped[];
+  uploaded_at: string | null;
+}
+
+export interface InstabilityFilesResponse {
+  revision: string;
+  files: InstabilityFileSummary[];
+}
+
+export interface InstabilityPlanPart {
+  exterior: InstabilityRing;
+  holes: InstabilityRing[];
+}
+
+export interface InstabilityMesh {
+  vertices: InstabilityVertex[];
+  faces: InstabilityFace[];
+}
+
+export interface InstabilityPolygonOverlay {
+  file_id: string;
+  instability_id: string;
+  source_file: string;
+  layer: string;
+  index: number;
+  phase: string | null;
+  pattern_ids: string[];
+  declared_bench_level: number | null;
+  z_min: number;
+  z_max: number;
+  plan_area_m2: number;
+  vertices: InstabilityVertex[];
+  plan_parts: InstabilityPlanPart[];
+  mesh: InstabilityMesh | null;
+}
+
+export interface InstabilityOverlayResponse {
+  revision: string;
+  polygons: InstabilityPolygonOverlay[];
+}
+
+export interface InstabilityCrossing {
+  section: string;
+  instability_id: string;
+  d_start: number;
+  d_end: number;
+  length_m: number;
+  z_min: number;
+  z_max: number;
+}
+
+export interface InstabilityBenchFlag {
+  row_index: number;
+  row_key: string;
+  section: string;
+  bench_num: number;
+  row_type: string;
+  level: string;
+  affected: boolean;
+  instability_ids: string[];
+  overlap_m: number | null;
+  declared_level_matches: boolean | null;
+}
+
+export interface InstabilityRowIdentity {
+  section: string | null;
+  type: string | null;
+  bench_num: number | null;
+  bench_num_topo: number | null;
+  level: string | number | null;
+}
+
+export interface InstabilityRowBinding {
+  row_index: number;
+  row_key: string;
+  identity: InstabilityRowIdentity;
+  evaluation_state: InstabilityEvaluationState;
+}
+
+interface InstabilitySummaryFields {
+  n_files: number | null;
+  n_instabilities: number | null;
+  plan_area_m2_total: number | null;
+  n_sections_crossed: number | null;
+  n_benches_affected: number | null;
+  n_benches_evaluated: number | null;
+  n_unsampled: number | null;
+  mean_bench_score_affected: number | null;
+  mean_bench_score_unaffected: number | null;
+}
+
+export interface InstabilitySummaryAvailable extends InstabilitySummaryFields {
+  status: 'AVAILABLE';
+}
+
+export interface InstabilitySummaryUnavailable extends InstabilitySummaryFields {
+  status: 'NOT_AVAILABLE';
+  n_files: null;
+  n_instabilities: null;
+  plan_area_m2_total: null;
+  n_sections_crossed: null;
+  n_benches_affected: null;
+  n_benches_evaluated: null;
+  n_unsampled: null;
+  mean_bench_score_affected: null;
+  mean_bench_score_unaffected: null;
+}
+
+export type InstabilitySummary = InstabilitySummaryAvailable | InstabilitySummaryUnavailable;
+
+export interface InstabilityStorageResponseBase {
+  reasons: string[];
+  files_revision: string;
+  analysis_revision: string | null;
+  fingerprint: string | null;
+  summary: InstabilitySummary | null;
+  bench_flags: InstabilityBenchFlag[] | null;
+  crossings: InstabilityCrossing[] | null;
+  row_bindings: InstabilityRowBinding[] | null;
+  unsampled_instability_ids: string[];
+  warnings: string[];
+  versions: InstabilityVersions;
+}
+
+/** Published snapshot: every payload array and the summary are non-null. */
+export interface InstabilityStorageCurrent extends InstabilityStorageResponseBase {
+  storage_state: 'CURRENT';
+  analysis_revision: string;
+  fingerprint: string;
+  summary: InstabilitySummaryAvailable;
+  bench_flags: InstabilityBenchFlag[];
+  crossings: InstabilityCrossing[];
+  row_bindings: InstabilityRowBinding[];
+}
+
+/** STALE/NOT_AVAILABLE never publish a stale snapshot as if it were current. */
+export interface InstabilityStorageUnavailable extends InstabilityStorageResponseBase {
+  storage_state: 'STALE' | 'NOT_AVAILABLE';
+  fingerprint: null;
+  summary: null;
+  bench_flags: null;
+  crossings: null;
+  row_bindings: null;
+}
+
+export type InstabilityStorageResponse =
+  | InstabilityStorageCurrent
+  | InstabilityStorageUnavailable;
+
+export interface InstabilityIssue {
+  index: number;
+  source_file: string | null;
+  code: string;
+  message: string;
+}
+
+export interface InstabilityPreviewFile {
+  index: number;
+  file: InstabilityFileSummary | null;
+  overlay: InstabilityPolygonOverlay[] | null;
+  issues: InstabilityIssue[];
+  can_apply: boolean;
+}
+
+export interface InstabilityPreviewResponse {
+  files: InstabilityPreviewFile[];
+  issues: InstabilityIssue[];
+  can_apply: boolean;
+}
+
+export interface InstabilityErrorResponse {
+  code: string;
+  message: string;
+  issues: InstabilityIssue[];
+}

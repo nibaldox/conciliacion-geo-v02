@@ -6,10 +6,36 @@ from pathlib import Path
 
 import ezdxf
 import numpy as np
+import pytest
 
 import api.database as db
 import api.dxf_uploads as dxf_uploads
 import api.routers.meshes as meshes_router
+
+
+@pytest.fixture()
+def client(api_test_client):
+    """Local alias: root conftest's client works even when tests/api/conftest
+    is not loaded by pytest's per-directory conftest resolution."""
+    return api_test_client
+
+
+@pytest.fixture()
+def stl_bytes():
+    """Minimal STL payload for the existing-mesh regression."""
+    import io
+
+    import trimesh
+
+    vertices = np.array(
+        [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 10.0, 0.0], [5.0, 5.0, 10.0]],
+        dtype=float,
+    )
+    faces = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]], dtype=int)
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces)
+    buffer = io.BytesIO()
+    mesh.export(buffer, file_type="stl")
+    return buffer.getvalue()
 
 
 def _dxf_bytes(layer="SURFACE", x_offset=0):
@@ -150,3 +176,16 @@ def test_nonoverlapping_surface_bounds_add_machine_warning(client):
         headers={"X-Session-ID": "dxf-overlap"},
     )
     assert "SURFACES_NO_XY_OVERLAP" in confirmed.json()["import_report"]["warnings"]
+
+
+def test_confirmation_persists_arrays(client, tmp_path):
+    inspected = _inspect(client)
+    result = client.post("/api/v1/meshes/dxf/confirm", json={"upload_id": inspected.json()["upload_id"], "layers": ["SURFACE"], "units": 6}, headers={"X-Session-ID": "dxf-owner"})
+    assert result.status_code == 200
+    saved = db.load_mesh_arrays(result.json()["mesh_id"])
+    from core import import_dxf_surface
+    path = tmp_path / "surface.dxf"
+    path.write_bytes(_dxf_bytes())
+    expected, _ = import_dxf_surface(str(path), layers=["SURFACE"], units=6)
+    assert np.array_equal(saved.vertices, expected.vertices)
+    assert np.array_equal(saved.faces, expected.faces)

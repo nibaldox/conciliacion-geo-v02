@@ -7,6 +7,7 @@ import numpy as np
 import plotly.graph_objects as go
 
 from core.geom_utils import calculate_area_between_profiles
+from ui.instability_traces import add_instability_profile_band
 from ui.tabs.profiles.holes import add_blast_holes
 from ui.tabs.profiles.spill import add_spill_areas_traces
 from ui.tabs.profiles.traces import (
@@ -17,6 +18,11 @@ from ui.tabs.profiles.traces import (
     add_semaphore_traces,
 )
 from ui.tabs.profiles.proposal import add_proposal_traces
+
+INSTABILITY_OUTSIDE_NOTE = "Inestabilidad fuera del rango visible del perfil"
+INSTABILITY_CLIPPED_NOTE = "Banda de inestabilidad parcialmente recortada"
+INSTABILITY_SCOPE_NOTE = "Cobertura en planta y rango Z global del polígono; no es un corte de su superficie"
+_BOUND_TOLERANCE_M = 1e-6
 
 
 def build_profile_figure(
@@ -42,6 +48,8 @@ def build_profile_figure(
     reconciled_topo=None,
     blast_df_clean=None,
     pozos_cache=None,
+    show_instabilities=False,
+    instability_crossings=None,
 ):
     """Return a complete Plotly figure for a single cross-section.
 
@@ -62,6 +70,8 @@ def build_profile_figure(
         reconciled_design = []
     if reconciled_topo is None:
         reconciled_topo = []
+    if instability_crossings is None:
+        instability_crossings = ()
 
     fig = go.Figure()
 
@@ -79,6 +89,11 @@ def build_profile_figure(
         add_sector_areas_traces(fig, pd_prof, pt_prof, d_i, z_ref_i, z_eval_i, a_over, a_under)
     elif show_areas:
         add_area_traces(fig, d_i, z_ref_i, z_eval_i, a_over, a_under)
+
+    section_crossings = ()
+    if show_instabilities:
+        section_crossings = [crossing for crossing in instability_crossings if crossing.section == section.name]
+        add_instability_profile_band(fig, section_crossings)
 
     if show_spill_areas and i < len(params_topo):
         add_spill_areas_traces(fig, params_topo[i].benches, pt_prof)
@@ -175,4 +190,37 @@ def build_profile_figure(
         legend=dict(yanchor="top", y=0.99, xanchor="right", x=0.99),
         margin=dict(l=60, r=20, t=40, b=40),
     )
+    add_instability_coverage_notes(fig, section_crossings, x_range, z_range)
     return fig
+
+
+def _band_visibility(crossing, x_range, z_range) -> str:
+    x0, x1 = x_range
+    z0, z1 = z_range
+    overlap_d = min(crossing.d_end, x1) - max(crossing.d_start, x0)
+    overlap_z = min(crossing.z_max, z1) - max(crossing.z_min, z0)
+    if overlap_d <= 0 or overlap_z <= 0:
+        return "outside"
+    clipped = (crossing.d_start < x0 - _BOUND_TOLERANCE_M or crossing.d_end > x1 + _BOUND_TOLERANCE_M
+               or crossing.z_min < z0 - _BOUND_TOLERANCE_M or crossing.z_max > z1 + _BOUND_TOLERANCE_M)
+    return "clipped" if clipped else "inside"
+
+
+def add_instability_coverage_notes(fig, crossings, x_range, z_range) -> None:
+    drawn = [crossing for crossing in crossings
+             if np.isfinite([crossing.d_start, crossing.d_end, crossing.z_min, crossing.z_max]).all()]
+    if not drawn:
+        return
+    if x_range is not None and z_range is not None:
+        kinds = {_band_visibility(crossing, x_range, z_range) for crossing in drawn}
+        notes = [text for kind, text in (("outside", INSTABILITY_OUTSIDE_NOTE),
+                                         ("clipped", INSTABILITY_CLIPPED_NOTE)) if kind in kinds]
+        for index, text in enumerate(notes):
+            fig.add_annotation(
+                xref="paper", yref="paper", x=0.01, y=0.99, xanchor="left", yanchor="top",
+                yshift=-18 * index, text=text, showarrow=False, align="left",
+                font=dict(size=11, color="#B00020"), bgcolor="rgba(255,255,255,0.85)")
+    fig.add_annotation(
+        xref="paper", yref="paper", x=0.01, y=0.01, xanchor="left", yanchor="bottom",
+        text=INSTABILITY_SCOPE_NOTE, showarrow=False,
+        font=dict(size=10, color="#555555"), bgcolor="rgba(255,255,255,0.85)")

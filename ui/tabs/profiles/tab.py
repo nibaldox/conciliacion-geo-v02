@@ -24,6 +24,7 @@ def render_tab_profiles(config: dict) -> None:
     controls = get_profile_controls()
     figure_inputs = get_profile_figure_inputs()
     pozos_cache = get_pozos_cache()
+    instability_crossings, instability_token = _instability_overlay(controls["show_instabilities"])
 
     display_sections = st.session_state.get('processed_sections', st.session_state.sections)
 
@@ -55,6 +56,8 @@ def render_tab_profiles(config: dict) -> None:
                 controls["num_cols"],
                 controls["show_proposal_layer"],
                 "cota_labels_v1",
+                controls["show_instabilities"],
+                instability_token,
             )
             cached = fig_cache.get(i)
             if cached and cached[0] == cache_key:
@@ -71,6 +74,8 @@ def render_tab_profiles(config: dict) -> None:
                     config=config,
                     show_sector_areas=controls["show_sector_areas"],
                     show_proposal=controls["show_proposal_layer"],
+                    show_instabilities=controls["show_instabilities"],
+                    instability_crossings=instability_crossings,
                     **figure_inputs,
                     pozos_cache=pozos_cache,
                 )
@@ -93,6 +98,16 @@ def render_tab_profiles(config: dict) -> None:
                 if controls["show_sector_areas"]:
                     render_face_angle_suggestion(section, i)
                 _render_proposal_table(section)
+
+
+def _instability_overlay(show_instabilities: bool) -> tuple:
+    if not show_instabilities:
+        return (), None
+    from ui.instability_state import get_instability_crossing, instability_token
+    result = get_instability_crossing()
+    if result is None:
+        return (), None
+    return result.crossings, (result.status, result.fingerprint, instability_token())
 
 
 def _render_proposal_table(section) -> None:

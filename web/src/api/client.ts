@@ -3,19 +3,40 @@ import axios from 'axios';
 const FALLBACK_API_BASE = '/api/v1';
 
 let currentSessionId: string | null = null;
+const sessionIdListeners = new Set<() => void>();
 
 export function getSessionId(): string | null {
   return currentSessionId;
 }
 
+/**
+ * Update the client-wide session. Listeners are notified synchronously and
+ * only when the value actually changes, so `useSyncExternalStore` consumers
+ * re-render exactly on session transitions (including the server bootstrap
+ * that fills the SID from a response header).
+ */
 export function setSessionId(sessionId: string | null): void {
+  if (currentSessionId === sessionId) return;
   currentSessionId = sessionId;
+  persistSessionId(sessionId);
+  for (const listener of [...sessionIdListeners]) listener();
+}
+
+function persistSessionId(sessionId: string | null): void {
   try {
     if (sessionId === null) localStorage.removeItem('conciliacion.sessionId');
     else localStorage.setItem('conciliacion.sessionId', sessionId);
   } catch {
     return;
   }
+}
+
+/** Narrow, React-free subscription used by session-aware query hooks. */
+export function subscribeSessionId(listener: () => void): () => void {
+  sessionIdListeners.add(listener);
+  return () => {
+    sessionIdListeners.delete(listener);
+  };
 }
 
 /**
@@ -132,8 +153,53 @@ const client = axios.create({
   },
 });
 
-// Session middleware: inject X-Session-ID
+function readHeaderValue(headers: unknown, name: string): string | null {
+  if (!headers || typeof headers !== 'object') return null;
+  const bag = headers as Record<string, unknown> & { get?: (header: string) => unknown };
+  if (typeof bag.get === 'function') {
+    try {
+      const value = bag.get(name);
+      if (typeof value === 'string' && value.length > 0) return value;
+    } catch {
+      // Fall through to plain-object lookup.
+    }
+  }
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() !== name.toLowerCase()) continue;
+    const value = (headers as Record<string, unknown>)[key];
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  return null;
+}
+
+interface SessionRequestConfig {
+  headers?: unknown;
+}
+
+export const SESSION_ID_MISMATCH = 'SESSION_ID_MISMATCH';
+
+/**
+ * Bind a response to the SID its request carried. A response whose SID differs
+ * from the request SID is rejected before its body can reach the caller or any
+ * cache. A session-less bootstrap response is still allowed to establish the
+ * global SID, and a delayed response from an older request never rolls the
+ * current global session back.
+ */
+function enforceResponseSessionId(headers: unknown, config: unknown): void {
+  const responseSid = readHeaderValue(headers, 'x-session-id');
+  const requestHeaders = (config as SessionRequestConfig | undefined)?.headers;
+  const requestSid = readHeaderValue(requestHeaders, 'X-Session-ID');
+  if (requestSid !== null && responseSid !== null && requestSid !== responseSid) {
+    throw new Error(SESSION_ID_MISMATCH);
+  }
+  if (responseSid === null) return;
+  if (requestSid === null && currentSessionId === null) setSessionId(responseSid);
+}
+
+// Session middleware: preserve an explicit X-Session-ID (query/mutation
+// identity bound to a captured session) and otherwise inject the current SID.
 client.interceptors.request.use((config) => {
+  if (readHeaderValue(config.headers, 'X-Session-ID') !== null) return config;
   if (currentSessionId) {
     config.headers['X-Session-ID'] = currentSessionId;
   }
@@ -144,21 +210,15 @@ client.interceptors.request.use((config) => {
 // panel never receives binary as a successful JSON payload (V6-03).
 client.interceptors.response.use(
   async (response) => {
-    const sid = response.headers['x-session-id'];
-    if (!currentSessionId && typeof sid === 'string') {
-      setSessionId(sid);
-    }
+    enforceResponseSessionId(response.headers, response.config);
     if (!(response.data instanceof Blob)) {
       response.data = await normalizeJsonResponse(response.data);
     }
     return response;
   },
   (error) => {
-    // Preserve session ID even on errors
-    const sid = error.response?.headers?.['x-session-id'];
-    if (!currentSessionId && typeof sid === 'string') {
-      setSessionId(sid);
-    }
+    // Preserve session ID even on errors, with the same stale-response guard.
+    enforceResponseSessionId(error.response?.headers, error.config);
     return Promise.reject(error);
   }
 );

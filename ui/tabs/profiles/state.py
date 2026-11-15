@@ -5,8 +5,12 @@ builders in sibling modules free of ``st.*``.
 """
 import streamlit as st
 
+from ui.state_keys import StateKey
+
 
 BLAST_HOLE_DISPLAY_RADIUS_M = 10.0
+PROFILE_INSTABILITY_LABEL = "Mostrar inestabilidades en perfiles"
+PROFILE_INSTABILITY_WIDGET_KEY = "_show_instabilities_profile_widget"
 
 
 def get_profile_controls():
@@ -42,6 +46,14 @@ def get_profile_controls():
             "Semáforo (Cumplimiento)",
             value=False, key="show_semaphore",
             help="Verde=Cumple, Amarillo=Alerta, Rojo=No Cumple")
+        show_instabilities = False
+        if _has_instability_files():
+            show_instabilities = st.checkbox(
+                PROFILE_INSTABILITY_LABEL,
+                value=st.session_state.get(StateKey.SHOW_INSTABILITIES, True),
+                key=PROFILE_INSTABILITY_WIDGET_KEY,
+                on_change=_persist_instability_preference,
+                help="Superpone la cobertura XY/Z de las inestabilidades cargadas en cada sección; es informativa y no es un factor de seguridad")
 
     with ctrl_cols[3]:
         show_pozos = st.checkbox(
@@ -76,11 +88,21 @@ def get_profile_controls():
         "show_spill_areas": show_spill_areas,
         "show_sector_areas": show_sector_areas,
         "show_semaphore": show_semaphore,
+        "show_instabilities": show_instabilities,
         "show_pozos": show_pozos,
         "blast_tolerance": blast_tolerance,
         "num_cols": num_cols,
         "show_proposal_layer": show_proposal_layer,
     }
+
+
+def _has_instability_files() -> bool:
+    from ui.instability_state import get_instability_files
+    return bool(get_instability_files())
+
+
+def _persist_instability_preference() -> None:
+    st.session_state[StateKey.SHOW_INSTABILITIES] = bool(st.session_state[PROFILE_INSTABILITY_WIDGET_KEY])
 
 
 def get_profile_figure_inputs():

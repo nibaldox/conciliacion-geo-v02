@@ -18,6 +18,11 @@ vi.mock('../../../api/hooks', () => ({
   useSectionProfiles: () => [{ data: { topo: { distances: [0, 50], elevations: [1, 2] } } }],
 }));
 vi.mock('../planGeometry', async (original) => ({ ...await original<typeof import('../planGeometry')>(), createSurfaceRaster: () => 'raster' }));
+// B11: the plan view reads two instability queries; no overlay in this fixture.
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityFiles: () => ({ data: null, isFetching: false, isError: false }),
+  useInstabilityOverlay: () => ({ data: null, isFetching: false, isError: false }),
+}));
 
 describe('selected 3D guide curve', () => {
   it('returns the saved original XY without requiring transient selection', () => {

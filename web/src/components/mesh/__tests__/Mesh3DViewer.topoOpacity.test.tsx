@@ -20,6 +20,11 @@ vi.mock('../../../api/hooks', () => ({
   useSections: () => ({ data: [] }), useResults: () => ({ data: [] }),
   useHorizontalDeviationMesh: () => ({ data: undefined, isFetching: false, isError: false }),
 }));
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityFiles: () => ({ data: null, isFetching: false, isError: false }),
+  useInstabilityOverlay: () => ({ data: null, isFetching: false, isError: false }),
+}));
+
 vi.mock('../useBlastHoles3D', () => ({ useBlastHoles3D: () => ({ data: undefined, isLoading: false, isError: false }) }));
 
 function props(element: Element): Record<string, unknown> {

@@ -33,6 +33,7 @@ vi.mock('../../sections/SectionList', () => ({ SectionList: () => <div /> }));
 vi.mock('../../analysis/ProcessButton', () => ({ ProcessButton: () => <div data-testid="process-button" /> }));
 vi.mock('../../analysis/ProcessProgress', () => ({ ProcessProgress: () => <div /> }));
 vi.mock('../LanguageToggle', () => ({ LanguageToggle: () => <div /> }));
+vi.mock('../../instability/InstabilityUploader', () => ({ InstabilityUploader: () => <div data-testid="instability-uploader" /> }));
 
 const i18n = createInstance();
 void i18n.init({ lng: 'es', resources: { es: { translation: es } }, initAsync: false });
@@ -106,6 +107,14 @@ describe('LeftSidebar — flujo de trabajo vertical', () => {
     }
     expect(stepButton('surfaces')).toHaveTextContent('Cargue diseño y topografía');
     expect(stepButton('process')).toHaveTextContent('Complete los pasos anteriores');
+  });
+
+  it('muestra el cargador de inestabilidades sin abrir un paso nuevo ni alterar el flujo', () => {
+    renderSidebar();
+    expect(screen.getByTestId('instability-uploader')).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="instability-panel"]')).toBeInTheDocument();
+    expect(stepButton('surfaces')).toHaveAttribute('data-state', 'current');
+    expect(stepButton('process')).toHaveAttribute('data-state', 'locked');
   });
 
   it('expande un paso al hacer clic y colapsa el anterior', async () => {

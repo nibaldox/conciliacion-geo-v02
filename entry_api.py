@@ -10,6 +10,7 @@ Environment variables set BEFORE importing api.database:
 
 import argparse
 import logging
+import multiprocessing
 import os
 import sys
 from pathlib import Path
@@ -86,4 +87,5 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()

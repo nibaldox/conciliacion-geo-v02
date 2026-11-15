@@ -35,6 +35,8 @@ import { useBlastHoles3D } from './useBlastHoles3D';
 import { getSectionExtent } from './sectionExtent';
 import { buildTopoHeightIndex, heightAt } from './topoSurfaceHeight';
 import { BlastHoleColorControls } from './BlastHoleColorControls';
+import { InstabilityLayer, INSTABILITY_3D_COLOR } from './InstabilityLayer';
+import { useInstabilityFiles, useInstabilityOverlay } from '../../api/instabilities';
 import { Spinner } from '../ui/Spinner';
 import { BlastHoleColorLegendView } from './BlastHoleColorLegend';
 import type { BlastHoleColorLegend, BlastHoleColorMapping } from './blastHoleColors';
@@ -775,6 +777,8 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   const { data: designContours, isLoading: loadingContours } = useMeshBreaklines(designMeshId);
   const { data: sections } = useSections();
   const { data: comparisonRows } = useResults();
+  const instabilityOverlay = useInstabilityOverlay();
+  const instabilityFiles = useInstabilityFiles();
   const { t } = useTranslation();
 
   const isLoading = loadingDesign || loadingTopo || loadingContours;
@@ -787,6 +791,9 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   });
   const [topoOpacity, setTopoOpacity] = useState(1);
   const [showHorizontalDeviation, setShowHorizontalDeviation] = useState(false);
+  // Independent informational layer: defaults to visible, never tied to the
+  // compliance/design/topography toggles or to CURRENT crossing state.
+  const [showInstability3D, setShowInstability3D] = useState(true);
   const storeShowBlastHoles = useBlastView((s) => s.showBlastHoles);
   const setStoreShowBlastHoles = useBlastView((s) => s.setShowBlastHoles);
   const [generalShowBlastHoles, setGeneralShowBlastHoles] = useState(false);
@@ -902,7 +909,28 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   const bounds = useMemo(() => {
     return calculateBounds(topoVerts, designVerts);
   }, [topoVerts, designVerts]);
-  const holeCenter = useMemo(() => [bounds.centerX, bounds.centerY, bounds.centerZ] as const, [bounds.centerX, bounds.centerY, bounds.centerZ]);
+  const sceneCenter = useMemo(() => [bounds.centerX, bounds.centerY, bounds.centerZ] as const, [bounds.centerX, bounds.centerY, bounds.centerZ]);
+  // The overlay is drawn only when both instability queries are settled on the
+  // SAME server bank revision. While either query refetches, both go hidden,
+  // so a previous bank's mesh can never be drawn over a newer STL. Raw file
+  // geometry does not depend on CURRENT crossings.
+  const instabilityPolygons = useMemo(() => {
+    if (hasDemoMeshes) return null;
+    if (instabilityOverlay.isFetching || instabilityFiles.isFetching) return null;
+    if (instabilityOverlay.isError || instabilityFiles.isError) return null;
+    const overlay = instabilityOverlay.data;
+    const files = instabilityFiles.data;
+    if (!overlay || !files || overlay.revision !== files.revision) return null;
+    return overlay.polygons;
+  }, [
+    hasDemoMeshes,
+    instabilityOverlay.data,
+    instabilityOverlay.isFetching,
+    instabilityOverlay.isError,
+    instabilityFiles.data,
+    instabilityFiles.isFetching,
+    instabilityFiles.isError,
+  ]);
   const hasHoleColorMapping = holeColorState?.source === filteredHoles.holes;
   const sceneHoles = useMemo(() => (filteredHoles.source === holesQuery.data ? filteredHoles.holes : []).map((hole) => ({
     key: hole.row_id,
@@ -942,6 +970,15 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
       </label>
       <LayerToggle checked={layers.designContours} onChange={(checked) => setLayers(prev => ({ ...prev, designContours: checked }))} color={DESIGN_HEX} label={t('viewer.layer_design', { defaultValue: 'Curvas de diseño' })} />
       <LayerToggle checked={layers.sections} onChange={(checked) => setLayers(prev => ({ ...prev, sections: checked }))} color={SECTION_HEX} label={t('viewer.layer_sections', { defaultValue: 'Líneas de sección' })} />
+      {instabilityPolygons !== null && instabilityPolygons.length > 0 && (
+        <LayerToggle
+          checked={showInstability3D}
+          onChange={setShowInstability3D}
+          color={INSTABILITY_3D_COLOR}
+          label={t('instability.show3d')}
+          testId="instability-3d-toggle"
+        />
+      )}
     </>
   );
 
@@ -1144,7 +1181,10 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
         pickingPivot={pickingPivot}
         onPivot={setCameraPivot}
       />
-      {showBlastHoles && confirmBlastSpatialReference && holesQuery.data && <BlastHolesLayer holes={sceneHoles} center={holeCenter} selectedKey={selectedHoleKey} onSelect={setSelectedHoleKey} colorTrajectories={hasHoleColorMapping && blastColorTarget !== 'collars'} colorCollars={blastColorTarget !== 'trajectories'} trajectoryColor="#969696" />}
+      {instabilityPolygons !== null && instabilityPolygons.length > 0 && (
+        <InstabilityLayer polygons={instabilityPolygons} center={sceneCenter} visible={showInstability3D} />
+      )}
+      {showBlastHoles && confirmBlastSpatialReference && holesQuery.data && <BlastHolesLayer holes={sceneHoles} center={sceneCenter} selectedKey={selectedHoleKey} onSelect={setSelectedHoleKey} colorTrajectories={hasHoleColorMapping && blastColorTarget !== 'collars'} colorCollars={blastColorTarget !== 'trajectories'} trajectoryColor="#969696" />}
       {cameraToggles.compass && <GizmoHelper alignment="bottom-left" margin={[60, 60]}>
         <GizmoViewport
           axisColors={['#ff3653', '#0adb21', '#2c8fdf']}

@@ -213,7 +213,9 @@ python cli.py --design diseno.stl --topo topo.stl --auto --start "1000,2000" --e
 streamlit run app.py
 ```
 
-Streamlit es la interfaz legacy que el mantenedor usa diariamente. `app.py` y `ui/` están protegidos. La excepción documentada es `ui/modulo_tronadura/`, que debe seguir siendo una capa de presentación sin lógica de dominio. Las reglas de colaboración están en [AGENTS.md](AGENTS.md).
+Streamlit es la interfaz legacy que el mantenedor usa diariamente. `app.py` y `ui/` están protegidos. Las excepciones documentadas abarcan `ui/modulo_tronadura/` y archivos concretos de la feature DXF de inestabilidades; siguen siendo capas de presentación sin lógica de dominio. Las reglas de colaboración están en [AGENTS.md](AGENTS.md).
+
+**Inestabilidades DXF en Streamlit:** el Paso 1 permite cargar archivos opcionales por banco, visualizar sus huellas y consultar cruces informativos en perfiles, tabla y dashboard. No cambia el cumplimiento ni los informes oficiales; la integración web/API/IA pertenece a una fase posterior. La validación visual con datos reales sigue en curso. Consulte [uso y limitaciones](docs/INESTABILIDADES_DXF.md).
 
 ## Arquitectura y API
 
