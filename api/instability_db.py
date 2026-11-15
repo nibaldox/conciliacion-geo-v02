@@ -209,11 +209,77 @@ def files_revision(session_id: str) -> str:
         return _revision_in(conn, session_id)
 
 
-def read_analysis_inputs(session_id: str) -> Optional[Dict[str, Any]]:
+# Overlay JSON is opt-in: without it the overlay column is neither selected nor parsed.
+# The revision digest still reads its text (see ``_REVISION_SQL``), so overlay changes stay covered.
+_BANK_COLUMNS = (
+    "id, source_file, stem_key, sha256, size_bytes, importer_version, "
+    "import_options, result_json, uploaded_at"
+)
+_BANK_COLUMNS_WITH_OVERLAY = (
+    "id, source_file, stem_key, sha256, size_bytes, importer_version, "
+    "import_options, result_json, overlay_json, uploaded_at"
+)
+
+
+def read_file_bank(session_id: str, *, include_overlay: bool = True) -> Dict[str, Any]:
+    """Read the whole bank in one read transaction: revision and every file without raw_data.
+
+    Files are ordered by stem_key then id. With ``include_overlay=False`` the overlay is neither
+    selected nor parsed and entries carry no ``overlay`` key. A missing session reads as an
+    empty bank; this never creates the session or the schema.
+    """
     _check_session_id(session_id)
     with _connect() as conn:
         with _read_transaction(conn):
-            return _read_analysis_inputs_in(conn, session_id)
+            return _bank_in(conn, session_id, include_overlay=include_overlay)
+
+
+def _bank_in(conn: sqlite3.Connection, session_id: str, *, include_overlay: bool) -> Dict[str, Any]:
+    rows = _file_rows(conn, session_id, include_overlay=include_overlay)
+    revision = _revision_in(conn, session_id)
+    return {"revision": revision, "files": _file_entries(rows, include_overlay=include_overlay)}
+
+
+def _file_rows(conn: sqlite3.Connection, session_id: str, *, include_overlay: bool) -> List[sqlite3.Row]:
+    columns = _BANK_COLUMNS_WITH_OVERLAY if include_overlay else _BANK_COLUMNS
+    return conn.execute(
+        f"SELECT {columns} FROM instability_files WHERE session_id = ? ORDER BY stem_key, id",
+        (session_id,),
+    ).fetchall()
+
+
+def _file_entries(rows: List[sqlite3.Row], *, include_overlay: bool) -> List[Dict[str, Any]]:
+    files: List[Dict[str, Any]] = []
+    for row in rows:
+        where = f"instability file {row['id']}"
+        import_options = _strict_json(row["import_options"], where)
+        result = _strict_json(row["result_json"], where)
+        _expect_type(import_options, dict, where)
+        _expect_type(result, dict, where)
+        entry: Dict[str, Any] = {
+            "id": row["id"],
+            "source_file": row["source_file"],
+            "stem_key": row["stem_key"],
+            "sha256": row["sha256"],
+            "size_bytes": row["size_bytes"],
+            "importer_version": row["importer_version"],
+            "import_options": import_options,
+            "result": result,
+        }
+        if include_overlay:
+            overlay = _strict_json(row["overlay_json"], where)
+            _expect_type(overlay, dict, where)
+            entry["overlay"] = overlay
+        entry["uploaded_at"] = row["uploaded_at"]
+        files.append(entry)
+    return files
+
+
+def read_analysis_inputs(session_id: str, *, include_overlay: bool = False) -> Optional[Dict[str, Any]]:
+    _check_session_id(session_id)
+    with _connect() as conn:
+        with _read_transaction(conn):
+            return _read_analysis_inputs_in(conn, session_id, include_overlay=include_overlay)
 
 
 def save_snapshot(
@@ -267,7 +333,7 @@ def _snapshot_in(conn: sqlite3.Connection, session_id: str) -> Optional[Dict[str
 
 
 def _read_analysis_inputs_in(
-    conn: sqlite3.Connection, session_id: str
+    conn: sqlite3.Connection, session_id: str, *, include_overlay: bool = False
 ) -> Optional[Dict[str, Any]]:
     session = conn.execute(
         "SELECT settings_version, sections, process_status, current_section, "
@@ -289,12 +355,7 @@ def _read_analysis_inputs_in(
         "import_report, uploaded_at FROM meshes WHERE session_id = ? ORDER BY type, id",
         (session_id,),
     ).fetchall()
-    file_rows = conn.execute(
-        "SELECT id, source_file, stem_key, sha256, size_bytes, importer_version, "
-        "import_options, result_json, overlay_json, uploaded_at FROM instability_files "
-        "WHERE session_id = ? ORDER BY stem_key, id",
-        (session_id,),
-    ).fetchall()
+    file_rows = _file_rows(conn, session_id, include_overlay=include_overlay)
     files_revision = _revision_in(conn, session_id)
 
     sections_text = session["sections"]
@@ -314,29 +375,7 @@ def _read_analysis_inputs_in(
         _expect_type(payload, dict, where)
         bucket = design if row["type"] == "design" else topo
         bucket[row["section_name"]] = payload
-    files = []
-    for row in file_rows:
-        where = f"instability file {row['id']}"
-        import_options = _strict_json(row["import_options"], where)
-        result = _strict_json(row["result_json"], where)
-        overlay = _strict_json(row["overlay_json"], where)
-        _expect_type(import_options, dict, where)
-        _expect_type(result, dict, where)
-        _expect_type(overlay, dict, where)
-        files.append(
-            {
-                "id": row["id"],
-                "source_file": row["source_file"],
-                "stem_key": row["stem_key"],
-                "sha256": row["sha256"],
-                "size_bytes": row["size_bytes"],
-                "importer_version": row["importer_version"],
-                "import_options": import_options,
-                "result": result,
-                "overlay": overlay,
-                "uploaded_at": row["uploaded_at"],
-            }
-        )
+    files = _file_entries(file_rows, include_overlay=include_overlay)
 
     guard = {
         "session_id": session_id,
@@ -439,13 +478,16 @@ def _check_current(
         raise InstabilityRevisionConflict("instability files revision changed")
 
 
+# Digest input: overlay_json is hashed as stored text and never parsed.
+_REVISION_SQL = (
+    "SELECT id, source_file, sha256, importer_version, import_options, "
+    "result_json, overlay_json FROM instability_files "
+    "WHERE session_id = ? ORDER BY id"
+)
+
+
 def _revision_in(conn: sqlite3.Connection, session_id: str) -> str:
-    rows = conn.execute(
-        "SELECT id, source_file, sha256, importer_version, import_options, "
-        "result_json, overlay_json FROM instability_files "
-        "WHERE session_id = ? ORDER BY id",
-        (session_id,),
-    ).fetchall()
+    rows = conn.execute(_REVISION_SQL, (session_id,)).fetchall()
     return _revision_of(
         {
             "id": row["id"],

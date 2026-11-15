@@ -136,6 +136,19 @@ def _trace(monkeypatch) -> tuple[list, list]:
     return statements, opened
 
 
+# The trace reports expanded SQL. Only the revision digest may mention overlay_json: it hashes the
+# stored text to keep overlay changes covered, and never parses it.
+_DIGEST_HEAD = idb._REVISION_SQL.split(" WHERE ")[0]
+
+
+def _digest_statements(statements: list) -> list:
+    return [s for s in statements if s.startswith(_DIGEST_HEAD)]
+
+
+def _overlay_row_statements(statements: list) -> list:
+    return [s for s in statements if "overlay_json" in s and not s.startswith(_DIGEST_HEAD)]
+
+
 def _set_first_result(sid: str, _monkeypatch) -> None:
     _execute(
         "UPDATE results SET data = ? WHERE id = (SELECT MIN(id) FROM results WHERE session_id = ?)",
@@ -314,8 +327,11 @@ def test_read_returns_parsed_inputs_in_canonical_order(api_isolated_db):
         idb.list_files(sid)
     )
     assert all("raw_data" not in entry for entry in files)
+    assert all("overlay" not in entry for entry in files)
     assert files[0]["result"] == {"polygons": 1, "name": "Ñandú"}
-    assert files[0]["overlay"] == {"vertices": [[1.5, -2.0]], "note": None}
+    with_overlay = idb.read_analysis_inputs(sid, include_overlay=True)
+    assert with_overlay["files"][0]["overlay"] == {"vertices": [[1.5, -2.0]], "note": None}
+    assert with_overlay["guard_fingerprint"] == inputs["guard_fingerprint"]
 
 
 def test_read_is_one_snapshot_transaction_without_raw_or_settings_blobs(api_isolated_db, monkeypatch):
@@ -337,6 +353,39 @@ def test_read_is_one_snapshot_transaction_without_raw_or_settings_blobs(api_isol
     serialized = json.dumps(inputs)
     assert SETTINGS_MARKER not in serialized
     assert RAW_MARKER.decode() not in serialized
+
+
+def test_default_analysis_read_never_selects_or_parses_overlay(api_isolated_db, monkeypatch):
+    sid = _seed(db.create_session())
+    statements, _opened = _trace(monkeypatch)
+    inputs = idb.read_analysis_inputs(sid)
+    assert _overlay_row_statements(statements) == []
+    assert len(_digest_statements(statements)) == 1
+    assert all("overlay" not in entry for entry in inputs["files"])
+
+
+def test_corrupt_overlay_text_changes_guard_but_only_include_overlay_rejects_it(api_isolated_db):
+    sid = _seed(db.create_session())
+    guard = idb.read_analysis_inputs(sid)["guard_fingerprint"]
+    _execute("UPDATE instability_files SET overlay_json = '{not json' WHERE session_id = ?", (sid,))
+    lean = idb.read_analysis_inputs(sid)
+    assert lean["guard_fingerprint"] != guard
+    assert [entry["source_file"] for entry in lean["files"]] == ["Banco_1.dxf", "Banco_2.dxf"]
+    with pytest.raises(idb.InstabilityInputInvalid, match="^INSTABILITY_INPUT_INVALID"):
+        idb.read_analysis_inputs(sid, include_overlay=True)
+
+
+def test_save_cas_under_lock_never_parses_overlay(api_isolated_db, monkeypatch):
+    sid = _seed(db.create_session())
+    _execute("UPDATE instability_files SET overlay_json = '{not json' WHERE session_id = ?", (sid,))
+    guard = idb.read_analysis_inputs(sid)["guard_fingerprint"]
+    statements, _opened = _trace(monkeypatch)
+    saved = idb.save_snapshot(sid, expected_guard=guard, crossing_fingerprint=HEX_A, payload={"v": 1})
+    assert saved["guard_fingerprint"] == guard
+    assert statements[0] == "BEGIN IMMEDIATE" and statements[-1] == "COMMIT"
+    assert _overlay_row_statements(statements) == []
+    assert len(_digest_statements(statements)) == 1
+    assert idb.load_snapshot(sid)["payload"] == {"v": 1}
 
 
 def test_reads_leave_every_table_and_session_row_unchanged(api_isolated_db):

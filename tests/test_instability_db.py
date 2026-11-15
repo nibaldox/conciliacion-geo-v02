@@ -427,6 +427,18 @@ def test_identical_replace_keeps_revision_and_empty_revision_is_stable(api_isola
     assert idb.replace_files(sid, [])["revision"] == empty
 
 
+def test_revision_hashes_overlay_text_without_parsing_it(api_isolated_db):
+    sid = db.create_session()
+    item = _new_item("Banco.dxf", b"O")
+    rev = idb.replace_files(sid, [item])["revision"]
+    conn = _raw_conn()
+    conn.execute("UPDATE instability_files SET overlay_json = '{broken' WHERE session_id = ?", (sid,))
+    conn.commit()
+    conn.close()
+    assert idb.files_revision(sid) != rev
+    assert _ids(idb.list_files(sid)) == [item["id"]]
+
+
 def test_database_failure_mid_batch_rolls_back_previous_bank(api_isolated_db):
     sid = db.create_session()
     kept = _new_item("keep.dxf", b"K")
