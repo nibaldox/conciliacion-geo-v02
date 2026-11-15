@@ -82,6 +82,9 @@ def render_step1(config: dict) -> None:
             "Cargar Topografía (STL, OBJ, PLY, DXF)",
             type=["stl", "obj", "ply", "dxf"], key="topo_file")
 
+    from ui.instability_upload import render_instability_upload
+    render_instability_upload()
+
     has_meshes = st.session_state.mesh_design is not None and st.session_state.mesh_topo is not None
 
     if has_meshes:
