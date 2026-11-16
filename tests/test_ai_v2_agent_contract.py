@@ -56,6 +56,8 @@ from core.ai_v2.agent.events import (
 )
 from core.ai_v2.agent.models import (
     AchievementFilterArgs,
+    BlastCorrelationArgs,
+    BlastDamageArgs,
     ExportReportArgs,
     MeshIdArgs,
     NoArgs,
@@ -63,9 +65,12 @@ from core.ai_v2.agent.models import (
     RunReconciliationArgs,
     SectionAutoArgs,
     SectionClickArgs,
+    SectionCurveArgs,
     SectionDefinitionArgs,
+    SectionDeleteArgs,
     SectionIdArgs,
     SectionManualArgs,
+    SectionUpdateArgs,
     ToolRisk,
     ToolSpec,
     ToolState,
@@ -80,12 +85,19 @@ EXPECTED_TOOL_NAMES = {
     "generate_sections_auto",
     "generate_sections_manual",
     "run_reconciliation",
+    "get_settings",
     "get_results_summary",
     "get_profile",
     "get_design_achievement",
     "get_proposed_compliance",
     "query_results",
     "export_report",
+    "get_blast_summary",
+    "get_blast_correlation",
+    "get_blast_damage_model",
+    "update_section",
+    "delete_section",
+    "generate_sections_curve",
 }
 
 ALL_ARGS_MODELS = sorted(
@@ -98,20 +110,86 @@ EXTRA_FIELD_PAYLOADS = {
     SectionManualArgs: {"sections": [{"origin": [0.0, 0.0], "azimuth": 0.0}], "spoof": 1},
     SectionClickArgs: {"origin": [0.0, 0.0], "injected": "x"},
     RunReconciliationArgs: {"resolution": 0.1, "unknown_key": 3},
-    ExportReportArgs: {"format": "excel", "path": "/etc/passwd"},
+    ExportReportArgs: {"format": "excel", "path": "/etc/passwd", "level": ["3065"]},
     MeshIdArgs: {"mesh_id": "abc", "session_id": "other"},
     SectionIdArgs: {"section_id": "0", "force": True},
     NoArgs: {"anything": 1},
     SectionDefinitionArgs: {"origin": [0.0, 0.0], "azimuth": 0.0, "blob": None},
     ResultQueryArgs: {"level": ["3065"], "session_id": "other"},
     AchievementFilterArgs: {"bench": [3], "force": True},
+    BlastCorrelationArgs: {"tolerance": 10.0, "survey_date": "2026-06-01", "session_id": "other"},
+    BlastDamageArgs: {"tolerance": 10.0, "survey_date": "2026-06-01", "section": ["S-01"]},
+    SectionUpdateArgs: {"section_id": 0, "azimuth": 90.0, "hacker": True},
+    SectionDeleteArgs: {"section_id": 0, "force": True},
+    SectionCurveArgs: {"points": [[0.0, 0.0], [1.0, 1.0]], "spacing": 5.0, "hacker": True},
 }
 
 
 class TestCatalog:
-    def test_catalog_has_exactly_14_tools(self) -> None:
-        assert len(AGENT_TOOLS) == 14
+    def test_catalog_has_exactly_21_tools(self) -> None:
+        assert len(AGENT_TOOLS) == 21
         assert {spec.name for spec in AGENT_TOOLS} == EXPECTED_TOOL_NAMES
+
+    def test_get_blast_correlation_is_read_with_frozen_text(self) -> None:
+        spec = TOOL_CATALOG["get_blast_correlation"]
+        assert spec.args_model is BlastCorrelationArgs
+        assert spec.risk is ToolRisk.READ
+        assert spec.description == (
+            "Correlate blast holes with the cross-sections: per section hole count, charge, "
+            "powder factor (g/t) and over/under-break, with units, status and source; optional "
+            "tolerance (m) and survey_date filter."
+        )
+        assert spec.impact_summary == "Solo lectura: sin efecto sobre los datos de la sesión"
+
+    def test_get_blast_damage_model_is_read_with_frozen_text(self) -> None:
+        spec = TOOL_CATALOG["get_blast_damage_model"]
+        assert spec.args_model is BlastDamageArgs
+        assert spec.risk is ToolRisk.READ
+        assert spec.description == (
+            "Fit of over-break versus powder factor across sections, with the number of points "
+            "and fit status; optional tolerance (m) and survey_date."
+        )
+        assert spec.impact_summary == "Solo lectura: sin efecto sobre los datos de la sesión"
+
+    def test_get_blast_summary_is_noargs_read_with_frozen_text(self) -> None:
+        spec = TOOL_CATALOG["get_blast_summary"]
+        assert spec.args_model is NoArgs
+        assert spec.risk is ToolRisk.READ
+        assert spec.description == (
+            "Summarize the session's blast holes: hole count, data status, rock density, "
+            "bench height and inclination convention with their source and status, "
+            "explosive coverage (unknown explosives are never treated as ANFO), "
+            "deduplication and footprint counts."
+        )
+        assert spec.impact_summary == "Solo lectura: sin efecto sobre los datos de la sesión"
+
+    def test_generate_sections_curve_is_replace_with_frozen_text(self) -> None:
+        spec = TOOL_CATALOG["generate_sections_curve"]
+        assert spec.args_model is SectionCurveArgs
+        assert spec.risk is ToolRisk.REPLACE
+        assert spec.state_keys == ("n_sections",)
+        assert spec.state_keys == TOOL_CATALOG["generate_sections_auto"].state_keys
+        assert spec.description == (
+            "Generate cross-sections perpendicular to a polyline (for example a crest "
+            "or contour segment) every `spacing` metres. Sections are appended to the "
+            "existing ones and invalidate the previous analysis."
+        )
+        assert spec.impact_summary == TOOL_CATALOG["generate_sections_auto"].impact_summary
+
+    def test_add_section_click_is_replace_with_frozen_text(self) -> None:
+        spec = TOOL_CATALOG["add_section_click"]
+        assert spec.args_model is SectionClickArgs
+        assert spec.risk is ToolRisk.REPLACE
+        assert spec.state_keys == ("n_results",)
+        assert spec.description == (
+            "Append ONE cross-section at an origin point on the plan view. "
+            "Additive: existing sections are kept. "
+            "Adding a section invalidates the previous analysis; it asks for "
+            "confirmation only when results exist."
+        )
+        assert spec.impact_summary == (
+            "Añade una sección e invalida {count} resultados del análisis actual."
+        )
 
     def test_names_are_unique(self) -> None:
         names = [spec.name for spec in AGENT_TOOLS]
@@ -133,16 +211,23 @@ class TestCatalog:
             ("list_meshes", ToolRisk.READ, (), 30.0, False),
             ("get_mesh_info", ToolRisk.READ, (), 30.0, False),
             ("list_sections", ToolRisk.READ, (), 30.0, False),
-            ("add_section_click", ToolRisk.ADDITIVE, (), 30.0, False),
+            ("add_section_click", ToolRisk.REPLACE, ("n_results",), 30.0, False),
             ("generate_sections_auto", ToolRisk.REPLACE, ("n_sections",), 30.0, False),
             ("generate_sections_manual", ToolRisk.REPLACE, ("n_sections",), 30.0, False),
             ("run_reconciliation", ToolRisk.EXPENSIVE_REPLACE, ("n_results",), 300.0, False),
+            ("get_settings", ToolRisk.READ, (), 30.0, False),
             ("get_results_summary", ToolRisk.READ, (), 30.0, False),
             ("get_profile", ToolRisk.READ, (), 30.0, False),
             ("get_design_achievement", ToolRisk.READ, (), 30.0, False),
             ("get_proposed_compliance", ToolRisk.READ, (), 30.0, False),
             ("query_results", ToolRisk.READ, (), 30.0, False),
             ("export_report", ToolRisk.EXPORT, (), 30.0, True),
+            ("get_blast_summary", ToolRisk.READ, (), 30.0, False),
+            ("get_blast_correlation", ToolRisk.READ, (), 30.0, False),
+            ("get_blast_damage_model", ToolRisk.READ, (), 30.0, False),
+            ("update_section", ToolRisk.REPLACE, ("n_results",), 30.0, False),
+            ("delete_section", ToolRisk.DESTRUCTIVE, ("n_results",), 30.0, False),
+            ("generate_sections_curve", ToolRisk.REPLACE, ("n_sections",), 30.0, False),
         ],
     )
     def test_spec_metadata(
@@ -232,6 +317,176 @@ class TestStrictArgs:
     def test_export_rejects_unknown_format(self) -> None:
         with pytest.raises(ValidationError):
             ExportReportArgs.model_validate({"format": "csv"})
+
+    def test_export_fields_follow_the_frozen_contract(self) -> None:
+        assert set(ExportReportArgs.model_fields) == {
+            "format",
+            "sector",
+            "section",
+            "levels_by_sector",
+            "project",
+            "author",
+        }
+        assert ExportReportArgs.__doc__ is not None
+        assert "literal" in ExportReportArgs.__doc__.lower()
+
+
+class TestSectionEditArgs:
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"name": "Norte"},
+            {"origin": [1.0, 2.0]},
+            {"azimuth": 0.0},
+            {"length": 10.0},
+            {"length_up": 5.0},
+            {"length_down": 5.0},
+            {"sector": ""},
+        ],
+    )
+    def test_update_accepts_any_single_override(self, override: dict) -> None:
+        args = SectionUpdateArgs.model_validate({"section_id": 3, **override})
+        assert args.section_id == 3
+        assert {k: getattr(args, k) for k in override} == override
+
+    def test_update_requires_at_least_one_override(self) -> None:
+        with pytest.raises(ValidationError, match="at least one field"):
+            SectionUpdateArgs.model_validate({"section_id": 0})
+
+    def test_update_explicit_nulls_count_as_no_override(self) -> None:
+        with pytest.raises(ValidationError, match="at least one field"):
+            SectionUpdateArgs.model_validate({"section_id": 0, "name": None, "azimuth": None})
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"azimuth": 360.5},
+            {"azimuth": -0.1},
+            {"length": 0.0},
+            {"length": 10000.5},
+            {"length_up": 0.0},
+            {"length_down": 10001.0},
+            {"origin": [1.0]},
+            {"origin": [1.0, 2.0, 3.0]},
+            {"name": "n" * 101},
+            {"sector": "s" * 101},
+        ],
+    )
+    def test_update_overrides_mirror_section_definition_bounds(self, override: dict) -> None:
+        with pytest.raises(ValidationError):
+            SectionUpdateArgs.model_validate({"section_id": 0, **override})
+
+    @pytest.mark.parametrize("model", [SectionUpdateArgs, SectionDeleteArgs], ids=lambda m: m.__name__)
+    @pytest.mark.parametrize("section_id", [-1, 100000])
+    def test_section_id_outside_0_to_99999_is_rejected(self, model, section_id: int) -> None:
+        payload = {"section_id": section_id, "azimuth": 1.0} if model is SectionUpdateArgs else {"section_id": section_id}
+        with pytest.raises(ValidationError):
+            model.model_validate(payload)
+
+    @pytest.mark.parametrize("model", [SectionUpdateArgs, SectionDeleteArgs], ids=lambda m: m.__name__)
+    def test_section_id_bounds_are_inclusive(self, model) -> None:
+        for section_id in (0, 99999):
+            payload = {"section_id": section_id, "azimuth": 1.0} if model is SectionUpdateArgs else {"section_id": section_id}
+            assert model.model_validate(payload).section_id == section_id
+
+    def test_delete_requires_section_id(self) -> None:
+        with pytest.raises(ValidationError):
+            SectionDeleteArgs.model_validate({})
+
+    def test_section_edit_tools_never_expose_session_or_path(self) -> None:
+        for model in (SectionUpdateArgs, SectionDeleteArgs):
+            assert "session_id" not in model.model_fields
+            assert "path" not in model.model_fields
+
+
+class TestSectionCurveArgs:
+    def test_defaults_mirror_the_rest_model(self) -> None:
+        args = SectionCurveArgs.model_validate({"points": [[0.0, 0.0], [10.0, 0.0]]})
+        assert args.spacing == 10.0
+        assert args.length == 200.0
+        assert args.length_up is None
+        assert args.length_down is None
+        assert args.sector == ""
+
+    def test_docstring_marks_the_bounds_as_agent_restrictions(self) -> None:
+        assert SectionCurveArgs.__doc__ is not None
+        assert "agent restriction" in SectionCurveArgs.__doc__.lower()
+
+    def test_one_point_is_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            SectionCurveArgs.model_validate({"points": [[0.0, 0.0]]})
+
+    def test_more_than_200_points_is_rejected(self) -> None:
+        points = [[float(index), 0.0] for index in range(201)]
+        with pytest.raises(ValidationError):
+            SectionCurveArgs.model_validate({"points": points})
+
+    def test_200_points_are_accepted(self) -> None:
+        points = [[float(index), 0.0] for index in range(200)]
+        assert len(SectionCurveArgs.model_validate({"points": points}).points) == 200
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_coordinate_is_rejected(self, value: float) -> None:
+        with pytest.raises(ValidationError):
+            SectionCurveArgs.model_validate({"points": [[value, 0.0], [1.0, 1.0]]})
+
+    @pytest.mark.parametrize("point", [[0.0], [0.0, 1.0, 2.0]])
+    def test_each_point_must_be_exactly_two_numbers(self, point: list) -> None:
+        with pytest.raises(ValidationError):
+            SectionCurveArgs.model_validate({"points": [point, [1.0, 1.0]]})
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"spacing": 0.0},
+            {"spacing": -1.0},
+            {"spacing": 1000.5},
+            {"spacing": float("nan")},
+            {"length": 0.0},
+            {"length": 10000.5},
+            {"length_up": 0.0},
+            {"length_down": 10001.0},
+            {"sector": "s" * 101},
+        ],
+    )
+    def test_bounds_are_enforced(self, override: dict) -> None:
+        with pytest.raises(ValidationError):
+            SectionCurveArgs.model_validate({"points": [[0.0, 0.0], [1.0, 1.0]], **override})
+
+    def test_spacing_upper_bound_is_inclusive(self) -> None:
+        args = SectionCurveArgs.model_validate({"points": [[0.0, 0.0], [1.0, 1.0]], "spacing": 1000.0})
+        assert args.spacing == 1000.0
+
+
+class TestBlastArgs:
+    @pytest.mark.parametrize("model", [BlastCorrelationArgs, BlastDamageArgs], ids=lambda m: m.__name__)
+    @pytest.mark.parametrize("tolerance", [0.0, -1.0, 100.5, float("nan"), float("inf"), float("-inf")])
+    def test_tolerance_must_be_finite_positive_and_at_most_100(self, model, tolerance) -> None:
+        with pytest.raises(ValidationError):
+            model.model_validate({"tolerance": tolerance})
+
+    @pytest.mark.parametrize("model", [BlastCorrelationArgs, BlastDamageArgs], ids=lambda m: m.__name__)
+    @pytest.mark.parametrize("tolerance", [0.5, 15.0, 100.0])
+    def test_tolerance_accepts_meters_within_bounds(self, model, tolerance) -> None:
+        assert model.model_validate({"tolerance": tolerance}).tolerance == tolerance
+
+    @pytest.mark.parametrize("model", [BlastCorrelationArgs, BlastDamageArgs], ids=lambda m: m.__name__)
+    def test_defaults_leave_tolerance_and_survey_date_unset(self, model) -> None:
+        args = model.model_validate({})
+        assert args.tolerance is None
+        assert args.survey_date is None
+
+    @pytest.mark.parametrize("model", [BlastCorrelationArgs, BlastDamageArgs], ids=lambda m: m.__name__)
+    @pytest.mark.parametrize("value", ["2026-13-01", "01/06/2026", "2026-06-01T10:00", 20260601])
+    def test_survey_date_must_be_iso_date(self, model, value) -> None:
+        with pytest.raises(ValidationError):
+            model.model_validate({"survey_date": value})
+
+    def test_survey_date_parses_to_date(self) -> None:
+        from datetime import date
+
+        args = BlastCorrelationArgs.model_validate({"survey_date": "2026-06-01"})
+        assert args.survey_date == date(2026, 6, 1)
 
 
 class TestToolState:
@@ -476,6 +731,13 @@ class TestAntiDriftAgainstRealRouters:
         from api.routers.sections import SectionClickParams as RealClickParams
 
         assert self._field_names(SectionClickArgs) == self._field_names(RealClickParams)
+
+    def test_section_update_args_match_rest_section_body(self) -> None:
+        from api.routers.sections import SectionCreate as RealSectionBody
+
+        assert self._field_names(SectionUpdateArgs) - {"section_id"} == self._field_names(
+            RealSectionBody
+        )
 
     def test_run_reconciliation_args_match_process_settings(self) -> None:
         from api.schemas import ProcessSettings as RealProcessSettings

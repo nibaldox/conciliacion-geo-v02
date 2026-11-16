@@ -1,4 +1,4 @@
-"""v1 agent tool catalog (14 tools) — plan section 5.3.
+"""v1 agent tool catalog (21 tools) — plan section 5.3.
 
 Each :class:`ToolSpec` derives its JSON schema from the arg model that
 mirrors the REAL router request parameters. No imports from ``api/``:
@@ -16,6 +16,8 @@ from pydantic import BaseModel
 
 from core.ai_v2.agent.models import (
     AchievementFilterArgs,
+    BlastCorrelationArgs,
+    BlastDamageArgs,
     ExportReportArgs,
     MeshIdArgs,
     NoArgs,
@@ -23,8 +25,11 @@ from core.ai_v2.agent.models import (
     RunReconciliationArgs,
     SectionAutoArgs,
     SectionClickArgs,
+    SectionCurveArgs,
+    SectionDeleteArgs,
     SectionIdArgs,
     SectionManualArgs,
+    SectionUpdateArgs,
     ToolRisk,
     ToolSpec,
 )
@@ -72,11 +77,15 @@ AGENT_TOOLS: tuple[ToolSpec, ...] = (
         name="add_section_click",
         description=(
             "Append ONE cross-section at an origin point on the plan view. "
-            "Additive: existing sections are kept."
+            "Additive: existing sections are kept. Adding a section invalidates "
+            "the previous analysis; it asks for confirmation only when results exist."
         ),
         args_model=SectionClickArgs,
-        risk=ToolRisk.ADDITIVE,
-        impact_summary="Añade una sección sin eliminar las existentes",
+        risk=ToolRisk.REPLACE,
+        state_keys=("n_results",),
+        impact_summary=(
+            "Añade una sección e invalida {count} resultados del análisis actual."
+        ),
     ),
     ToolSpec(
         name="generate_sections_auto",
@@ -111,7 +120,8 @@ AGENT_TOOLS: tuple[ToolSpec, ...] = (
             "Run the full reconciliation pipeline (cut sections, extract "
             "bench parameters, compare design vs as-built) over all "
             "sections. Replaces ALL previous results of the session; "
-            "typically takes about 42 seconds."
+            "typically takes about 42 seconds. Uses the session's saved "
+            "detection settings; pass a field only to override it for this run."
         ),
         args_model=RunReconciliationArgs,
         risk=ToolRisk.EXPENSIVE_REPLACE,
@@ -124,6 +134,18 @@ AGENT_TOOLS: tuple[ToolSpec, ...] = (
         description=(
             "Return an aggregate summary of the reconciliation results "
             "(counts per status, sector and section), never full datasets."
+        ),
+        args_model=NoArgs,
+        risk=ToolRisk.READ,
+        impact_summary="Solo lectura: sin efecto sobre los datos de la sesión",
+    ),
+    ToolSpec(
+        name="get_settings",
+        description=(
+            "Return the session's detection settings and the compliance tolerances with units: "
+            "bench height and face angle use neg/pos limits with a 1.5x FUERA DE TOLERANCIA band; "
+            "berm width uses a minimum (below it is NO CUMPLE); inter-ramp and overall angles "
+            "are informative only."
         ),
         args_model=NoArgs,
         risk=ToolRisk.READ,
@@ -185,9 +207,43 @@ AGENT_TOOLS: tuple[ToolSpec, ...] = (
             "list of available levels with counts, and optionally "
             "(include_rows=true) up to row_limit rows with "
             "design vs as-built values and deviations. Use it when the "
-            "user asks about a specific level, bench, sector or status."
+            "user asks about a specific level, bench, sector or status. "
+            "nominal_levels contains export labels by sector; levels_truncated signals omitted exact levels."
         ),
         args_model=ResultQueryArgs,
+        risk=ToolRisk.READ,
+        impact_summary="Solo lectura: sin efecto sobre los datos de la sesión",
+    ),
+    ToolSpec(
+        name="get_blast_summary",
+        description=(
+            "Summarize the session's blast holes: hole count, data status, rock density, "
+            "bench height and inclination convention with their source and status, "
+            "explosive coverage (unknown explosives are never treated as ANFO), "
+            "deduplication and footprint counts."
+        ),
+        args_model=NoArgs,
+        risk=ToolRisk.READ,
+        impact_summary="Solo lectura: sin efecto sobre los datos de la sesión",
+    ),
+    ToolSpec(
+        name="get_blast_correlation",
+        description=(
+            "Correlate blast holes with the cross-sections: per section hole count, charge, "
+            "powder factor (g/t) and over/under-break, with units, status and source; optional "
+            "tolerance (m) and survey_date filter."
+        ),
+        args_model=BlastCorrelationArgs,
+        risk=ToolRisk.READ,
+        impact_summary="Solo lectura: sin efecto sobre los datos de la sesión",
+    ),
+    ToolSpec(
+        name="get_blast_damage_model",
+        description=(
+            "Fit of over-break versus powder factor across sections, with the number of points "
+            "and fit status; optional tolerance (m) and survey_date."
+        ),
+        args_model=BlastDamageArgs,
         risk=ToolRisk.READ,
         impact_summary="Solo lectura: sin efecto sobre los datos de la sesión",
     ),
@@ -195,13 +251,60 @@ AGENT_TOOLS: tuple[ToolSpec, ...] = (
         name="export_report",
         description=(
             "Generate a report export (excel, word, pdf, dxf or images) "
-            "and return its download metadata; never file bytes."
+            "and return its download metadata; never file bytes. Optional "
+            "filters: sector and section (exact names of the session), and "
+            "levels_by_sector (sector -> nominal level labels such as '3065', "
+            "not exact toe elevations). project and author are report "
+            "metadata. dxf takes no filters or metadata; images take filters "
+            "only. This is not a literal mirror of the REST query parameters."
         ),
         args_model=ExportReportArgs,
         risk=ToolRisk.EXPORT,
         idempotent=True,
         impact_summary=(
             "Genera un archivo descargable sin modificar datos de la sesión"
+        ),
+    ),
+    ToolSpec(
+        name="update_section",
+        description=(
+            "Edit one cross-section by its section_id (index from the sections list): "
+            "change only the given fields (name, origin, azimuth, lengths, sector). "
+            "Changing a section invalidates the previous analysis."
+        ),
+        args_model=SectionUpdateArgs,
+        risk=ToolRisk.REPLACE,
+        state_keys=("n_results",),
+        impact_summary="Edita una sección e invalida {count} resultados existentes",
+    ),
+    ToolSpec(
+        name="delete_section",
+        description=(
+            "Delete one cross-section by its section_id. Always asks the user for "
+            "confirmation, invalidates the analysis, and shifts the section_id of "
+            "later sections down by one."
+        ),
+        args_model=SectionDeleteArgs,
+        risk=ToolRisk.DESTRUCTIVE,
+        state_keys=("n_results",),
+        impact_summary=(
+            "Elimina la sección con section_id {section_id} e invalida {count} "
+            "resultados; los section_id posteriores bajan en 1."
+        ),
+    ),
+    ToolSpec(
+        name="generate_sections_curve",
+        description=(
+            "Generate cross-sections perpendicular to a polyline (for example a crest "
+            "or contour segment) every `spacing` metres. Sections are appended to the "
+            "existing ones and invalidate the previous analysis."
+        ),
+        args_model=SectionCurveArgs,
+        risk=ToolRisk.REPLACE,
+        state_keys=("n_sections",),
+        impact_summary=(
+            "Añade secciones e invalida el análisis actual "
+            "({count} secciones existentes)"
         ),
     ),
 )

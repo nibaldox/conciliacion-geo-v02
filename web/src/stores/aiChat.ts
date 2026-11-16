@@ -16,11 +16,12 @@ import {
   fetchProviders,
   readAgentEventStream,
   sendChat,
+  type AgentUiContext,
   type AIProvidersState,
   type ConversationHistoryResponse,
   type SanitizedHistoryMessage,
 } from '../api/aiChat';
-import type { AgentEvent } from '../api/agentChat';
+import type { AgentEvent, AgentToolResultDownload } from '../api/agentChat';
 import { getSessionId } from '../api/client';
 import { INSTABILITY_QUERY_KEYS } from '../api/instabilityKeys';
 import {
@@ -28,6 +29,16 @@ import {
   shouldClearSessionModel,
   type SessionModelSource,
 } from '../utils/chatModelSelection';
+import { useSession } from './session';
+
+const UI_CONTEXT_SECTION_ID_PATTERN = /^\d{1,5}$/;
+
+function currentUiContext(): AgentUiContext | undefined {
+  const { selectedByUser, selectedSection } = useSession.getState();
+  if (!selectedByUser || selectedSection === null) return undefined;
+  if (!UI_CONTEXT_SECTION_ID_PATTERN.test(selectedSection)) return undefined;
+  return { selected_section_id: selectedSection };
+}
 
 export type ChatMessage =
   | { kind: 'user'; id: string; text: string }
@@ -41,6 +52,7 @@ export type ChatMessage =
       status: 'running' | 'ok' | 'error';
       summary: string | null;
       error: string | null;
+      download?: AgentToolResultDownload | null;
     }
   | {
       kind: 'confirmation';
@@ -83,6 +95,9 @@ export const WRITE_TOOL_QUERY_KEYS: Record<string, ReadonlyArray<ReadonlyArray<s
   generate_sections_auto: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
   generate_sections_manual: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
   add_section_click: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
+  generate_sections_curve: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
+  update_section: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
+  delete_section: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
   run_reconciliation: [
     ['process-status'],
     ['results'],
@@ -91,6 +106,8 @@ export const WRITE_TOOL_QUERY_KEYS: Record<string, ReadonlyArray<ReadonlyArray<s
     [...INSTABILITY_QUERY_KEYS.files],
     [...INSTABILITY_QUERY_KEYS.overlay],
     [...INSTABILITY_QUERY_KEYS.crossing],
+    ['blast-correlation'],
+    ['blast-damage-model'],
   ],
 };
 
@@ -601,12 +618,14 @@ export const useAIChat = create<AIChatState>((set, get) => ({
         ],
       }));
       try {
+        const uiContext = currentUiContext();
         const response = await sendChat(
           {
             message,
             provider: plan.provider,
             model: plan.model,
             conversation_id: get().conversationId ?? undefined,
+            ...(uiContext ? { ui_context: uiContext } : {}),
           },
           { signal: controller.signal },
         );
@@ -814,6 +833,7 @@ export const useAIChat = create<AIChatState>((set, get) => ({
         const index = state.messages.findIndex(
           (m) => m.kind === 'tool' && m.invocationId === event.invocation_id,
         );
+        const download = event.download ? { download: event.download } : {};
         const messages = [...state.messages];
         if (index >= 0) {
           const card = messages[index] as Extract<
@@ -825,6 +845,7 @@ export const useAIChat = create<AIChatState>((set, get) => ({
             status: event.ok ? 'ok' : 'error',
             summary: event.summary,
             error: event.error,
+            ...download,
           };
         } else {
           messages.push({
@@ -835,6 +856,7 @@ export const useAIChat = create<AIChatState>((set, get) => ({
             status: event.ok ? 'ok' : 'error',
             summary: event.summary,
             error: event.error,
+            ...download,
           });
         }
         set({ messages });
