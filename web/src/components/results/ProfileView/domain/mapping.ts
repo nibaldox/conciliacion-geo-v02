@@ -103,6 +103,22 @@ type RawBench = {
   floor_elevation?: number | null;
 };
 
+/** Texto recortado; `null` si está vacío, ausente o solo tiene espacios. */
+function trimmedOrNull(value: string | null | undefined): string | null {
+  const trimmed = value?.trim() ?? '';
+  return trimmed === '' ? null : trimmed;
+}
+
+/**
+ * Cota nominal de diseño del banco. Misma regla que el Dashboard
+ * (`dashboard/geotechSelectors.ts`): `level_nominal` y, si falta, `level`.
+ * Solo aplica a comparaciones MATCH (`designComparison` ya viene filtrado).
+ */
+function toDesignLevel(designComparison: ComparisonResultDto | null): string | null {
+  if (designComparison == null) return null;
+  return trimmedOrNull(designComparison.level_nominal) ?? trimmedOrNull(designComparison.level);
+}
+
 /**
  * Build a domain Bench from a `BenchParams` (raw topo extraction)
  * plus a `ComparisonResult | null` (if one exists for this bench).
@@ -124,6 +140,7 @@ export function toBench(
     toeElevation: raw.toe_elevation,
     toeDistance: raw.toe_distance,
     designBenchNumber: designComparison?.bench_num ?? null,
+    designLevel: toDesignLevel(designComparison),
     height: raw.bench_height,
     designHeight: designComparison?.height_design ?? null,
     faceAngle: raw.face_angle,

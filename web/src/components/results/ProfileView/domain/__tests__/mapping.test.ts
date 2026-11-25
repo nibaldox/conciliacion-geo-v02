@@ -286,6 +286,40 @@ describe('toBench', () => {
   it('keeps bermWidth: 0 as a real measurement (not null)', () => {
     expect(toBench({ ...rawBench, berm_width: 0 }, null).bermWidth).toBe(0);
   });
+
+  describe('designLevel (cota nominal del banco de diseño)', () => {
+    it('uses the nominal level of a MATCH comparison', () => {
+      const bench = toBench(rawBench, makeComparison({ type: 'MATCH', level: '3058', level_nominal: '3056' }));
+      expect(bench.designLevel).toBe('3056');
+    });
+
+    it.each([
+      ['blank', '   '],
+      ['empty', ''],
+      ['null', null],
+      ['absent', undefined],
+    ])('falls back to the MATCH level when the nominal level is %s', (_label, nominal) => {
+      const bench = toBench(rawBench, makeComparison({ level: '3080', level_nominal: nominal }));
+      expect(bench.designLevel).toBe('3080');
+    });
+
+    it('trims the nominal level and the fallback level', () => {
+      expect(toBench(rawBench, makeComparison({ level: ' 3058 ', level_nominal: ' 3056 ' })).designLevel).toBe('3056');
+      expect(toBench(rawBench, makeComparison({ level: ' 3080 ', level_nominal: null })).designLevel).toBe('3080');
+    });
+
+    it('returns null when the MATCH has neither a nominal nor a usable level', () => {
+      expect(toBench(rawBench, makeComparison({ level: '  ', level_nominal: '' })).designLevel).toBeNull();
+    });
+
+    it.each(['MISSING', 'EXTRA'] as const)('returns null for a %s comparison', (type) => {
+      expect(toBench(rawBench, makeComparison({ type, level: '3080', level_nominal: '3056' })).designLevel).toBeNull();
+    });
+
+    it('returns null when there is no comparison', () => {
+      expect(toBench(rawBench, null).designLevel).toBeNull();
+    });
+  });
 });
 
 // ─── toBenches ──────────────────────────────────────────────
