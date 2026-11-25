@@ -262,7 +262,8 @@
     "section_select_default": "— Select section —",
     "section_option": "{{name}} (Az: {{azimuth}}° — {{sector}})",
     "select_section_label": "Section:",
-    "footer_status": "Awaiting operator action"
+    "footer_status": "Awaiting operator action",
+    "section_option_no_sector": "{{name}} (Az: {{azimuth}}°)"
   },
   "table": {
     "empty": "No results available. Run the process first.",
@@ -1040,9 +1041,10 @@
     "format_pdf": "Executive PDF",
     "format_pdf_desc": "Summary report ready to share",
     "format_dxf": "DXF",
-    "format_dxf_desc": "Profiles and sections for CAD software",
+    "format_dxf_desc": "Profiles and sections for CAD software. Filters and project data do not apply.",
     "format_images": "Images",
-    "format_images_desc": "Each section profile as PNG, zipped"
+    "format_images_desc": "Each section profile as PNG, zipped",
+    "format_excel_desc_no_blast": "Read me, Summary, Benches, Sections and Sector-Level"
   },
   "ai": {
     "title": "AI Model Configuration",
@@ -1068,7 +1070,8 @@
     "download_filename": "AI_Reconciliation_Report.md"
   },
   "sessionRecovery": {
-    "failed": "The requested session could not be restored. Check that the ID is correct and that the session is still available."
+    "failed": "The requested session could not be restored. Check that the ID is correct and that the session is still available.",
+    "dismiss": "Dismiss notice"
   },
   "sidebar": {
     "expand": "Expand sidebar",
@@ -1254,7 +1257,8 @@
     "close": "Close modal / banner",
     "help": "Show this dialog",
     "language": "Toggle language",
-    "press_esc": "Press Esc to close."
+    "press_esc": "Press Esc to close.",
+    "go_view": "Go to view: 1 Dashboard · 2 Profiles · 3 3D view · 4 Blast · 5 Export"
   },
   "ai_reporter": {
     "title": "AI Reporter",
@@ -1327,7 +1331,7 @@
   "profileView": {
     "empty": {
       "title": "Select a section",
-      "body": "Choose a cross-section from the previous step to view its profile."
+      "body": "Choose a section in the selector above to see its profile."
     },
     "header": {
       "eyebrow": "Section",
@@ -1381,7 +1385,7 @@
       "comparison": "D: design · R: actual · Height and berm in meters; angle in degrees",
       "columns": {
         "benchNumber": "#",
-        "crestElevation": "Elev (m)",
+        "crestElevation": "Actual crest (m)",
         "designHeight": "Height (D)",
         "height": "Height (R)",
         "designAngle": "Angle (D)",
@@ -1389,8 +1393,9 @@
         "designBerm": "Berm (D)",
         "bermWidth": "Berm (R)",
         "status": "Status",
-        "floor": "Floor (m)",
-        "score": "Score"
+        "floor": "Actual floor (m)",
+        "score": "Score",
+        "designLevel": "Design level (m)"
       }
     },
     "surfaces": {
@@ -1654,7 +1659,8 @@
       "crest_sign_note": "+ = retreat / crest loss",
       "angle_flatter": "{{count}} of {{total}} flatter (median {{median}}°)",
       "angle_steeper": "{{count}} steeper",
-      "height_over_under": "{{over}} over · {{under}} under tolerance"
+      "height_over_under": "{{over}} over · {{under}} under tolerance",
+      "berm_non_truncated_basis": "in {{n}} non-truncated design berms"
     },
     "byLevel": {
       "title": "Performance by Bench / Level",
@@ -1663,7 +1669,9 @@
       "not_built": "Not built",
       "score": "Score",
       "small_sample": "Small sample (n={{n}})",
-      "filter_by_level": "Filter by level"
+      "filter_by_level": "Filter by level",
+      "extra": "Extra",
+      "extra_hint": "Topography benches with no design bench at this level"
     },
     "priority": {
       "title": "Priority Corrective Actions",
@@ -1847,9 +1855,9 @@
     "status_processing": "Processing",
     "status_complete": "Analysis complete",
     "empty_mesh_title": "Start by loading your surfaces",
-    "empty_mesh_desc": "You need the design surface and the as-built topography (STL, OBJ or DXF) to compare.",
+    "empty_mesh_desc": "You need the design surface and the as-built topography (STL, OBJ, PLY or DXF) to compare.",
     "empty_mesh_cta": "Load surfaces",
-    "empty_demo_cta": "Try demo data",
+    "empty_demo_cta": "Try with sample data",
     "empty_sections_title": "Define where to cut",
     "empty_sections_desc": "Create at least one cross-section on the surface to extract benches and berms.",
     "empty_sections_cta": "Define sections",
@@ -1859,7 +1867,9 @@
     "view_locked": "Requires completing the workflow",
     "views_nav": "Analysis views",
     "detail_table": "Detailed comparison table",
-    "shortcut": "Shortcut: {{key}}"
+    "shortcut": "Shortcut: {{key}}",
+    "status_design_only": "Design loaded",
+    "status_topo_only": "Topography loaded"
   },
   "profiles": {
     "mode_grid": "Grid",
@@ -1899,7 +1909,8 @@
       "request_failed": "The server rejected the request: {{detail}}",
       "network_error": "No connection to the server; please try again.",
       "cleared": "Conversation removed from the server. Starting a new conversation.",
-      "download_failed": "The generated file could not be downloaded; please try again."
+      "download_failed": "The generated file could not be downloaded; please try again.",
+      "empty_response": "The model finished without replying. Try again or rephrase the question."
     },
     "model": {
       "session_label": "Model loaded in the local AI server (this session only)",
@@ -2046,5 +2057,10 @@
       "se": "Resize panel (bottom-right corner)",
       "sw": "Resize panel (bottom-left corner)"
     }
+  },
+  "errorBoundary": {
+    "title": "This view could not be displayed",
+    "hint": "The other views are still available in the top bar.",
+    "retry": "Retry"
   }
 }

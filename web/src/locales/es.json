@@ -85,7 +85,7 @@
     "banner_error": "No se pudo cargar el modo demo: {{error}}",
     "exit": "Salir del demo",
     "try_title": "¿Sin datos propios?",
-    "try_subtitle": "Probá la app con un pit sintético de 4 bancos. Sin subir nada, sin esperar al backend. Se carga al instante desde el CDN.",
+    "try_subtitle": "Prueba la app con un pit sintético de 4 bancos. Sin subir nada, sin esperar al backend. Se carga al instante desde el CDN.",
     "try_button": "▶ Probar con datos de ejemplo",
     "try_compact": "Probar con datos de ejemplo"
   },
@@ -262,7 +262,8 @@
     "section_select_default": "— Seleccionar sección —",
     "section_option": "{{name}} (Az: {{azimuth}}° — {{sector}})",
     "select_section_label": "Sección:",
-    "footer_status": "Awaiting operator action"
+    "footer_status": "Awaiting operator action",
+    "section_option_no_sector": "{{name}} (Az: {{azimuth}}°)"
   },
   "table": {
     "empty": "No hay resultados disponibles. Ejecuta el procesamiento primero.",
@@ -1040,9 +1041,10 @@
     "format_pdf": "PDF ejecutivo",
     "format_pdf_desc": "Informe resumido listo para compartir",
     "format_dxf": "DXF",
-    "format_dxf_desc": "Perfiles y secciones para software CAD",
+    "format_dxf_desc": "Perfiles y secciones para software CAD. No aplica filtros ni datos del proyecto.",
     "format_images": "Imágenes",
-    "format_images_desc": "Perfil de cada sección en PNG, comprimido en ZIP"
+    "format_images_desc": "Perfil de cada sección en PNG, comprimido en ZIP",
+    "format_excel_desc_no_blast": "Léeme, Resumen, Bancos, Secciones y Sector-Nivel"
   },
   "ai": {
     "title": "Configuración del Modelo IA",
@@ -1068,7 +1070,8 @@
     "download_filename": "Informe_IA_Conciliacion.md"
   },
   "sessionRecovery": {
-    "failed": "No se pudo restaurar la sesión indicada. Compruebe que el identificador sea correcto y que la sesión siga disponible."
+    "failed": "No se pudo restaurar la sesión indicada. Compruebe que el identificador sea correcto y que la sesión siga disponible.",
+    "dismiss": "Cerrar aviso"
   },
   "sidebar": {
     "expand": "Expandir panel",
@@ -1254,7 +1257,8 @@
     "close": "Cerrar modal / banner",
     "help": "Mostrar este diálogo",
     "language": "Cambiar idioma",
-    "press_esc": "Presione Esc para cerrar."
+    "press_esc": "Presione Esc para cerrar.",
+    "go_view": "Ir a la vista: 1 Dashboard · 2 Perfiles · 3 Vista 3D · 4 Tronadura · 5 Exportar"
   },
   "ai_reporter": {
     "title": "AI Reporter",
@@ -1327,7 +1331,7 @@
   "profileView": {
     "empty": {
       "title": "Selecciona una sección",
-      "body": "Elige una sección transversal del paso anterior para ver su perfil."
+      "body": "Elige una sección en el selector de arriba para ver su perfil."
     },
     "header": {
       "eyebrow": "Sección",
@@ -1381,7 +1385,7 @@
       "comparison": "D: diseño · R: real · Altura y berma en metros; ángulo en grados",
       "columns": {
         "benchNumber": "#",
-        "crestElevation": "Cota (m)",
+        "crestElevation": "Cresta real (m)",
         "designHeight": "Alt (D)",
         "height": "Alt (R)",
         "designAngle": "Áng (D)",
@@ -1389,8 +1393,9 @@
         "designBerm": "Berma (D)",
         "bermWidth": "Berma (R)",
         "status": "Estado",
-        "floor": "Piso (m)",
-        "score": "Puntaje"
+        "floor": "Piso real (m)",
+        "score": "Puntaje",
+        "designLevel": "Cota diseño (m)"
       }
     },
     "surfaces": {
@@ -1654,7 +1659,8 @@
       "crest_sign_note": "+ = retroceso / pérdida de cresta",
       "angle_flatter": "{{count}} de {{total}} más tendidos (mediana {{median}}°)",
       "angle_steeper": "{{count}} más empinados",
-      "height_over_under": "{{over}} sobre · {{under}} bajo tolerancia"
+      "height_over_under": "{{over}} sobre · {{under}} bajo tolerancia",
+      "berm_non_truncated_basis": "en {{n}} bermas de diseño no truncadas"
     },
     "byLevel": {
       "title": "Desempeño por Banco / Cota",
@@ -1663,7 +1669,9 @@
       "not_built": "No const.",
       "score": "Score",
       "small_sample": "Muestra pequeña (n={{n}})",
-      "filter_by_level": "Filtrar por cota"
+      "filter_by_level": "Filtrar por cota",
+      "extra": "Adic.",
+      "extra_hint": "Bancos topográficos sin banco de diseño en esa cota"
     },
     "priority": {
       "title": "Acciones Prioritarias de Corrección",
@@ -1847,9 +1855,9 @@
     "status_processing": "Procesando",
     "status_complete": "Análisis completo",
     "empty_mesh_title": "Comience cargando sus superficies",
-    "empty_mesh_desc": "Necesita la superficie de diseño y la topografía as-built (STL, OBJ o DXF) para comparar.",
+    "empty_mesh_desc": "Necesita la superficie de diseño y la topografía as-built (STL, OBJ, PLY o DXF) para comparar.",
     "empty_mesh_cta": "Cargar superficies",
-    "empty_demo_cta": "Probar con datos demo",
+    "empty_demo_cta": "Probar con datos de ejemplo",
     "empty_sections_title": "Defina dónde cortar",
     "empty_sections_desc": "Cree al menos una sección transversal sobre la superficie para extraer bancos y bermas.",
     "empty_sections_cta": "Definir secciones",
@@ -1859,7 +1867,9 @@
     "view_locked": "Requiere completar el flujo",
     "views_nav": "Vistas de análisis",
     "detail_table": "Tabla detallada de comparación",
-    "shortcut": "Atajo: {{key}}"
+    "shortcut": "Atajo: {{key}}",
+    "status_design_only": "Diseño cargado",
+    "status_topo_only": "Topografía cargada"
   },
   "profiles": {
     "mode_grid": "Grilla",
@@ -1899,7 +1909,8 @@
       "request_failed": "El servidor rechazó la solicitud: {{detail}}",
       "network_error": "Sin conexión con el servidor; inténtalo de nuevo.",
       "cleared": "Conversación eliminada del servidor. Comenzando una conversación nueva.",
-      "download_failed": "No se pudo descargar el archivo generado; inténtalo de nuevo."
+      "download_failed": "No se pudo descargar el archivo generado; inténtalo de nuevo.",
+      "empty_response": "El modelo terminó sin responder. Intenta de nuevo o reformula la pregunta."
     },
     "model": {
       "session_label": "Modelo cargado en el servidor de IA local (solo esta sesión)",
@@ -2046,5 +2057,10 @@
       "se": "Redimensionar panel (esquina inferior derecha)",
       "sw": "Redimensionar panel (esquina inferior izquierda)"
     }
+  },
+  "errorBoundary": {
+    "title": "No se pudo mostrar esta vista",
+    "hint": "Las demás vistas siguen disponibles en la barra superior.",
+    "retry": "Reintentar"
   }
 }

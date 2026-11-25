@@ -89,7 +89,7 @@ describe('App workspace empty states', () => {
     const user = userEvent.setup();
     useSession.setState({ activeWorkspaceView: 'dashboard' });
     renderApp();
-    await user.click(await screen.findByRole('button', { name: 'Probar con datos demo' }));
+    await user.click(await screen.findByRole('button', { name: 'Probar con datos de ejemplo' }));
     expect(apiState.startDemo).toHaveBeenCalledOnce();
   });
 
@@ -97,7 +97,7 @@ describe('App workspace empty states', () => {
     useSession.setState({ activeWorkspaceView: 'dashboard', demoMode: true });
     renderApp();
     expect(await screen.findByRole('button', { name: 'Cargar superficies' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Probar con datos demo' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Probar con datos de ejemplo' })).not.toBeInTheDocument();
   });
 
   it('opens the sections step and switches to the 3D view when sections are missing', async () => {
