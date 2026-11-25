@@ -150,6 +150,7 @@ _OBSERVATION_PRESERVE_KEYS = frozenset(
         "n_matched_rows",
         "n_compared_benches",
         "n_truncated_berm_design",
+        "n_sections",
         "counts_meaning",
         "levels_truncated",
         "warnings",

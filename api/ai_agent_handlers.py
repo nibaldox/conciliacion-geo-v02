@@ -75,13 +75,11 @@ _COUNTS_MEANING_RESULTS = (
     "no construidos, extra…); n_compared_benches = bancos comparados (MATCH)"
 )
 _COUNTS_MEANING_QUERY = (
-    "n_matched_rows = filas de resultado que pasan el filtro (todas las "
-    "clasificaciones: comparados, no construidos, extra…); n_compared_benches "
-    "= bancos comparados (MATCH) con el mismo filtro; n_truncated_berm_design "
-    "= bancos comparados cuya berma de diseño en la sección es menor que el "
-    "mínimo (la sección corta la berma de diseño: su falla de berma no implica "
-    "necesariamente un defecto constructivo). Las filas no son secciones: para "
-    "contar secciones usa la lista de secciones."
+    "n_matched_rows = filas del filtro (comparados, no construidos, extra); "
+    "n_compared_benches = bancos comparados (MATCH); n_truncated_berm_design = "
+    "bancos comparados con berma de diseño cortada por la sección (no implica "
+    "defecto constructivo); n_sections = secciones distintas del filtro "
+    "(sections viene recortada: no la cuentes)."
 )
 
 _STATUS_FIELDS: Tuple[str, ...] = (
@@ -1541,6 +1539,7 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         "n_matched_rows": len(filtered),
         "n_compared_benches": counters["type"].get(_COMPARED_TYPE, 0),
         "n_truncated_berm_design": n_truncated_berm,
+        "n_sections": len(ranked),
         "counts_meaning": _COUNTS_MEANING_QUERY,
         "sections_order": _SECTIONS_ORDER,
         "pct_by_parameter": {
