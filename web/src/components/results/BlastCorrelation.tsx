@@ -126,7 +126,8 @@ export function BlastCorrelation({ presentation = 'legacy', onData }: BlastCorre
   const setSurveyDate = isAnalysis ? setStoreSurveyDate : setLocalSurveyDate;
   const { data: definitions } = useBlastDefinitions();
   const { data, isLoading, error } = useBlastCorrelation(surveyDate || undefined);
-  const legacyNotice = data?.data_status === 'legacy_reimport_required' ? <BlastLegacyNotice onData={openData} /> : null;
+  // In analysis the BlastWorkspace container already shows this notice.
+  const legacyNotice = !isAnalysis && data?.data_status === 'legacy_reimport_required' ? <BlastLegacyNotice onData={openData} /> : null;
   const temporalControl = <BlastTemporalFilter surveyDate={surveyDate} onApply={setSurveyDate} metadata={data?.temporal_filter} />;
   const refreshAnalysis = () => Promise.all([
     qc.invalidateQueries({ queryKey: ['blast-correlation'] }),
@@ -213,7 +214,7 @@ export function BlastCorrelation({ presentation = 'legacy', onData }: BlastCorre
       </section>
 
       <div className="grid grid-cols-1 gap-6 2xl:grid-cols-2">
-        <PowderFactorDamagePanel surveyDate={surveyDate || undefined} totalSections={rows.length} onData={openData} />
+        <PowderFactorDamagePanel surveyDate={surveyDate || undefined} totalSections={rows.length} />
         <BlastHistogramChart carga={data?.kg_per_meter ?? carga} loadedColumn={data?.kg_per_meter_loaded_column ?? []} descarga={descarga} definitions={definitions} />
       </div>
 
