@@ -21,6 +21,11 @@ export default defineConfig({
   // the deploy environment.  See web/README-deploy.md.
   base: process.env.VITE_BASE ?? '/conciliacion-geo-v02/',
 
+  // Dependency cache per worktree. web/node_modules is a symlink shared
+  // between worktrees, so the default node_modules/.vite would be shared too
+  // and a second dev server would rewrite the cache the first one is serving.
+  cacheDir: path.resolve(__dirname, '.vite'),
+
   plugins: [
     react(),
     tailwindcss(),
