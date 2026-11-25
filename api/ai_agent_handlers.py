@@ -148,7 +148,12 @@ def _level_sort_key(level: str) -> Tuple[int, float, str]:
 
 
 def _pct_entry(counter: Counter) -> Dict[str, Any]:
-    """Precomputed percentages over evaluable rows (not ``-``/empty/None)."""
+    """Percentages over the compared benches (MATCH rows) only.
+
+    The denominator is the count of compared rows whose status is evaluable
+    (not ``-``/empty/None). MISSING and EXTRA rows must be excluded by the
+    caller: their status is not a measurement of the bench.
+    """
     counts = {
         key: n
         for key, n in counter.items()
@@ -1395,8 +1400,9 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
     dashboard's global weighted score (the UI figure) computed over the
     filtered rows so the model never has to compute it itself.
     ``pct_by_parameter`` returns
-    precomputed percentages over evaluable rows (statuses other than
-    ``-``, empty or None) so the model never has to compute them itself.
+    precomputed percentages over the evaluable compared benches (MATCH rows
+    whose status is not ``-``, empty or None) so the model never has to
+    compute them itself; MISSING and EXTRA rows never enter that denominator.
     """
     from api.routers.process import _filter_comparisons
 
@@ -1416,12 +1422,18 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         ]
 
     counters: Dict[str, Counter] = {field: Counter() for field in _ALL_FIELDS}
+    compared_counters: Dict[str, Counter] = {
+        status_field: Counter() for status_field in _PARAMETER_STATUS_FIELDS.values()
+    }
     sections: Dict[str, Dict[str, Any]] = {}
     for row in filtered:
         fields = {field: row.get(field) for field in _ALL_FIELDS}
         fields["section"] = row.get("section")
         fields["section_score"] = row.get("section_score")
         _absorb_row(fields, counters, sections)
+        if row.get("type") == _COMPARED_TYPE:
+            for status_field, compared in compared_counters.items():
+                compared[fields.get(status_field)] += 1
     ranked = sorted(sections.items(), key=_section_rank_key)
     shown = ranked[:_MAX_SECTION_ENTRIES]
 
@@ -1493,7 +1505,7 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         "counts_meaning": _COUNTS_MEANING_QUERY,
         "sections_order": _SECTIONS_ORDER,
         "pct_by_parameter": {
-            param: _pct_entry(counters[status_field])
+            param: _pct_entry(compared_counters[status_field])
             for param, status_field in _PARAMETER_STATUS_FIELDS.items()
         },
         "status_by_parameter": {
