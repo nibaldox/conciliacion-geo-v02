@@ -267,6 +267,13 @@ interface AIChatState {
   sessionModel: string;
   sessionModelSource: SessionModelSource;
   notice: ChatNotice | null;
+  /**
+   * True from the start of a turn until the first output event (text with
+   * content, tool call/result, confirmation or error). A `done` with
+   * finish_reason 'stop' that still sees it set means the model ended
+   * silently (contrato C7).
+   */
+  turnAwaitingOutput: boolean;
   abortController: AbortController | null;
   writeResultObserver: ((toolName: string) => void) | null;
 
@@ -304,6 +311,7 @@ const initialState = {
   sessionModel: '',
   sessionModelSource: 'none' as SessionModelSource,
   notice: null as ChatNotice | null,
+  turnAwaitingOutput: false,
   abortController: null as AbortController | null,
   writeResultObserver: null as ((toolName: string) => void) | null,
 };
@@ -456,6 +464,21 @@ async function readErrorDetail(response: Response): Promise<string | null> {
   }
 }
 
+/**
+ * Whether one agent event proves the model produced something this turn
+ * (contrato C7). `done` only closes the turn; an empty `text` carries no reply.
+ */
+function isTurnOutput(event: AgentEvent): boolean {
+  switch (event.type) {
+    case 'done':
+      return false;
+    case 'text':
+      return typeof event.content === 'string' && event.content !== '';
+    default:
+      return true;
+  }
+}
+
 export const useAIChat = create<AIChatState>((set, get) => ({
   ...initialState,
 
@@ -604,6 +627,7 @@ export const useAIChat = create<AIChatState>((set, get) => ({
       set((current) => ({
         streaming: true,
         notice: null,
+        turnAwaitingOutput: true,
         activeTextId: null,
         abortController: controller,
         acceptedDraft: { id: userId, text: message },
@@ -778,6 +802,9 @@ export const useAIChat = create<AIChatState>((set, get) => ({
   setWriteResultObserver: (observer) => set({ writeResultObserver: observer }),
 
   applyAgentEvent: (event: AgentEvent) => {
+    if (get().turnAwaitingOutput && isTurnOutput(event)) {
+      set({ turnAwaitingOutput: false });
+    }
     switch (event.type) {
       case 'text':
         set((state) => {
@@ -899,11 +926,24 @@ export const useAIChat = create<AIChatState>((set, get) => ({
         }));
         break;
       case 'done':
-        set(
-          event.finish_reason !== 'confirmation_required'
-            ? { pendingConfirmation: null, activeTextId: null }
-            : { activeTextId: null },
-        );
+        set((state) => {
+          const emptyTurn =
+            event.finish_reason === 'stop' && state.turnAwaitingOutput;
+          return {
+            ...(event.finish_reason !== 'confirmation_required'
+              ? { pendingConfirmation: null, activeTextId: null }
+              : { activeTextId: null }),
+            turnAwaitingOutput: false,
+            ...(emptyTurn
+              ? {
+                  notice: {
+                    severity: 'warning' as const,
+                    key: 'aiChat.notice.empty_response',
+                  },
+                }
+              : {}),
+          };
+        });
         break;
     }
   },
@@ -933,6 +973,7 @@ async function resumeConfirmation(
   set((state) => ({
     streaming: true,
     notice: null,
+    turnAwaitingOutput: true,
     abortController: controller,
     messages: state.messages.map((message) =>
       message.kind === 'confirmation' && message.invocationId === invocationId
