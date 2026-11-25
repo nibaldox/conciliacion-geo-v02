@@ -217,7 +217,7 @@ function WorkspaceRouter({ aiFirst }: { aiFirst: boolean }) {
       return null;
   }
   })();
-  return <div key={activeWorkspaceView} className="workspace-view h-full min-h-0">{content}</div>;
+  return <div key={activeWorkspaceView} className="workspace-view h-full min-h-0"><ErrorBoundary>{content}</ErrorBoundary></div>;
 }
 
 function LoadingSpinner() {

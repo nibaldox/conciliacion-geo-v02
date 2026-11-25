@@ -1,4 +1,6 @@
 import { Component, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Button } from './ui/Button';
 
 interface Props {
   children: ReactNode;
@@ -8,6 +10,21 @@ interface Props {
 interface State {
   hasError: boolean;
   error?: Error;
+}
+
+function DefaultErrorFallback({ error, onRetry }: { error?: Error; onRetry: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-col items-center justify-center p-8 text-center">
+      <div aria-hidden="true" className="text-4xl mb-4">⚠️</div>
+      <h3 className="text-lg font-bold text-text-primary mb-2">{t('errorBoundary.title')}</h3>
+      <p className="text-sm text-text-secondary mb-2">{t('errorBoundary.hint')}</p>
+      {error?.message && <p className="text-xs text-text-muted mb-4">{error.message}</p>}
+      <Button variant="primary" size="sm" onClick={onRetry}>
+        {t('errorBoundary.retry')}
+      </Button>
+    </div>
+  );
 }
 
 export class ErrorBoundary extends Component<Props, State> {
@@ -24,17 +41,10 @@ export class ErrorBoundary extends Component<Props, State> {
     if (this.state.hasError) {
       if (this.props.fallback) return this.props.fallback;
       return (
-        <div className="flex flex-col items-center justify-center p-8 text-center">
-          <div className="text-4xl mb-4">⚠️</div>
-          <h3 className="text-lg font-bold text-gray-800 mb-2">Error al cargar el componente</h3>
-          <p className="text-sm text-gray-500 mb-4">{this.state.error?.message}</p>
-          <button
-            onClick={() => this.setState({ hasError: false })}
-            className="px-4 py-2 bg-mine-blue text-white rounded-lg text-sm hover:bg-blue-800"
-          >
-            Reintentar
-          </button>
-        </div>
+        <DefaultErrorFallback
+          error={this.state.error}
+          onRetry={() => this.setState({ hasError: false })}
+        />
       );
     }
     return this.props.children;
