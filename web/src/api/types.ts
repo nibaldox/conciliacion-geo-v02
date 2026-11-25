@@ -540,7 +540,7 @@ export interface BlastHolesOnProfileResponse extends BlastResponseProvenance {
 // snake_case to match the JSON wire format, consistent with the rest
 // of the types in this file (e.g. BlastHolesOnProfileResponse).
 
-export type BlastDataStatus = 'current' | 'legacy_reimport_required';
+export type BlastDataStatus = 'current' | 'legacy_reimport_required' | 'no_data';
 
 export interface BlastResponseProvenance {
   data_status?: BlastDataStatus;

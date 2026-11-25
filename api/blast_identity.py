@@ -2,10 +2,10 @@ import hashlib
 import math
 import numbers
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 
-def blast_data_status(settings: Mapping[str, Any]) -> dict[str, Any]:
+def blast_data_status(settings: Mapping[str, Any], has_holes: Optional[bool] = None) -> dict[str, Any]:
     try:
         from core.blast_hole_consolidation import BLAST_ALGORITHM_VERSION
     except ImportError:
@@ -13,6 +13,11 @@ def blast_data_status(settings: Mapping[str, Any]) -> dict[str, Any]:
     version = settings.get("blast_algorithm_version")
     if not isinstance(version, str):
         version = None
+    if has_holes is None:
+        holes = settings.get("blast_holes")
+        has_holes = isinstance(holes, list) and len(holes) > 0
+    if not has_holes:
+        return {"data_status": "no_data", "algorithm_version": version}
     return {
         "data_status": "current" if BLAST_ALGORITHM_VERSION is not None and version == BLAST_ALGORITHM_VERSION else "legacy_reimport_required",
         "algorithm_version": version,

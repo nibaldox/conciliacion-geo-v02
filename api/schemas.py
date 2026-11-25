@@ -402,7 +402,7 @@ class BlastHoleOnProfile(BaseModel):
 
 
 class BlastHolesOnProfileResponse(BaseModel):
-    data_status: Literal["current", "legacy_reimport_required"] = "legacy_reimport_required"
+    data_status: Literal["current", "legacy_reimport_required", "no_data"] = "legacy_reimport_required"
     algorithm_version: Optional[str] = None
     section_id: str
     mesh_id: str
@@ -440,7 +440,7 @@ class BlastCorrelationRowSchema(BaseModel):
 
 
 class BlastDataStatus(BaseModel):
-    data_status: Literal["current", "legacy_reimport_required"] = "legacy_reimport_required"
+    data_status: Literal["current", "legacy_reimport_required", "no_data"] = "legacy_reimport_required"
     algorithm_version: Optional[str] = None
 
 

@@ -888,7 +888,7 @@ async def upload_blast_csv(
     from fastapi.responses import JSONResponse
 
     response_body = schemas.BlastUploadResponse(
-        **blast_data_status({"blast_algorithm_version": BLAST_ALGORITHM_VERSION}),
+        **blast_data_status({"blast_algorithm_version": BLAST_ALGORITHM_VERSION}, has_holes=payload["n_holes"] > 0),
         session_id=session_id,
         n_holes=payload["n_holes"],
         n_rows_loaded=payload["n_rows_loaded"],
