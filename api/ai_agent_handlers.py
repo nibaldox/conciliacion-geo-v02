@@ -53,6 +53,7 @@ from core.compliance_status import (
     STATUS_NO_CUMPLE,
     STATUS_RAMPA_OK,
 )
+from core.config import TOLERANCES
 from core.report_data import compute_dashboard_weighted_score
 from core.report_levels import BENCH_TYPES, assign_nominal_levels
 
@@ -76,7 +77,11 @@ _COUNTS_MEANING_RESULTS = (
 _COUNTS_MEANING_QUERY = (
     "n_matched_rows = filas de resultado que pasan el filtro (todas las "
     "clasificaciones: comparados, no construidos, extra…); n_compared_benches "
-    "= bancos comparados (MATCH) con el mismo filtro"
+    "= bancos comparados (MATCH) con el mismo filtro; n_truncated_berm_design "
+    "= bancos comparados cuya berma de diseño en la sección es menor que el "
+    "mínimo (la sección corta la berma de diseño: su falla de berma no implica "
+    "necesariamente un defecto constructivo). Las filas no son secciones: para "
+    "contar secciones usa la lista de secciones."
 )
 
 _STATUS_FIELDS: Tuple[str, ...] = (
@@ -1389,6 +1394,36 @@ def _fit_query_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
+def _session_berm_min(merged: Dict[str, Any]) -> float:
+    """Session minimum berm: the stored tolerance, else the core default."""
+    tolerances = merged.get("tolerances") or {}
+    berm = tolerances.get("berm_width") or {}
+    stored = _finite_number(berm.get("min"))
+    return float(stored if stored is not None else TOLERANCES.berm_width["min"])
+
+
+def _count_truncated_berm_design(rows: List[Dict[str, Any]], session_min: float) -> int:
+    """Compared rows whose design berm is below their minimum (Dashboard rule).
+
+    Mirrors ``isTruncatedBermDesign`` (web coverageSelectors.ts): a MATCH row
+    counts when its ``berm_design`` is a finite number below the row's own
+    finite ``berm_min``, or below ``session_min`` when the row has none.
+    """
+    count = 0
+    for row in rows:
+        if row.get("type") != _COMPARED_TYPE:
+            continue
+        design = _finite_number(row.get("berm_design"))
+        if design is None:
+            continue
+        threshold = _finite_number(row.get("berm_min"))
+        if threshold is None:
+            threshold = session_min
+        if design < threshold:
+            count += 1
+    return count
+
+
 async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any]:
     """Filtered READ over the session's comparison rows (UI table filters).
 
@@ -1405,6 +1440,7 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
     compute them itself; MISSING and EXTRA rows never enter that denominator.
     """
     from api.routers.process import _filter_comparisons
+    from api.routers.settings import _merged_settings_sync
 
     rows = await _run_off_loop(db.get_results, session_id)
     unfiltered_count = len(rows)
@@ -1420,6 +1456,8 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         filtered = [
             row for row in filtered if _json_key(row.get(status_field)) == args.status
         ]
+    merged = await _run_off_loop(_merged_settings_sync, session_id)
+    n_truncated_berm = _count_truncated_berm_design(filtered, _session_berm_min(merged))
 
     counters: Dict[str, Counter] = {field: Counter() for field in _ALL_FIELDS}
     compared_counters: Dict[str, Counter] = {
@@ -1502,6 +1540,7 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         "n_total_rows": unfiltered_count,
         "n_matched_rows": len(filtered),
         "n_compared_benches": counters["type"].get(_COMPARED_TYPE, 0),
+        "n_truncated_berm_design": n_truncated_berm,
         "counts_meaning": _COUNTS_MEANING_QUERY,
         "sections_order": _SECTIONS_ORDER,
         "pct_by_parameter": {

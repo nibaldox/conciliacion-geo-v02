@@ -199,9 +199,9 @@ AGENT_TOOLS: tuple[ToolSpec, ...] = (
             "elevation as text, e.g. ['3065']), bench number, sector, "
             "section, parameter (height/angle/berm) and exact status. "
             "Returns aggregates (status by section/parameter/type), "
-            "pct_by_parameter with precomputed percentages over evaluable "
-            "rows (statuses other than \"-\") so you never have to compute "
-            "them yourself, weighted_score with the DASHBOARD'S WEIGHTED "
+            "pct_by_parameter with precomputed percentages over the evaluable "
+            "compared benches (MATCH rows whose status is not \"-\") so you never "
+            "have to compute them yourself, weighted_score with the DASHBOARD'S WEIGHTED "
             "SCORE (the global figure the user sees in the UI; per bench "
             "berma 60 + ángulo 10 + altura 30 when CUMPLE, averaged per "
             "section then across sections) — use it whenever the user "
@@ -214,7 +214,11 @@ AGENT_TOOLS: tuple[ToolSpec, ...] = (
             "sections is ordered from worst to best section_score (worst first), so the worst "
             "sections are always included; n_compared_benches is the number of compared "
             "benches (MATCH rows), while n_matched_rows counts every result row that passes "
-            "the filters (compared, not built and extra)."
+            "the filters (compared, not built and extra). n_truncated_berm_design counts the "
+            "compared benches whose design berm (berm_design) is below their minimum berm, "
+            "because the section cuts the design berm: when it is greater than 0 you must say "
+            "so when you explain berma failures, since those failures do not necessarily mean "
+            "a construction defect."
         ),
         args_model=ResultQueryArgs,
         risk=ToolRisk.READ,
