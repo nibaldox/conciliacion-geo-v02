@@ -247,6 +247,7 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
   const { i18n } = useTranslation();
   const setActiveWorkspaceView = useSession((s) => s.setActiveWorkspaceView);
   const aiFirst = isChatUiEnabled(import.meta.env.VITE_AI_CHAT) && import.meta.env.VITE_AI_FIRST === 'true';
+  const [restoreNoticeDismissed, setRestoreNoticeDismissed] = useState(false);
 
   // Workspace view hotkeys
   useHotkeys(['1', '2', '3', '4', '5'], (e) => {
@@ -276,9 +277,10 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
 
   const workspace = (
     <AppLayout assistant={aiFirst}>
-      {!aiFirst && sessionRestoreFailed && (
-        <div role="alert" className="mx-4 mt-3 rounded-lg border p-3 text-sm" style={{ borderColor: 'var(--status-nok-border)', color: 'var(--status-nok-text)' }}>
-          {i18n.t('sessionRecovery.failed')}
+      {!aiFirst && sessionRestoreFailed && !restoreNoticeDismissed && (
+        <div role="alert" className="mx-4 mt-3 flex items-start rounded-lg border p-3 text-sm" style={{ borderColor: 'var(--status-nok-border)', color: 'var(--status-nok-text)' }}>
+          <span>{i18n.t('sessionRecovery.failed')}</span>
+          <button type="button" aria-label={i18n.t('sessionRecovery.dismiss')} onClick={() => setRestoreNoticeDismissed(true)} className="ml-3 text-text-secondary hover:text-text-primary">×</button>
         </div>
       )}
       <ErrorBoundary>
@@ -291,7 +293,12 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
       {aiFirst ? (
         <>
           <WorkspaceModeCoordinator />
-          {sessionRestoreFailed && <div role="alert" className="fixed top-2 right-2 z-[100] rounded-lg border border-border bg-surface-raised p-3 text-sm text-text-primary">{i18n.t('sessionRecovery.failed')}</div>}
+          {sessionRestoreFailed && !restoreNoticeDismissed && (
+            <div role="alert" className="fixed top-[4.5rem] right-2 z-[100] flex items-start rounded-lg border border-border bg-surface-raised p-3 text-sm text-text-primary">
+              <span>{i18n.t('sessionRecovery.failed')}</span>
+              <button type="button" aria-label={i18n.t('sessionRecovery.dismiss')} onClick={() => setRestoreNoticeDismissed(true)} className="ml-3 text-text-secondary hover:text-text-primary">×</button>
+            </div>
+          )}
           {workspace}
         </>
       ) : <>{workspace}<FloatingChatButton /></>}
