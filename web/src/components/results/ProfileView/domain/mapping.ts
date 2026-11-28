@@ -206,9 +206,9 @@ export function toComparisonBenchStatuses(
     .filter((comparison) => sectionName == null || comparison.section === sectionName)
     .filter((comparison) => comparison.type === 'MATCH' || comparison.type === 'MISSING' || comparison.type === 'EXTRA')
     .map((comparison) => {
-      const parsedElevation = comparison.type === 'EXTRA' || comparison.level.trim() === ''
-        ? Number.NaN
-        : Number(comparison.level);
+      // Misma cota nominal que designLevel (toDesignLevel): level_nominal y, si falta, level.
+      const designLevel = comparison.type === 'EXTRA' ? null : toDesignLevel(comparison);
+      const parsedElevation = designLevel == null ? Number.NaN : Number(designLevel);
       return {
         sectionName: comparison.section,
         designBenchNumber: comparison.type === 'EXTRA' ? null : comparison.bench_num,
