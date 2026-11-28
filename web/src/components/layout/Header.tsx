@@ -24,6 +24,12 @@ const STATUS_TONE: Record<ProjectStatus, 'ok' | 'warn' | 'accent' | undefined> =
   complete: 'ok',
 };
 
+function emptyStatusKey(hasDesign: boolean, hasTopo: boolean): string {
+  if (hasDesign && !hasTopo) return 'ux.status_design_only';
+  if (!hasDesign && hasTopo) return 'ux.status_topo_only';
+  return 'ux.status_empty';
+}
+
 function BrandMark() {
   return (
     <svg data-slot="brand-mark" aria-hidden="true" viewBox="0 0 32 32" className="h-9 w-9 shrink-0">
@@ -62,7 +68,11 @@ export function Header() {
   const collapsed = useSession((s) => s.sidebarCollapsed);
   const setCollapsed = useSession((s) => s.setSidebarCollapsed);
   const setView = useSession((s) => s.setActiveWorkspaceView);
-  const { projectStatus } = useWorkflowStatus();
+  const { projectStatus, hasDesign, hasTopo, isComplete } = useWorkflowStatus();
+  const hasResults = Boolean(isComplete);
+  const statusKey = projectStatus === 'empty'
+    ? emptyStatusKey(Boolean(hasDesign), Boolean(hasTopo))
+    : 'ux.status_' + projectStatus;
   const queryClient = useQueryClient();
   const { t } = useTranslation();
   const [sessionsOpen, setSessionsOpen] = useState(false);
@@ -95,7 +105,7 @@ export function Header() {
           {projectStatus === 'complete' ? (
             <CompleteStatusChip />
           ) : (
-            <span data-slot="project-status" data-status={projectStatus} data-tone={STATUS_TONE[projectStatus]} className="ui-chip" role="status">{t('ux.status_' + projectStatus)}</span>
+            <span data-slot="project-status" data-status={projectStatus} data-tone={STATUS_TONE[projectStatus]} className="ui-chip" role="status">{t(statusKey)}</span>
           )}
         </span>
       </div>
@@ -104,7 +114,7 @@ export function Header() {
         <ThemeToggle />
         {sessions.isSuccess && <Button variant="secondary" size="sm" aria-label={t('recentSessions.button')} title={t('recentSessions.button')} onClick={() => { setSessionsOpen(true); void sessions.refetch(); }}><span className="hidden sm:inline">{t('recentSessions.button')}</span><svg className="h-4 w-4 sm:hidden" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg></Button>}
         <Button variant="secondary" size="sm" onClick={handleNewSession} aria-label={t('header.new_session')} title={t('header.new_session')}><span className="hidden sm:inline">{t('header.new_session')}</span><span className="sm:hidden" aria-hidden="true">+</span></Button>
-        <span className="hidden sm:inline-flex"><Button variant="secondary" size="sm" leftIcon={<IconExport className="h-4 w-4" />} onClick={handleExportClick}>{t('workspace.export')}</Button></span>
+        <span className="hidden sm:inline-flex"><Button variant="secondary" size="sm" leftIcon={<IconExport className="h-4 w-4" />} disabled={!hasResults} aria-disabled={!hasResults || undefined} onClick={handleExportClick}>{t('workspace.export')}</Button></span>
       </div>
       {sessionsOpen && <RecentSessionsDialog data={sessions.data} error={sessions.isError} onClose={() => setSessionsOpen(false)} />}
     </header>
