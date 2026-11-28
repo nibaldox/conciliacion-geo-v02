@@ -1034,6 +1034,7 @@
     "formats_title": "Export results",
     "download": "Export",
     "project_info_hint": "Optional. Included in exported reports.",
+    "project_info_below_hint": "The project details you fill in below are included in exported reports.",
     "format_excel": "Excel",
     "format_excel_desc": "Read me, Summary, Benches, Sections, Sector-Level, Blasting and Holes",
     "format_word": "Word",
