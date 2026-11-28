@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from 'react';
+import { Suspense, useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
 import { useBlastSessionSummary } from '../../api/hooks';
@@ -10,8 +10,9 @@ import { BlastCorrelation } from './BlastCorrelation';
 import { BlastSimulationPanel } from './BlastSimulationPanel';
 import { BlastUploader } from './BlastUploader';
 import { BlastLegacyNotice } from './BlastLegacyNotice';
+import { retryableLazy } from '../retryableLazy';
 
-const Mesh3DViewer = lazy(() =>
+const Mesh3DViewer = retryableLazy(() =>
   import('../mesh/Mesh3DViewer').then((m) => ({ default: m.Mesh3DViewer })),
 );
 
