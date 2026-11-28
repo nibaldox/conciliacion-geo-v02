@@ -112,7 +112,7 @@ function trimmedOrNull(value: string | null | undefined): string | null {
 /**
  * Cota nominal de diseño del banco. Misma regla que el Dashboard
  * (`dashboard/geotechSelectors.ts`): `level_nominal` y, si falta, `level`.
- * Solo aplica a comparaciones MATCH (`designComparison` ya viene filtrado).
+ * La usan los bancos comparados (MATCH) y los estados de banco de diseño (MATCH y no construidos); los adicionales no la usan.
  */
 function toDesignLevel(designComparison: ComparisonResultDto | null): string | null {
   if (designComparison == null) return null;
