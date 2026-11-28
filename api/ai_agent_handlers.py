@@ -483,7 +483,14 @@ async def list_sections(session_id: str, args: NoArgs) -> Dict[str, Any]:
 
 
 async def get_results_summary(session_id: str, args: NoArgs) -> Dict[str, Any]:
-    """Aggregate comparison results: counts per status, sector and section."""
+    """Aggregate comparison results: counts per status, sector and section.
+
+    ``pct_by_parameter`` and ``n_truncated_berm_design`` use the same helpers
+    and inputs as ``query_results`` without filters (F07).
+    """
+    from api.routers.process import _filter_comparisons
+    from api.routers.settings import _merged_settings_sync
+
     counters, sections = _aggregate_results(session_id)
     ranked = sorted(sections.items(), key=_section_rank_key)
     shown = ranked[:_MAX_SECTION_ENTRIES]
@@ -499,10 +506,17 @@ async def get_results_summary(session_id: str, args: NoArgs) -> Dict[str, Any]:
             "min": round(min(scores), 1),
             "max": round(max(scores), 1),
         }
+    rows = await _run_off_loop(db.get_results, session_id)
+    unfiltered = _filter_comparisons(rows, None, None, None, None)
+    merged = await _run_off_loop(_merged_settings_sync, session_id)
     section_status = counters["section_status"]
     return {
         "n_results": sum(section_status.values()),
         "n_compared_benches": counters["type"].get(_COMPARED_TYPE, 0),
+        "n_truncated_berm_design": _count_truncated_berm_design(
+            unfiltered, _session_berm_min(merged)
+        ),
+        "pct_by_parameter": _pct_by_parameter(unfiltered),
         "counts_meaning": _COUNTS_MEANING_RESULTS,
         "by_section_status": {_json_key(k): v for k, v in section_status.items()},
         "by_type": {_json_key(k): v for k, v in counters["type"].items()},
@@ -1422,6 +1436,25 @@ def _count_truncated_berm_design(rows: List[Dict[str, Any]], session_min: float)
     return count
 
 
+def _pct_by_parameter(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Per-parameter percentages over the compared (MATCH) rows of ``rows``.
+
+    Shared by ``query_results`` and ``get_results_summary`` so both report the
+    same denominator; MISSING and EXTRA rows never enter it.
+    """
+    compared_counters: Dict[str, Counter] = {
+        status_field: Counter() for status_field in _PARAMETER_STATUS_FIELDS.values()
+    }
+    for row in rows:
+        if row.get("type") == _COMPARED_TYPE:
+            for status_field, compared in compared_counters.items():
+                compared[row.get(status_field)] += 1
+    return {
+        param: _pct_entry(compared_counters[status_field])
+        for param, status_field in _PARAMETER_STATUS_FIELDS.items()
+    }
+
+
 async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any]:
     """Filtered READ over the session's comparison rows (UI table filters).
 
@@ -1458,18 +1491,12 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
     n_truncated_berm = _count_truncated_berm_design(filtered, _session_berm_min(merged))
 
     counters: Dict[str, Counter] = {field: Counter() for field in _ALL_FIELDS}
-    compared_counters: Dict[str, Counter] = {
-        status_field: Counter() for status_field in _PARAMETER_STATUS_FIELDS.values()
-    }
     sections: Dict[str, Dict[str, Any]] = {}
     for row in filtered:
         fields = {field: row.get(field) for field in _ALL_FIELDS}
         fields["section"] = row.get("section")
         fields["section_score"] = row.get("section_score")
         _absorb_row(fields, counters, sections)
-        if row.get("type") == _COMPARED_TYPE:
-            for status_field, compared in compared_counters.items():
-                compared[fields.get(status_field)] += 1
     ranked = sorted(sections.items(), key=_section_rank_key)
     shown = ranked[:_MAX_SECTION_ENTRIES]
 
@@ -1542,10 +1569,7 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         "n_sections": len(ranked),
         "counts_meaning": _COUNTS_MEANING_QUERY,
         "sections_order": _SECTIONS_ORDER,
-        "pct_by_parameter": {
-            param: _pct_entry(compared_counters[status_field])
-            for param, status_field in _PARAMETER_STATUS_FIELDS.items()
-        },
+        "pct_by_parameter": _pct_by_parameter(filtered),
         "status_by_parameter": {
             "height": {
                 _json_key(key): value
