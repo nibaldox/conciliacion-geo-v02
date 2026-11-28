@@ -275,14 +275,16 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
     return () => i18n.off('languageChanged', handler);
   }, [i18n]);
 
+  const restoreNotice = sessionRestoreFailed && !restoreNoticeDismissed ? (
+    <div role="alert" className={`flex items-start justify-between gap-3 rounded-lg border p-3 text-sm ${aiFirst ? 'bg-surface-raised' : 'mx-4 mt-3'}`} style={{ borderColor: 'var(--status-nok-border)', color: 'var(--status-nok-text)' }}>
+      <span>{i18n.t('sessionRecovery.failed')}</span>
+      <button type="button" aria-label={i18n.t('sessionRecovery.dismiss')} onClick={() => setRestoreNoticeDismissed(true)} className="inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded text-text-secondary hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">×</button>
+    </div>
+  ) : null;
+
   const workspace = (
-    <AppLayout assistant={aiFirst}>
-      {!aiFirst && sessionRestoreFailed && !restoreNoticeDismissed && (
-        <div role="alert" className="mx-4 mt-3 flex items-start rounded-lg border p-3 text-sm" style={{ borderColor: 'var(--status-nok-border)', color: 'var(--status-nok-text)' }}>
-          <span>{i18n.t('sessionRecovery.failed')}</span>
-          <button type="button" aria-label={i18n.t('sessionRecovery.dismiss')} onClick={() => setRestoreNoticeDismissed(true)} className="ml-3 text-text-secondary hover:text-text-primary">×</button>
-        </div>
-      )}
+    <AppLayout assistant={aiFirst} banner={aiFirst ? restoreNotice : undefined}>
+      {!aiFirst && restoreNotice}
       <ErrorBoundary>
         <WorkspaceFrame aiFirst={aiFirst} />
       </ErrorBoundary>
@@ -293,12 +295,6 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
       {aiFirst ? (
         <>
           <WorkspaceModeCoordinator />
-          {sessionRestoreFailed && !restoreNoticeDismissed && (
-            <div role="alert" className="fixed top-[4.5rem] right-2 z-[100] flex items-start rounded-lg border border-border bg-surface-raised p-3 text-sm text-text-primary">
-              <span>{i18n.t('sessionRecovery.failed')}</span>
-              <button type="button" aria-label={i18n.t('sessionRecovery.dismiss')} onClick={() => setRestoreNoticeDismissed(true)} className="ml-3 text-text-secondary hover:text-text-primary">×</button>
-            </div>
-          )}
           {workspace}
         </>
       ) : <>{workspace}<FloatingChatButton /></>}

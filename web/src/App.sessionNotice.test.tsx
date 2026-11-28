@@ -13,7 +13,7 @@ const apiState = vi.hoisted(() => ({
 }));
 
 vi.mock('./components/layout/AppLayout', () => ({
-  AppLayout: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  AppLayout: ({ children, banner }: { children: React.ReactNode; banner?: React.ReactNode }) => <>{banner}{children}</>,
 }));
 vi.mock('./components/ErrorBoundary', () => ({ ErrorBoundary: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 vi.mock('./api/hooks', () => ({
@@ -76,13 +76,24 @@ describe('App session restore notice', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('keeps the AI-first notice below the 4rem header', async () => {
+  it('renders the AI-first notice as a banner, not a fixed floating box', async () => {
     vi.stubEnv('VITE_AI_CHAT', 'true');
     vi.stubEnv('VITE_AI_FIRST', 'true');
     renderApp(true);
     const notice = await screen.findByRole('alert');
-    expect(notice.className).toContain('top-[4.5rem]');
-    expect(notice.className).not.toMatch(/(^|\s)top-2(\s|$)/);
+    expect(notice.className).not.toMatch(/(^|\s)fixed(\s|$)/);
+    expect(notice.className).not.toContain('top-[4.5rem]');
+  });
+
+  it.each<[string, boolean]>([['AI-first', true], ['classic', false]])('gives the close button a 28px hit area in %s mode', async (_mode, aiFirst) => {
+    if (aiFirst) {
+      vi.stubEnv('VITE_AI_CHAT', 'true');
+      vi.stubEnv('VITE_AI_FIRST', 'true');
+    }
+    renderApp(true);
+    const close = await screen.findByRole('button', { name: CLOSE_NAME });
+    expect(close.className).toContain('min-h-7');
+    expect(close.className).toContain('min-w-7');
   });
 
   it('closes the classic-mode notice from its close button', async () => {
