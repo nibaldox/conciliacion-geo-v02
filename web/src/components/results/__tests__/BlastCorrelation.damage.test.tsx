@@ -230,8 +230,22 @@ describe('<BlastCorrelation /> damage chart', () => {
       null,
       'legacy_reimport_required',
     );
-    render(<BlastCorrelation presentation="analysis" />);
+    render(<BlastCorrelation presentation="analysis" workspaceShowsLegacyNotice />);
     expect(screen.queryAllByText(LEGACY_NOTICE)).toHaveLength(0);
+  });
+
+  it('shows exactly one notice in analysis presentation when the workspace does not show one', () => {
+    mockRows([makeRow('S-01'), makeRow('S-02')], 'legacy_reimport_required');
+    mockDamageModel(
+      [
+        { section_name: 'S-01', pf_g_per_ton: 80, over_break: 0.5 },
+        { section_name: 'S-02', pf_g_per_ton: 90, over_break: 0.7 },
+      ],
+      null,
+      'legacy_reimport_required',
+    );
+    render(<BlastCorrelation presentation="analysis" />);
+    expect(screen.getAllByText(LEGACY_NOTICE)).toHaveLength(1);
   });
 
   it('renders the insufficient-samples caption when fewer than 5 points', async () => {
