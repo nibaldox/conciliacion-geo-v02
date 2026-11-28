@@ -221,7 +221,7 @@ def test_agent_system_prompt_rules_numbered_once_and_no_voseo(monkeypatch):
     monkeypatch.setattr(conversations, "_agent_system_prompt_cache", None)
     text = conversations.agent_system_prompt()
     numbers = [int(m.group(1)) for m in _RULE_LINE.finditer(_rules_section(text))]
-    assert numbers == list(range(1, 16))
+    assert numbers == list(range(1, 17))
     for new_text in (
         _rule_line(text, 5),
         _rule_line(text, 6),
@@ -262,6 +262,23 @@ def test_agent_system_prompt_rule_14_edit_delete_and_curve(monkeypatch):
         assert f"`{tool}`" in rule_14, tool
     for word in _VOSEO_FORBIDDEN:
         assert word not in rule_14.lower(), (word, rule_14)
+
+
+def test_agent_system_prompt_rule_16_truncated_berm_and_section_counts(monkeypatch):
+    monkeypatch.setattr(conversations, "_agent_system_prompt_cache", None)
+    text = conversations.agent_system_prompt()
+    rule_16_berm = _rule_line(text, 16)
+    for required in (
+        "n_truncated_berm_design",
+        "truncada por la sección",
+        "no atribuyas",
+        "get_workflow_state",
+        "secciones definidas",
+        "secciones con resultado",
+    ):
+        assert required in rule_16_berm, required
+    for word in _VOSEO_FORBIDDEN:
+        assert word not in rule_16_berm.lower(), (word, rule_16_berm)
 
 
 def test_agent_system_prompt_mentions_every_write_tool(monkeypatch):
