@@ -45,4 +45,12 @@ describe('AppLayout banner', () => {
     const { container } = render(<AppLayout>contenido</AppLayout>);
     expect(container.querySelector('[data-slot="app-banner"]')).toBeNull();
   });
+
+  it('pads the banner on both block sides', () => {
+    const { container } = render(<AppLayout banner={banner}>contenido</AppLayout>);
+    const slot = container.querySelector('[data-slot="app-banner"]');
+    expect(slot).not.toBeNull();
+    expect(slot!.classList.contains('py-2')).toBe(true);
+    expect(slot!.classList.contains('pt-2')).toBe(false);
+  });
 });

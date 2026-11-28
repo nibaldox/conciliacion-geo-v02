@@ -48,7 +48,7 @@ function LayoutFrame({ children, assistant = false, dataEntry = false, banner }:
     <div data-slot="app-layout" className="flex h-dvh flex-col overflow-hidden bg-surface font-sans text-text-primary">
       <a href="#main-content" className="skip-to-content">{t('workspace.skip')}</a>
       <Header />
-      {banner ? <div data-slot="app-banner" className="shrink-0 px-3 pt-2 md:px-6">{banner}</div> : null}
+      {banner ? <div data-slot="app-banner" className="shrink-0 px-3 py-2 md:px-6">{banner}</div> : null}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <LeftSidebar />
         <main id="main-content" tabIndex={-1} className="flex min-w-0 flex-1 flex-col overflow-hidden">
