@@ -141,17 +141,24 @@ export function DirectionalSummary({ stats, rows }: DirectionalSummaryProps) {
               {bar.parameter === 'berm' && (
                 <div className="space-y-0.5 text-[11px] tabular-nums text-text-muted">
                   {stats.berm.validDesignCount > 0 && (
-                    <p>
-                      {stats.berm.meanDeficitVsDesign !== null && (
-                        <>
-                          {t('dashboard.directional.berm_deficit', {
-                            value: formatLocaleSigned(stats.berm.meanDeficitVsDesign, lang, 2),
-                          })}
-                          {' · '}
-                        </>
-                      )}
-                      {`${stats.berm.belowMinCount} < ${t('dashboard.context.berm_min')} · ${stats.berm.below5mCount} < 5 m`}
-                    </p>
+                    <>
+                      <p>
+                        {stats.berm.meanDeficitVsDesign !== null && (
+                          <>
+                            {t('dashboard.directional.berm_deficit', {
+                              value: formatLocaleSigned(stats.berm.meanDeficitVsDesign, lang, 2),
+                            })}
+                            {' · '}
+                          </>
+                        )}
+                        {`${stats.berm.belowMinCount} < ${t('dashboard.context.berm_min')} · ${stats.berm.below5mCount} < 5 m`}
+                      </p>
+                      <p>
+                        {t('dashboard.directional.berm_non_truncated_basis', {
+                          n: stats.berm.validDesignCount,
+                        })}
+                      </p>
+                    </>
                   )}
                   {stats.berm.effectiveEvaluated > 0 && stats.berm.effectivePassPct !== null && (
                     <p>
