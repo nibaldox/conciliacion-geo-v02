@@ -112,10 +112,12 @@ describe('buildMiniHistogramSpec', () => {
 
     const annotations = spec.layout.annotations ?? [];
     expect(annotations).toHaveLength(1);
+    expect(annotations[0]?.y).toBeGreaterThan(1);
     expect(annotations[0]).toMatchObject({
       text: 'CUMPLE',
       x: 0,
       showarrow: false,
+      yanchor: 'bottom',
     });
     expect(spec.layout.height).toBe(190);
   });
