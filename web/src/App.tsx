@@ -1,6 +1,6 @@
 import { applyTheme } from './utils/theme';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Suspense, useState, useEffect, useRef } from 'react';
+import { Suspense, useState, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { AppLayout } from './components/layout/AppLayout';
@@ -8,7 +8,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { useHotkeys } from './hooks/useHotkeys';
 import { DEMO_MESH_IDS, useSession } from './stores/session';
 import { useTheme } from './stores/theme';
-import { useSections } from './api/hooks';
+import { useResults, useSections } from './api/hooks';
 import { useWorkflowStatus } from './hooks/useWorkflowStatus';
 
 // Workspace Views
@@ -46,11 +46,40 @@ function WorkspaceEmptyState(props: EmptyStateProps) {
 
 // ─── Profiles workspace (grid ↔ detail toggle) ─────────────
 
-function ProfilesWorkspace() {
+export function ProfilesWorkspace() {
   const { t } = useTranslation();
   const setSelectedSection = useSession((s) => s.setSelectedSection);
+  const selectedSection = useSession((s) => s.selectedSection);
   const mode = useSession((s) => s.profilesMode);
   const setMode = useSession((s) => s.setProfilesMode);
+  const { data: sections } = useSections();
+  const { data: results } = useResults();
+
+  // Primera sección (orden de useSections) con al menos una fila de resultados.
+  // Coincidencia exacta por nombre, igual que el Dashboard (coverageSelectors.ts).
+  const firstSectionWithResults = useMemo(() => {
+    if (!sections || !results) return null;
+    const sectionsWithRows = new Set(results.map((row) => row.section));
+    return sections.find((section) => sectionsWithRows.has(section.name))?.id ?? null;
+  }, [sections, results]);
+
+  // Autoselección: una vez por entrada a Detalle (también al montar directamente en Detalle).
+  // Se rearma al salir de Detalle. Usa useSession.setState para no marcar selectedByUser.
+  const detailEntryHandled = useRef(false);
+  useEffect(() => {
+    if (mode !== 'detail') {
+      detailEntryHandled.current = false;
+      return;
+    }
+    if (detailEntryHandled.current) return;
+    if (selectedSection !== null) {
+      detailEntryHandled.current = true;
+      return;
+    }
+    if (firstSectionWithResults === null) return;
+    detailEntryHandled.current = true;
+    useSession.setState({ selectedSection: firstSectionWithResults, selectedByUser: false });
+  }, [mode, selectedSection, firstSectionWithResults]);
 
   const handleGridSelect = (id: string) => {
     setSelectedSection(id);

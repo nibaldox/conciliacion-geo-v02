@@ -18,6 +18,7 @@ vi.mock('./components/layout/AppLayout', () => ({
 vi.mock('./components/ErrorBoundary', () => ({ ErrorBoundary: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 vi.mock('./api/hooks', () => ({
   useSections: () => ({ data: apiState.sections }),
+  useResults: () => ({ data: undefined }),
   useProcessStatus: () => ({ data: apiState.status }),
 }));
 vi.mock('./components/demo/TryDemoButton', () => ({ useStartDemo: () => apiState.startDemo }));
