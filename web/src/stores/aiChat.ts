@@ -268,12 +268,18 @@ interface AIChatState {
   sessionModelSource: SessionModelSource;
   notice: ChatNotice | null;
   /**
-   * True from the start of a turn until the first output event (text with
-   * content, tool call/result, confirmation or error). A `done` with
-   * finish_reason 'stop' that still sees it set means the model ended
-   * silently (contrato C7).
+   * True from the start of a turn until the first visible output (text with
+   * non-blank content, confirmation, error, or the tool_result of an approved
+   * confirmation). A turn that ends while it is still set ended silently
+   * (contrato C7).
    */
   turnAwaitingOutput: boolean;
+  /**
+   * True only in a resumed turn after an APPROVED confirmation: its
+   * tool_result is the action card the user authorised, so it counts as
+   * visible output (contrato C7). False in every other turn.
+   */
+  turnToolResultIsOutput: boolean;
   abortController: AbortController | null;
   writeResultObserver: ((toolName: string) => void) | null;
 
@@ -312,6 +318,7 @@ const initialState = {
   sessionModelSource: 'none' as SessionModelSource,
   notice: null as ChatNotice | null,
   turnAwaitingOutput: false,
+  turnToolResultIsOutput: false,
   abortController: null as AbortController | null,
   writeResultObserver: null as ((toolName: string) => void) | null,
 };
@@ -464,19 +471,41 @@ async function readErrorDetail(response: Response): Promise<string | null> {
   }
 }
 
+/** A text chunk with no visible character (spaces, tabs, line breaks only). */
+function isBlankText(content: unknown): boolean {
+  return typeof content !== 'string' || content.trim() === '';
+}
+
 /**
- * Whether one agent event proves the model produced something this turn
- * (contrato C7). `done` only closes the turn; an empty `text` carries no reply.
+ * Whether one agent event makes the turn visible to the user (contrato C7).
+ * `tool_call`, `done` and a `tool_result` outside an approved confirmation
+ * do not count: the user saw no reply.
  */
-function isTurnOutput(event: AgentEvent): boolean {
+function isTurnOutput(event: AgentEvent, toolResultIsOutput: boolean): boolean {
   switch (event.type) {
-    case 'done':
-      return false;
     case 'text':
-      return typeof event.content === 'string' && event.content !== '';
-    default:
+      return !isBlankText(event.content);
+    case 'tool_result':
+      return toolResultIsOutput;
+    case 'confirmation_required':
+    case 'error':
       return true;
+    default:
+      return false;
   }
+}
+
+function emptyResponseNotice(): ChatNotice {
+  return { severity: 'warning', key: 'aiChat.notice.empty_response' };
+}
+
+/**
+ * finish_reason values that end a turn without a confirmation or an error.
+ * `length` is not in AgentFinishReason and the contract does not widen it,
+ * so the check takes a plain string.
+ */
+function endsWithoutReply(finishReason: string): boolean {
+  return finishReason === 'stop' || finishReason === 'length';
 }
 
 export const useAIChat = create<AIChatState>((set, get) => ({
@@ -628,6 +657,7 @@ export const useAIChat = create<AIChatState>((set, get) => ({
         streaming: true,
         notice: null,
         turnAwaitingOutput: true,
+        turnToolResultIsOutput: false,
         activeTextId: null,
         abortController: controller,
         acceptedDraft: { id: userId, text: message },
@@ -664,6 +694,8 @@ export const useAIChat = create<AIChatState>((set, get) => ({
           set({
             streaming: false,
             abortController: null,
+            turnAwaitingOutput: false,
+            turnToolResultIsOutput: false,
             notice: {
               severity: 'error',
               key: 'aiChat.notice.request_failed',
@@ -683,6 +715,7 @@ export const useAIChat = create<AIChatState>((set, get) => ({
         if (generation !== sendGeneration || controller.signal.aborted) {
           return false;
         }
+        settleStreamedTurn(set, get);
       } catch (err) {
         if (!isAbortError(err) && generation === sendGeneration) {
           set({
@@ -692,7 +725,12 @@ export const useAIChat = create<AIChatState>((set, get) => ({
       } finally {
         set((current) =>
           current.abortController === controller
-            ? { abortController: null, streaming: false }
+            ? {
+                abortController: null,
+                streaming: false,
+                turnAwaitingOutput: false,
+                turnToolResultIsOutput: false,
+              }
             : {},
         );
       }
@@ -802,7 +840,11 @@ export const useAIChat = create<AIChatState>((set, get) => ({
   setWriteResultObserver: (observer) => set({ writeResultObserver: observer }),
 
   applyAgentEvent: (event: AgentEvent) => {
-    if (get().turnAwaitingOutput && isTurnOutput(event)) {
+    const turn = get();
+    if (
+      turn.turnAwaitingOutput &&
+      isTurnOutput(event, turn.turnToolResultIsOutput)
+    ) {
       set({ turnAwaitingOutput: false });
     }
     switch (event.type) {
@@ -823,6 +865,8 @@ export const useAIChat = create<AIChatState>((set, get) => ({
               return { messages };
             }
           }
+          // Blank text opens no bubble; with an open bubble it is a line break.
+          if (isBlankText(event.content)) return {};
           const id = makeMessageId();
           return {
             activeTextId: id,
@@ -928,20 +972,14 @@ export const useAIChat = create<AIChatState>((set, get) => ({
       case 'done':
         set((state) => {
           const emptyTurn =
-            event.finish_reason === 'stop' && state.turnAwaitingOutput;
+            endsWithoutReply(event.finish_reason) && state.turnAwaitingOutput;
           return {
             ...(event.finish_reason !== 'confirmation_required'
               ? { pendingConfirmation: null, activeTextId: null }
               : { activeTextId: null }),
             turnAwaitingOutput: false,
-            ...(emptyTurn
-              ? {
-                  notice: {
-                    severity: 'warning' as const,
-                    key: 'aiChat.notice.empty_response',
-                  },
-                }
-              : {}),
+            turnToolResultIsOutput: false,
+            ...(emptyTurn ? { notice: emptyResponseNotice() } : {}),
           };
         });
         break;
@@ -963,6 +1001,22 @@ type SetState = (
 ) => void;
 type GetState = () => AIChatState;
 
+/**
+ * Closes a turn whose stream ended by itself (clean read, no abort, same
+ * send generation). With no visible reply it shows the same warning a
+ * `done/stop` would, but never replaces an error notice already shown.
+ */
+function settleStreamedTurn(set: SetState, get: GetState): void {
+  const turn = get();
+  const silent =
+    turn.turnAwaitingOutput && turn.notice?.severity !== 'error';
+  set({
+    turnAwaitingOutput: false,
+    turnToolResultIsOutput: false,
+    ...(silent ? { notice: emptyResponseNotice() } : {}),
+  });
+}
+
 async function resumeConfirmation(
   invocationId: string,
   approved: boolean,
@@ -970,10 +1024,12 @@ async function resumeConfirmation(
   get: GetState,
 ): Promise<void> {
   const controller = new AbortController();
+  const generation = sendGeneration;
   set((state) => ({
     streaming: true,
     notice: null,
     turnAwaitingOutput: true,
+    turnToolResultIsOutput: approved,
     abortController: controller,
     messages: state.messages.map((message) =>
       message.kind === 'confirmation' && message.invocationId === invocationId
@@ -991,6 +1047,8 @@ async function resumeConfirmation(
         streaming: false,
         abortController: null,
         pendingConfirmation: null,
+        turnAwaitingOutput: false,
+        turnToolResultIsOutput: false,
         notice: {
           severity: 'error',
           key: 'aiChat.notice.request_failed',
@@ -1005,6 +1063,8 @@ async function resumeConfirmation(
       (event) => get().applyAgentEvent(event),
       { signal: controller.signal },
     );
+    if (generation !== sendGeneration || controller.signal.aborted) return;
+    settleStreamedTurn(set, get);
   } catch (err) {
     if (!isAbortError(err)) {
       set({
@@ -1013,7 +1073,11 @@ async function resumeConfirmation(
     }
   } finally {
     if (get().abortController === controller) {
-      set({ abortController: null });
+      set({
+        abortController: null,
+        turnAwaitingOutput: false,
+        turnToolResultIsOutput: false,
+      });
     }
     set({
       streaming: false,
