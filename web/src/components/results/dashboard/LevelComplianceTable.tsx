@@ -50,6 +50,13 @@ export function LevelComplianceTable({
                 <th scope="col" className="py-1.5 px-1.5 text-right font-medium">
                   {t('dashboard.byLevel.not_built')}
                 </th>
+                <th
+                  scope="col"
+                  title={t('dashboard.byLevel.extra_hint')}
+                  className="py-1.5 px-1.5 text-right font-medium"
+                >
+                  {t('dashboard.byLevel.extra')}
+                </th>
                 <th scope="col" className="py-1.5 px-1.5 text-right font-medium">
                   {t('dashboard.byLevel.score')}
                 </th>
@@ -120,6 +127,12 @@ export function LevelComplianceTable({
                     </td>
                     <td className="py-1.5 px-1.5 text-right tabular-nums text-text-secondary">
                       {row.notBuilt}
+                    </td>
+                    <td
+                      title={row.extra > 0 ? t('dashboard.byLevel.extra_hint') : undefined}
+                      className="py-1.5 px-1.5 text-right tabular-nums text-text-secondary"
+                    >
+                      {row.extra}
                     </td>
                     <td
                       title={smallSampleTitle}
