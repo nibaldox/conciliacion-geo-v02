@@ -48,6 +48,7 @@ export function BlastWorkspace() {
   const tabRefs = useRef<Partial<Record<BlastWorkspaceTab, HTMLButtonElement | null>>>({});
 
   const holeCount = summary.data?.n_holes;
+  const workspaceShowsLegacyNotice = summary.data?.data_status === 'legacy_reimport_required';
   const sessionKey = sessionId ?? '';
 
   useEffect(() => {
@@ -106,7 +107,13 @@ export function BlastWorkspace() {
       );
     }
   } else if (activeTab === 'analysis') {
-    panel = <BlastCorrelation presentation="analysis" onData={() => selectTab('data', true)} />;
+    panel = (
+      <BlastCorrelation
+        presentation="analysis"
+        workspaceShowsLegacyNotice={workspaceShowsLegacyNotice}
+        onData={() => selectTab('data', true)}
+      />
+    );
   } else if (activeTab === 'simulation') {
     panel = (
       <Suspense fallback={<PanelFallback />}>
@@ -122,7 +129,7 @@ export function BlastWorkspace() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
-      {summary.data?.data_status === 'legacy_reimport_required' && <BlastLegacyNotice onData={() => selectTab('data', true)} />}
+      {workspaceShowsLegacyNotice && <BlastLegacyNotice onData={() => selectTab('data', true)} />}
       <div
         role="tablist"
         aria-label={t('blast.workspace.tabsLabel')}
