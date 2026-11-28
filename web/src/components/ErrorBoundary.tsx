@@ -1,6 +1,7 @@
 import { Component, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from './ui/Button';
+import { resetFailedLazyImports } from './retryableLazy';
 
 interface Props {
   children: ReactNode;
@@ -43,7 +44,10 @@ export class ErrorBoundary extends Component<Props, State> {
       return (
         <DefaultErrorFallback
           error={this.state.error}
-          onRetry={() => this.setState({ hasError: false })}
+          onRetry={() => {
+            resetFailedLazyImports();
+            this.setState({ hasError: false });
+          }}
         />
       );
     }
