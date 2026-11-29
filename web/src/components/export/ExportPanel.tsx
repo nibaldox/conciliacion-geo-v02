@@ -17,7 +17,7 @@ import { Button } from '../ui/Button';
 import { ExportLevelSelector } from './ExportLevelSelector';
 
 interface ExportPanelProps {
-  /** true: hay pozos persistidos. false o undefined (desconocido): se trata como sin pozos. */
+  /** true: hay pozos persistidos. false o undefined (desconocido): se trata como sin pozos. El texto y el chip además exigen que el filtro de perfil incluya los pozos. */
   hasBlastHoles?: boolean;
 }
 
@@ -199,6 +199,9 @@ export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
     ...(hasLevelSelection ? { levelsBySector } : {}),
   };
 
+  // Solo se promete la hoja de pozos si hay pozos persistidos y la petición los incluye.
+  const blastIncluded = hasBlastHoles === true && exportFilters.showBlastHoles === true;
+
   const runExport = async (run: () => Promise<ExportResult | void>) => {
     if (exportsBlocked) return;
     setAppliedFilters(null);
@@ -238,7 +241,7 @@ export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
     {
       id: 'excel',
       name: t('export.format_excel', { defaultValue: 'Excel' }),
-      description: hasBlastHoles === true
+      description: blastIncluded
         ? t('export.format_excel_desc', { defaultValue: 'Léeme, Resumen, Bancos, Secciones, Sector-Nivel, Tronadura y Pozos' })
         : t('export.format_excel_desc_no_blast', { defaultValue: 'Léeme, Resumen, Bancos, Secciones y Sector-Nivel' }),
       actionLabel: t('export.excel'),
@@ -314,7 +317,7 @@ export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
                 {isBenchFilterActive ? benchCount : t('export.all_benches')}
               </span>
             </span>
-            {hasBlastHoles === true && (
+            {blastIncluded && (
               <span className="ui-chip">
                 {t('export.blast_tolerance_label')}:
                 <span data-testid="export-filter-blast-tolerance" className="tabular-nums text-text-primary">

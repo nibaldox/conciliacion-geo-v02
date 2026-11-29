@@ -92,4 +92,45 @@ describe('ExportPanel — estado de tronadura (T18)', () => {
     expect(filters.blastTolerance).toBe(2);
     expect(mockGet.mock.calls.filter((call) => String(call[0]).startsWith('/blast'))).toHaveLength(0);
   });
+
+  it('oculta el chip y usa el texto sin pozos si el filtro de perfil excluye los pozos aunque la sesión tenga pozos (R25-03)', () => {
+    window.localStorage.setItem('profileView.filters', JSON.stringify({ showBlastHoles: false, blastTolerance: 5 }));
+
+    renderWith(<ExportPanel hasBlastHoles />, qc);
+
+    expect(screen.queryByTestId(CHIP)).toBeNull();
+    expect(screen.queryByText('export.blast_tolerance_label')).toBeNull();
+    expect(screen.getByText(EXCEL_NO_BLAST)).toBeInTheDocument();
+    expect(screen.queryByText(EXCEL_WITH_BLAST)).toBeNull();
+  });
+
+  it('mantiene el chip con la tolerancia del perfil y el texto con pozos si el perfil incluye los pozos', () => {
+    window.localStorage.setItem('profileView.filters', JSON.stringify({ showBlastHoles: true, blastTolerance: 5 }));
+
+    renderWith(<ExportPanel hasBlastHoles />, qc);
+
+    expect(screen.getByTestId(CHIP)).toHaveTextContent('5m');
+    expect(screen.getByText(EXCEL_WITH_BLAST)).toBeInTheDocument();
+    expect(screen.queryByText(EXCEL_NO_BLAST)).toBeNull();
+  });
+
+  it('envía la misma petición de exportación con hasBlastHoles true y false', async () => {
+    window.localStorage.setItem('profileView.filters', JSON.stringify({ showBlastHoles: false, blastTolerance: 5 }));
+    const user = userEvent.setup();
+    const sent: string[] = [];
+
+    for (const hasBlastHoles of [true, false]) {
+      mockGet.mockClear();
+      const view = renderWith(<ExportPanel hasBlastHoles={hasBlastHoles} />, qc);
+      await user.click(screen.getByRole('button', { name: 'export.excel' }));
+      await waitFor(() => expect(exportCalls()).toHaveLength(1));
+      const [url, config] = exportCalls()[0] as [string, { params: Record<string, string> }];
+      expect(url).toBe('/export/excel');
+      sent.push(config.params.filters);
+      view.unmount();
+    }
+
+    expect(sent[0]).toBe(sent[1]);
+    expect(JSON.parse(sent[0])).toMatchObject({ showBlastHoles: false, blastTolerance: 5 });
+  });
 });

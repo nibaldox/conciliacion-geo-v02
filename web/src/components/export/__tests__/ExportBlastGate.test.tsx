@@ -92,4 +92,41 @@ describe('ExportBlastGate — prop hasBlastHoles desde el resumen de tronadura (
     expect(mockSummary).toHaveBeenLastCalledWith(null);
     expect(lastPanelProps().hasBlastHoles).toBeUndefined();
   });
+
+  it('pasa undefined si la consulta está en error aunque React Query conserve el dato anterior (R25-01)', () => {
+    mockSummary.mockReturnValue({ data: { data_status: 'current' }, isLoading: false, isError: true });
+
+    render(<ExportBlastGate />);
+
+    expect(lastPanelProps().hasBlastHoles).toBeUndefined();
+  });
+
+  it('pasa undefined si la respuesta no trae data_status (R25-02)', () => {
+    mockSummary.mockReturnValue({ data: { n_holes: 3 }, isLoading: false, isError: false });
+
+    render(<ExportBlastGate />);
+
+    expect(lastPanelProps().hasBlastHoles).toBeUndefined();
+  });
+
+  it('pasa undefined si data_status tiene un valor desconocido (R25-02)', () => {
+    mockSummary.mockReturnValue({ data: { data_status: 'valor_nuevo' }, isLoading: false, isError: false });
+
+    render(<ExportBlastGate />);
+
+    expect(lastPanelProps().hasBlastHoles).toBeUndefined();
+  });
+
+  it('usa el dato en caché durante una recarga en segundo plano sin error', () => {
+    mockSummary.mockReturnValue({
+      data: { data_status: 'current' },
+      isLoading: false,
+      isError: false,
+      isFetching: true,
+    });
+
+    render(<ExportBlastGate />);
+
+    expect(lastPanelProps().hasBlastHoles).toBe(true);
+  });
 });
