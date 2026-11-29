@@ -19,6 +19,7 @@ vi.mock('../layout/AppLayout', () => ({
 vi.mock('../../api/hooks', () => ({
   useSections: () => ({ data: apiState.sections }),
   useProcessStatus: () => ({ data: apiState.status }),
+  useBlastSessionSummary: () => ({ data: undefined }),
 }));
 vi.mock('../demo/TryDemoButton', () => ({ useStartDemo: () => apiState.startDemo }));
 vi.mock('../lazy', () => ({
