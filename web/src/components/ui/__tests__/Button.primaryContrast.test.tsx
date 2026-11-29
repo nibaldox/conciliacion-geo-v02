@@ -33,7 +33,15 @@ describe('Button primary contrast (dark theme)', () => {
 
   it('darkens the primary button on hover through a Tailwind class', () => {
     render(<Button>Reintentar</Button>);
-    expect(screen.getByRole('button', { name: 'Reintentar' })).toHaveClass('hover:brightness-90');
+    expect(screen.getByRole('button', { name: 'Reintentar' })).toHaveClass(
+      'hover:shadow-[inset_0_0_0_999px_rgba(0,0,0,0.12)]',
+    );
+  });
+
+  it('has no brightness class, so the text does not dim on hover', () => {
+    render(<Button>Reintentar</Button>);
+    const classes = Array.from(screen.getByRole('button', { name: 'Reintentar' }).classList);
+    expect(classes.filter((c) => c.includes('brightness'))).toEqual([]);
   });
 
   it('defines the action token in both themes with AA contrast against white', () => {

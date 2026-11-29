@@ -39,7 +39,13 @@ describe('Button launch variant at rest (dark theme)', () => {
 
   it('darkens the launch button on hover through a Tailwind class', () => {
     render(<Button variant="launch">Iniciar análisis</Button>);
-    expect(screen.getByRole('button', { name: 'Iniciar análisis' })).toHaveClass('hover:brightness-90');
+    expect(screen.getByRole('button', { name: 'Iniciar análisis' })).toHaveClass('hover:-translate-y-px');
+  });
+
+  it('has no brightness class, so the text does not dim on hover', () => {
+    render(<Button variant="launch">Iniciar análisis</Button>);
+    const classes = Array.from(screen.getByRole('button', { name: 'Iniciar análisis' }).classList);
+    expect(classes.filter((c) => c.includes('brightness'))).toEqual([]);
   });
 
   it('defines the accent token in both themes with AA contrast against white', () => {
@@ -57,7 +63,7 @@ describe('Button variants that must not change (controls)', () => {
     render(<Button>Reintentar</Button>);
     const btn = screen.getByRole('button', { name: 'Reintentar' });
     expect(btn.style.backgroundColor).toBe('var(--color-action-primary)');
-    expect(btn).toHaveClass('hover:brightness-90');
+    expect(btn).toHaveClass('hover:shadow-[inset_0_0_0_999px_rgba(0,0,0,0.12)]');
   });
 
   it('keeps the danger variant background and its brightening filter', () => {

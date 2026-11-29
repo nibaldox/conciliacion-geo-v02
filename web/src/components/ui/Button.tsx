@@ -24,11 +24,12 @@ interface VariantStyle {
 
 const VARIANT_STYLES: Record<Variant, VariantStyle> = {
   // Fondo con contraste AA (blanco sobre azul) en tema oscuro. El realce al
-  // pasar el cursor oscurece en vez de aclarar, para no bajar el contraste.
+  // pasar el cursor es una sombra interior que oscurece solo el fondo; el texto
+  // no cambia, así que el contraste no baja.
   primary: {
     base: { backgroundColor: 'var(--color-action-primary)', color: 'var(--color-accent-fg)' },
     focus: 'focus-visible:ring-mine-blue',
-    hoverClass: 'hover:brightness-90',
+    hoverClass: 'hover:shadow-[inset_0_0_0_999px_rgba(0,0,0,0.12)]',
   },
   secondary: {
     base: {
@@ -49,14 +50,14 @@ const VARIANT_STYLES: Record<Variant, VariantStyle> = {
     focus: 'focus-visible:ring-mine-red',
   },
   // The Mission Control hero CTA. Resting style is the base accent (AA contrast);
-  // hover only darkens through hoverClass, never a brighter fill.
+  // hover only lifts the button through hoverClass (no filter, so the text never dims).
   launch: {
     base: {
       backgroundColor: 'var(--color-accent)',
       color: 'var(--color-accent-fg)',
       boxShadow: '0 0 0 1px var(--color-accent-bright) inset, var(--shadow-glow-accent)',
     },
-    hoverClass: 'hover:brightness-90',
+    hoverClass: 'hover:-translate-y-px',
     focus: 'focus-visible:ring-accent',
     textClass: 'font-semibold',
   },
