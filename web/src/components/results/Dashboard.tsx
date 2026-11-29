@@ -62,7 +62,8 @@ export function designBenchOptions(
     if (row.type === 'EXTRA') continue;
     if (!Number.isInteger(row.bench_num)) continue;
     const values = elevations.get(row.bench_num) ?? new Set<number>();
-    const elevation = Number(row.level);
+    const nominal = row.level_nominal?.trim();
+    const elevation = Number(nominal ? nominal : row.level);
     if (Number.isFinite(elevation)) values.add(elevation);
     elevations.set(row.bench_num, values);
   }
