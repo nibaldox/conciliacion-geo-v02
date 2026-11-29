@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   useReactTable,
   getCoreRowModel,
@@ -400,6 +400,32 @@ export function ResultsTable({ filters: filtersProp }: ResultsTableProps = {}) {
     },
   });
 
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [showScrollCue, setShowScrollCue] = useState(false);
+  const showTable = !isLoading && !error && filteredData.length > 0;
+
+  // Pista decorativa: visible mientras quede contenido por desplazar a la derecha.
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) {
+      setShowScrollCue(false);
+      return;
+    }
+    const update = () => {
+      setShowScrollCue(scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 1);
+    };
+    update();
+    scroller.addEventListener('scroll', update, { passive: true });
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
+    observer?.observe(scroller);
+    const tableEl = scroller.querySelector('table');
+    if (tableEl) observer?.observe(tableEl);
+    return () => {
+      scroller.removeEventListener('scroll', update);
+      observer?.disconnect();
+    };
+  }, [filteredData, showTable, i18n.language]);
+
   if (isLoading) {
     return (
       <div className="flex items-center justify-center h-64 gap-3" style={{ color: 'var(--color-text-muted)' }}>
@@ -453,45 +479,54 @@ export function ResultsTable({ filters: filtersProp }: ResultsTableProps = {}) {
           <option value="severity">{t('table.order_by_severity', { defaultValue: 'Por gravedad' })}</option>
         </select>
       </div>
-      <div className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead>
-            {table.getHeaderGroups().map((headerGroup) => (
-              <tr key={headerGroup.id} className="border-b border-border">
-                {headerGroup.headers.map((header) => (
-                  <th
-                    key={header.id}
-                    className={`select-none whitespace-nowrap px-3 py-2 text-xs font-medium text-text-muted ${header.column.getCanSort() ? 'cursor-pointer hover:text-text-primary' : ''} ${ID_COLUMNS.has(header.column.id) ? 'text-left' : 'text-right'}`}
-                    style={{ width: header.getSize() }}
-                    onClick={header.column.getCanSort() ? header.column.getToggleSortingHandler() : undefined}
-                  >
-                    <div className={`flex items-center gap-1 ${ID_COLUMNS.has(header.column.id) ? '' : 'justify-end'}`}>
-                      {flexRender(header.column.columnDef.header, header.getContext())}
-                      {{
-                        asc: ' ↑',
-                        desc: ' ↓',
-                      }[header.column.getIsSorted() as string] ?? ''}
-                    </div>
-                  </th>
-                ))}
-              </tr>
-            ))}
-          </thead>
-          <tbody>
-            {table.getRowModel().rows.map((row) => (
-              <tr key={row.id} className="border-b border-border last:border-b-0 hover:bg-surface-muted">
-                {row.getVisibleCells().map((cell) => (
-                  <td
-                    key={cell.id}
-                    className={`whitespace-nowrap px-3 py-1.5 text-text-primary ${ID_COLUMNS.has(cell.column.id) ? 'text-left' : 'text-right tabular-nums'}`}
-                  >
-                    {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div className="relative">
+        <div ref={scrollRef} className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              {table.getHeaderGroups().map((headerGroup) => (
+                <tr key={headerGroup.id} className="border-b border-border">
+                  {headerGroup.headers.map((header) => (
+                    <th
+                      key={header.id}
+                      className={`select-none whitespace-nowrap px-3 py-2 text-xs font-medium text-text-muted ${header.column.getCanSort() ? 'cursor-pointer hover:text-text-primary' : ''} ${ID_COLUMNS.has(header.column.id) ? 'text-left' : 'text-right'}`}
+                      style={{ width: header.getSize() }}
+                      onClick={header.column.getCanSort() ? header.column.getToggleSortingHandler() : undefined}
+                    >
+                      <div className={`flex items-center gap-1 ${ID_COLUMNS.has(header.column.id) ? '' : 'justify-end'}`}>
+                        {flexRender(header.column.columnDef.header, header.getContext())}
+                        {{
+                          asc: ' ↑',
+                          desc: ' ↓',
+                        }[header.column.getIsSorted() as string] ?? ''}
+                      </div>
+                    </th>
+                  ))}
+                </tr>
+              ))}
+            </thead>
+            <tbody>
+              {table.getRowModel().rows.map((row) => (
+                <tr key={row.id} className="border-b border-border last:border-b-0 hover:bg-surface-muted">
+                  {row.getVisibleCells().map((cell) => (
+                    <td
+                      key={cell.id}
+                      className={`whitespace-nowrap px-3 py-1.5 text-text-primary ${ID_COLUMNS.has(cell.column.id) ? 'text-left' : 'text-right tabular-nums'}`}
+                    >
+                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {showScrollCue && (
+          <div
+            data-slot="table-scroll-cue"
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-linear-to-l from-surface-muted to-transparent"
+          />
+        )}
       </div>
 
       {/* Pagination controls */}
