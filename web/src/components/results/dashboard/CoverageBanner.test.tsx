@@ -124,7 +124,7 @@ describe('CoverageBanner', () => {
       screen.getByText('110 de diseño → 100 comparados → 75 evaluables completos'),
     ).toBeInTheDocument();
     expect(container.querySelector('[data-slot="coverage-funnel-bar"]')).toBeInTheDocument();
-    expect(screen.getByText('Truncados:')).toBeInTheDocument();
+    expect(screen.getByText('Bancos truncados por la sección:')).toBeInTheDocument();
     expect(screen.getByText('No excavados:')).toBeInTheDocument();
     expect(screen.getByText('Sin medir:')).toBeInTheDocument();
     expect(screen.getByText('Adicionales:')).toBeInTheDocument();
@@ -163,7 +163,7 @@ describe('CoverageBanner', () => {
     expect(container.querySelector('[data-slot="missing-sections-details"]')).not.toBeInTheDocument();
     expect(container.querySelector('[data-slot="truncated-berm-warning"]')).not.toBeInTheDocument();
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
-    expect(screen.queryByText('Truncados:')).not.toBeInTheDocument();
+    expect(screen.queryByText('Bermas de diseño truncadas:')).not.toBeInTheDocument();
     expect(screen.queryByText('No excavados:')).not.toBeInTheDocument();
     expect(screen.queryByText('Sin medir:')).not.toBeInTheDocument();
     expect(screen.queryByText('Adicionales:')).not.toBeInTheDocument();

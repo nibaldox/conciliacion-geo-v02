@@ -1645,6 +1645,8 @@
       "sections_missing_list_toggle": "View missing sections detail",
       "benches_funnel": "{{design}} design → {{compared}} compared → {{evaluable}} fully evaluable",
       "truncated_count": "Truncated",
+      "truncated_state_count": "Benches truncated by the section",
+      "truncated_berm_count": "Truncated design berms",
       "not_excavated_count": "Not excavated",
       "unmeasured_count": "Unmeasured",
       "extra_count": "Extra",

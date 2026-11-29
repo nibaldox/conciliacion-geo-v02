@@ -1645,6 +1645,8 @@
       "sections_missing_list_toggle": "Ver detalle de secciones faltantes",
       "benches_funnel": "{{design}} de diseño → {{compared}} comparados → {{evaluable}} evaluables completos",
       "truncated_count": "Truncados",
+      "truncated_state_count": "Bancos truncados por la sección",
+      "truncated_berm_count": "Bermas de diseño truncadas",
       "not_excavated_count": "No excavados",
       "unmeasured_count": "Sin medir",
       "extra_count": "Adicionales",

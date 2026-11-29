@@ -47,7 +47,11 @@ export function CoverageBanner({ coverage, defaultBermMin }: CoverageBannerProps
   const breakdownItems: readonly BreakdownItem[] = [
     {
       key: 'truncated',
-      label: t('dashboard.coverage.truncated_count'),
+      label: t(
+        hasDesignStates
+          ? 'dashboard.coverage.truncated_state_count'
+          : 'dashboard.coverage.truncated_berm_count',
+      ),
       count: truncatedCount,
       dotColor: 'var(--status-warn-text)',
     },
