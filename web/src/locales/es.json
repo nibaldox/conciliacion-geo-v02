@@ -1034,7 +1034,7 @@
     "formats_title": "Exportar resultados",
     "download": "Exportar",
     "project_info_hint": "Opcional. Se incluye en los informes exportados.",
-    "project_info_below_hint": "Los datos del proyecto que completes más abajo se incluyen en los informes exportados.",
+    "project_info_below_hint": "Para incluir los datos de abajo en los informes exportados, completa el campo «Proyecto».",
     "format_excel": "Excel",
     "format_excel_desc": "Léeme, Resumen, Bancos, Secciones, Sector-Nivel, Tronadura y Pozos",
     "format_word": "Word",

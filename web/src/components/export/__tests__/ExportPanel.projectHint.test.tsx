@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { type ReactElement } from 'react';
 import { render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import es from '../../../locales/es.json';
+import en from '../../../locales/en.json';
 
 const { mockGet } = vi.hoisted(() => ({
   mockGet: vi.fn(),
@@ -102,5 +104,25 @@ describe('ExportPanel — pista de datos del proyecto junto a los botones (T17)'
     const actions = screen.getByTestId('export-actions');
     const note = screen.getByTestId('export-project-info-hint');
     expect(actions.nextElementSibling).toBe(note);
+  });
+});
+
+describe('ExportPanel — textos reales de la nota de Proyecto (T17-r2)', () => {
+  const ES_NOTE = 'Para incluir los datos de abajo en los informes exportados, completa el campo «Proyecto».';
+  const EN_NOTE = 'To include the details below in exported reports, fill in the “Project” field.';
+
+  it('el recurso real es/export.project_info_below_hint exige completar el campo «Proyecto»', () => {
+    expect(es.export.project_info_below_hint).toBe(ES_NOTE);
+  });
+
+  it('el recurso real en/export.project_info_below_hint exige completar el campo “Project”', () => {
+    expect(en.export.project_info_below_hint).toBe(EN_NOTE);
+  });
+
+  it('la nota nombra el rótulo real del campo de proyecto en cada idioma', () => {
+    expect(es.export.project).toBe('Proyecto');
+    expect(en.export.project).toBe('Project');
+    expect(es.export.project_info_below_hint).toContain(`«${es.export.project}»`);
+    expect(en.export.project_info_below_hint).toContain(`“${en.export.project}”`);
   });
 });
