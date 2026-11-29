@@ -19,13 +19,16 @@ interface VariantStyle {
   hover?: React.CSSProperties;
   focus: string;
   textClass?: string;
+  hoverClass?: string;
 }
 
 const VARIANT_STYLES: Record<Variant, VariantStyle> = {
+  // Fondo con contraste AA (blanco sobre azul) en tema oscuro. El realce al
+  // pasar el cursor oscurece en vez de aclarar, para no bajar el contraste.
   primary: {
-    base: { backgroundColor: 'var(--color-mine-blue)', color: 'var(--color-accent-fg)' },
-    hover: { filter: 'brightness(1.1)' },
+    base: { backgroundColor: 'var(--color-action-primary)', color: 'var(--color-accent-fg)' },
     focus: 'focus-visible:ring-mine-blue',
+    hoverClass: 'hover:brightness-90',
   },
   secondary: {
     base: {
@@ -121,6 +124,7 @@ export function Button({
         'disabled:opacity-50 disabled:cursor-not-allowed',
         v.focus,
         v.textClass ?? '',
+        v.hoverClass ?? '',
         sizeCls,
         fullWidth ? 'w-full' : '',
         className,

@@ -180,6 +180,7 @@
   --color-accent-fg: #ffffff;
   --color-accent-bright: #6db3f2;
   --color-accent-bg: rgba(109, 179, 242, 0.12);
+  --color-action-primary: #2c77c3;
   --color-viewer-bg: #060607;
   --color-viewer-topo: #cccccc;
   --color-viewer-grid: #1a1a1d;
@@ -243,6 +244,7 @@
   --color-accent-fg: #ffffff;
   --color-accent-bright: #275d91;
   --color-accent-bg: rgba(47, 109, 168, 0.10);
+  --color-action-primary: #2F5496;
   --color-viewer-bg: #e6e9ed;
   --color-viewer-topo: #75869a;
   --color-viewer-grid: #cdd4dc;
