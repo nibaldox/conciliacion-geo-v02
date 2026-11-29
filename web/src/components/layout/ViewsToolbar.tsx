@@ -8,6 +8,9 @@ import { Icon3D, IconProfiles, IconDashboard, IconLightning, IconExport, IconLoc
 
 type WorkspaceView = '3d' | 'profiles' | 'dashboard' | 'blast' | 'export-ai';
 
+// Tolerancia en px para decidir si hay contenido oculto en cada extremo (zoom fraccional).
+const EDGE_FADE_TOLERANCE_PX = 2;
+
 interface ViewsToolbarProps {
   onNavigate?: () => void;
 }
@@ -50,8 +53,8 @@ export function ViewsToolbar({ onNavigate }: ViewsToolbarProps) {
     const nav = navRef.current;
     if (!nav) return;
     const update = () => {
-      const start = nav.scrollLeft > 0;
-      const end = nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 1;
+      const start = nav.scrollLeft > EDGE_FADE_TOLERANCE_PX;
+      const end = nav.scrollLeft + nav.clientWidth < nav.scrollWidth - EDGE_FADE_TOLERANCE_PX;
       setFades((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
     };
     update();

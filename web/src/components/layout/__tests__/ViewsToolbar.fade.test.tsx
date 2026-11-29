@@ -173,4 +173,32 @@ describe('ViewsToolbar edge fades', () => {
     expect(created.length).toBeGreaterThan(0);
     expect(created.every((observer) => observer.disconnected)).toBe(true);
   });
+
+  it('oculta el desvanecido derecho al llegar al final real con zoom fraccional (tolerancia de 2 px)', () => {
+    const { container } = renderToolbar();
+    setOverflow(571, 406, 163.6);
+    fireEvent.scroll(getNav(container));
+    expect(container.querySelector('[data-slot="views-toolbar-fade-end"]')).toBeNull();
+  });
+
+  it('mantiene el desvanecido derecho cuando faltan 3 px o más por desplazar', () => {
+    const { container } = renderToolbar();
+    setOverflow(571, 406, 162);
+    fireEvent.scroll(getNav(container));
+    expect(container.querySelector('[data-slot="views-toolbar-fade-end"]')).not.toBeNull();
+  });
+
+  it('oculta el desvanecido izquierdo con 1.4 px de desplazamiento', () => {
+    const { container } = renderToolbar();
+    setOverflow(900, 400, 1.4);
+    fireEvent.scroll(getNav(container));
+    expect(container.querySelector('[data-slot="views-toolbar-fade-start"]')).toBeNull();
+  });
+
+  it('muestra el desvanecido izquierdo con 3 px de desplazamiento', () => {
+    const { container } = renderToolbar();
+    setOverflow(900, 400, 3);
+    fireEvent.scroll(getNav(container));
+    expect(container.querySelector('[data-slot="views-toolbar-fade-start"]')).not.toBeNull();
+  });
 });

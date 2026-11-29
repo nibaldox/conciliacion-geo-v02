@@ -123,4 +123,18 @@ describe('ResultsTable pista de desplazamiento horizontal', () => {
     rerender(<ResultsTable />);
     expect(cue()).toBeInTheDocument();
   });
+
+  it('oculta la pista al llegar al final real con zoom fraccional (tolerancia de 2 px)', () => {
+    installScrollGeometry(1725, 635, 1088.8889);
+    render(<ResultsTable />);
+    fireEvent.scroll(scroller());
+    expect(cue()).toBeNull();
+  });
+
+  it('mantiene la pista cuando faltan 3 px o más por desplazar', () => {
+    installScrollGeometry(900, 400, 497);
+    render(<ResultsTable />);
+    fireEvent.scroll(scroller());
+    expect(cue()).toBeInTheDocument();
+  });
 });

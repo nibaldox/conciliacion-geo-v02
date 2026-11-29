@@ -37,6 +37,8 @@ interface ResultsTableProps {
 }
 
 const ID_COLUMNS = new Set(['section', 'sector', 'level', 'bench_num', 'type', 'status', 'action']);
+// Tolerancia en px para decidir el final del desplazamiento (zoom fraccional).
+const SCROLL_CUE_TOLERANCE_PX = 2;
 
 function statusTextColor(status: string): string | undefined {
   const s = (status ?? '').toUpperCase();
@@ -412,7 +414,7 @@ export function ResultsTable({ filters: filtersProp }: ResultsTableProps = {}) {
       return;
     }
     const update = () => {
-      setShowScrollCue(scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 1);
+      setShowScrollCue(scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - SCROLL_CUE_TOLERANCE_PX);
     };
     update();
     scroller.addEventListener('scroll', update, { passive: true });
