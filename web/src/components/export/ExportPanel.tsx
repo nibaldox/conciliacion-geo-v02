@@ -16,6 +16,11 @@ import { DEMO_MESH_IDS, useSession } from '../../stores/session';
 import { Button } from '../ui/Button';
 import { ExportLevelSelector } from './ExportLevelSelector';
 
+interface ExportPanelProps {
+  /** true: hay pozos persistidos. false o undefined (desconocido): se trata como sin pozos. */
+  hasBlastHoles?: boolean;
+}
+
 interface ExportForm {
   project: string;
   author: string;
@@ -124,7 +129,7 @@ function formatAppliedFilters(raw: string | null, translate: Translate): string 
   }
 }
 
-export function ExportPanel() {
+export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
   const { t } = useTranslation();
   const sessionFilters = useSession((s) => s.filters);
   const { designMeshId, topoMeshId } = useSession();
@@ -233,7 +238,9 @@ export function ExportPanel() {
     {
       id: 'excel',
       name: t('export.format_excel', { defaultValue: 'Excel' }),
-      description: t('export.format_excel_desc', { defaultValue: 'Léeme, Resumen, Bancos, Secciones, Sector-Nivel, Tronadura y Pozos' }),
+      description: hasBlastHoles === true
+        ? t('export.format_excel_desc', { defaultValue: 'Léeme, Resumen, Bancos, Secciones, Sector-Nivel, Tronadura y Pozos' })
+        : t('export.format_excel_desc_no_blast', { defaultValue: 'Léeme, Resumen, Bancos, Secciones y Sector-Nivel' }),
       actionLabel: t('export.excel'),
       pending: exportExcel.isPending,
       failed: exportExcel.isError,
@@ -307,12 +314,14 @@ export function ExportPanel() {
                 {isBenchFilterActive ? benchCount : t('export.all_benches')}
               </span>
             </span>
-            <span className="ui-chip">
-              {t('export.blast_tolerance_label')}:
-              <span data-testid="export-filter-blast-tolerance" className="tabular-nums text-text-primary">
-                {exportFilters.blastTolerance}m
+            {hasBlastHoles === true && (
+              <span className="ui-chip">
+                {t('export.blast_tolerance_label')}:
+                <span data-testid="export-filter-blast-tolerance" className="tabular-nums text-text-primary">
+                  {exportFilters.blastTolerance}m
+                </span>
               </span>
-            </span>
+            )}
           </div>
         </div>
 
@@ -389,7 +398,7 @@ export function ExportPanel() {
             <line x1="12" y1="16" x2="12" y2="12" />
             <line x1="12" y1="8" x2="12.01" y2="8" />
           </svg>
-          {t('export.project_info_below_hint', { defaultValue: 'Los datos del proyecto que completes más abajo se incluyen en los informes exportados.' })}
+          {t('export.project_info_below_hint', { defaultValue: 'Para incluir los datos de abajo en los informes exportados, completa el campo «Proyecto».' })}
         </p>
 
         {appliedNote && (

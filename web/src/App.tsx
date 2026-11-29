@@ -26,7 +26,7 @@ import { IconGrid, IconList, IconPlay, IconSections, IconUpload } from './compon
 import { EmptyState, type EmptyStateProps } from './components/ui/EmptyState';
 import { useStartDemo } from './components/demo/TryDemoButton';
 
-import { ExportPanel } from './components/export/ExportPanel';
+import { ExportBlastGate } from './components/export/ExportBlastGate';
 import { FloatingChatButton, isChatUiEnabled } from './components/ai-chat/FloatingChatButton';
 import { useWorkspaceModeCoordinator } from './components/ai-chat/useWorkspaceModeCoordinator';
 import { useWorkspaceMode } from './stores/workspaceMode';
@@ -238,7 +238,7 @@ function WorkspaceRouter({ aiFirst }: { aiFirst: boolean }) {
     case 'export-ai':
       return (
         <div data-slot="export-workspace" className="h-full flex flex-col gap-5 overflow-y-auto pb-4">
-          <ExportPanel />
+          <ExportBlastGate />
           {!isVirtualDemoSession && <LazyAIReporter />}
         </div>
       );

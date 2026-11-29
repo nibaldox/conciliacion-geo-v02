@@ -12,6 +12,7 @@ vi.mock('./hooks/useHotkeys', () => ({ useHotkeys: () => undefined }));
 vi.mock('./api/hooks', () => ({
   useSections: () => ({ data: [{ id: 'section-1' }] }),
   useProcessStatus: () => ({ data: { status: 'complete' } }),
+  useBlastSessionSummary: () => ({ data: undefined }),
 }));
 vi.mock('./components/lazy', () => ({
   LazyMesh3DViewer: () => <div data-testid="mesh-viewer" />,
