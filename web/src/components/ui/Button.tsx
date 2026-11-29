@@ -48,18 +48,15 @@ const VARIANT_STYLES: Record<Variant, VariantStyle> = {
     hover: { filter: 'brightness(1.1)' },
     focus: 'focus-visible:ring-mine-red',
   },
-  // The Mission Control hero CTA — orange accent, uppercase,
-  // tracking, neon glow on hover. The "LAUNCH ENGINE" style.
+  // The Mission Control hero CTA. Resting style is the base accent (AA contrast);
+  // hover only darkens through hoverClass, never a brighter fill.
   launch: {
     base: {
       backgroundColor: 'var(--color-accent)',
       color: 'var(--color-accent-fg)',
       boxShadow: '0 0 0 1px var(--color-accent-bright) inset, var(--shadow-glow-accent)',
     },
-    hover: {
-      backgroundColor: 'var(--color-accent-bright)',
-      boxShadow: 'none',
-    },
+    hoverClass: 'hover:brightness-90',
     focus: 'focus-visible:ring-accent',
     textClass: 'font-semibold',
   },
