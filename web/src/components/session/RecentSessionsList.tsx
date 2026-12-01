@@ -2,8 +2,8 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
 import { getSessionId } from '../../api/client';
-import { useRecentSessions } from '../../api/sessions';
-import { RecentSessionsDialog } from './RecentSessionsDialog';
+import { useRecentSessions, useRecentTopoAvailability } from '../../api/sessions';
+import { RecentSessionsDialog, RecentTopoState } from './RecentSessionsDialog';
 import { openSession } from './openSession';
 
 export function RecentSessionsList() {
@@ -11,6 +11,8 @@ export function RecentSessionsList() {
   const query = useRecentSessions();
   const queryClient = useQueryClient();
   const [dialogOpen, setDialogOpen] = useState(false);
+  const sessionList = query.isSuccess && Array.isArray(query.data?.sessions) ? query.data.sessions : [];
+  const availability = useRecentTopoAvailability(sessionList.slice(0, 5).map((session) => session.topo_sha256));
 
   if (!query.isSuccess || !Array.isArray(query.data?.sessions) || !query.data.sessions.length) return null;
 
@@ -26,6 +28,7 @@ export function RecentSessionsList() {
                 ? <span>{t('recentSessions.current')}</span>
                 : <button type="button" onClick={() => openSession(session.session_id, queryClient)}>{t('recentSessions.open')}</button>}
             </div>
+            <RecentTopoState availability={availability(session.topo_sha256)} />
             <p className="text-text-muted">{t('recentSessions.sections', { count: session.n_sections })} · {t('recentSessions.results', { count: session.n_results })}</p>
           </li>
         ))}

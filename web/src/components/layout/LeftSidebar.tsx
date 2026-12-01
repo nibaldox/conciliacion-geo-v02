@@ -4,6 +4,8 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { DEMO_MESH_IDS, useSession, type WorkflowStepKey } from '../../stores/session';
 import { useWorkspaceMode } from '../../stores/workspaceMode';
+import { useLocalTopo } from '../../stores/localTopo';
+import { LOCAL_MESH_PREFIX, isLocalMeshId, shortFingerprint } from '../../localTopo/contract';
 import { isChatUiEnabled } from '../ai-chat/FloatingChatButton';
 import { DropZone } from '../mesh/MeshUpload';
 import { TryDemoButton } from '../demo/TryDemoButton';
@@ -71,6 +73,31 @@ function stepSummary(key: WorkflowStepKey, workflow: WorkflowStatus, t: TFunctio
       if (workflow.steps.process === 'locked') return t('ux.summary_process_blocked');
       return t('ux.summary_process_ready');
   }
+}
+
+/**
+ * Chip de la topografía local en el paso 1. `topoMeshId` refleja el registro del
+ * servidor (`local:<sha>`): cuenta como cargada aunque el archivo falte en este
+ * navegador (`needs_reload`). No pinta nada con una malla del servidor.
+ */
+function LocalTopoChip({ topoMeshId }: { topoMeshId: string | null }) {
+  const { t } = useTranslation();
+  const loadedSha = useLocalTopo((s) => (s.status === 'ready' ? s.sha256 : null));
+  if (!isLocalMeshId(topoMeshId)) return null;
+  const sha = topoMeshId.slice(LOCAL_MESH_PREFIX.length);
+  const state = loadedSha === sha ? 'local' : 'needs_reload';
+  return (
+    <p
+      data-slot="topo-local-chip"
+      data-state={state}
+      data-tone={state === 'local' ? 'ok' : 'warn'}
+      title={state === 'local' ? t('localTopo.badge.local_hint') : undefined}
+      className="ui-chip flex-wrap gap-x-2"
+    >
+      <span>{t(state === 'local' ? 'localTopo.badge.local' : 'localTopo.badge.needs_reload')}</span>
+      {sha && <span className="text-text-muted">{t('localTopo.badge.fingerprint', { short: shortFingerprint(sha) })}</span>}
+    </p>
+  );
 }
 
 export function LeftSidebar() {
@@ -270,6 +297,7 @@ export function LeftSidebar() {
           <DropZone compact type="design" meshId={designMeshId} onSetMeshId={setDesignMeshId} />
           <DropZone compact type="topo" meshId={topoMeshId} onSetMeshId={setTopoMeshId} />
         </div>
+        <LocalTopoChip topoMeshId={topoMeshId} />
         <p className="px-1 text-xs text-text-muted">{t('step1.file_types')}</p>
         {!bothUploaded && (
           <div>

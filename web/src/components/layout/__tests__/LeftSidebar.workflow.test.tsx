@@ -7,6 +7,7 @@ import es from '../../../locales/es.json';
 import en from '../../../locales/en.json';
 import { DEFAULT_SETTINGS, DEFAULT_TOLERANCES } from '../../../utils/constants';
 import { useSession } from '../../../stores/session';
+import { initialLocalTopoState, useLocalTopo } from '../../../stores/localTopo';
 import { LeftSidebar } from '../LeftSidebar';
 import { useWorkspaceMode } from '../../../stores/workspaceMode';
 
@@ -86,6 +87,7 @@ describe('LeftSidebar — flujo de trabajo vertical', () => {
     saveState.autoComplete = true;
     saveState.onSuccess = undefined;
     useSession.getState().reset();
+    useLocalTopo.setState({ ...initialLocalTopoState });
   });
 
   it('incluye la confirmación traducida en ambos idiomas', () => {
@@ -274,5 +276,63 @@ describe('LeftSidebar — flujo de trabajo vertical', () => {
     await user.click(screen.getByRole('button', { name: 'Parámetros' }));
     expect(useSession.getState().sidebarCollapsed).toBe(false);
     expect(stepButton('parameters')).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  describe('topografía local en el paso 1', () => {
+    const SHA = 'ab12cd34ef56'.padEnd(64, '0');
+    const localChip = () => document.querySelector('[data-slot="topo-local-chip"]');
+
+    it('cuenta como topografía cargada: paso 1 hecho y secciones habilitadas', () => {
+      useSession.setState({ designMeshId: 'design-1', topoMeshId: `local:${SHA}`, openWorkflowStep: 'surfaces' });
+      useLocalTopo.setState({ status: 'ready', sha256: SHA, filename: 'topo.stl' });
+      sectionsState.data = [{ id: 's-1' }];
+      renderSidebar();
+      expect(stepButton('surfaces')).toHaveAttribute('data-state', 'done');
+      expect(stepButton('surfaces')).toHaveTextContent('Diseño y topografía cargados');
+      expect(stepButton('sections')).toBeEnabled();
+      expect(stepButton('sections')).toHaveAttribute('data-state', 'done');
+      expect(stepButton('process')).toBeEnabled();
+    });
+
+    it('muestra el chip de topografía procesada en este equipo con la huella corta', () => {
+      useSession.setState({ designMeshId: 'design-1', topoMeshId: `local:${SHA}`, openWorkflowStep: 'surfaces' });
+      useLocalTopo.setState({ status: 'ready', sha256: SHA, filename: 'topo.stl' });
+      renderSidebar();
+      const chip = localChip();
+      expect(chip).not.toBeNull();
+      expect(chip).toHaveAttribute('data-state', 'local');
+      expect(chip).toHaveTextContent('Topografía procesada en este equipo');
+      expect(chip).toHaveTextContent('Huella ab12cd34ef56');
+    });
+
+    it('con needs_reload sigue contando como cargada pero avisa que falta cargarla', () => {
+      useSession.setState({ designMeshId: 'design-1', topoMeshId: `local:${SHA}`, openWorkflowStep: 'surfaces' });
+      useLocalTopo.setState({ status: 'needs_reload', sha256: SHA, filename: 'topo.stl' });
+      renderSidebar();
+      expect(stepButton('surfaces')).toHaveAttribute('data-state', 'done');
+      expect(stepButton('sections')).toBeEnabled();
+      const chip = localChip();
+      expect(chip).toHaveAttribute('data-state', 'needs_reload');
+      expect(chip).toHaveTextContent('Topografía pendiente de cargar en este equipo');
+    });
+
+    it('un archivo cargado con otra huella no se presenta como el de la sesión', () => {
+      useSession.setState({ designMeshId: 'design-1', topoMeshId: `local:${SHA}`, openWorkflowStep: 'surfaces' });
+      useLocalTopo.setState({ status: 'ready', sha256: 'f'.repeat(64), filename: 'otro.stl' });
+      renderSidebar();
+      expect(localChip()).toHaveAttribute('data-state', 'needs_reload');
+    });
+
+    it('sin topografía local (malla del servidor o vacío) no cambia el render heredado', () => {
+      useSession.setState({ designMeshId: 'design-1', topoMeshId: 'topo-1', openWorkflowStep: 'surfaces' });
+      useLocalTopo.setState({ status: 'ready', sha256: SHA, filename: 'topo.stl' });
+      const { unmount } = renderSidebar();
+      expect(localChip()).toBeNull();
+      unmount();
+      useSession.setState({ designMeshId: null, topoMeshId: null });
+      renderSidebar();
+      expect(localChip()).toBeNull();
+      expect(stepButton('sections')).toBeDisabled();
+    });
   });
 });
