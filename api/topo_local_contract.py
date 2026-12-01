@@ -32,7 +32,9 @@ codificadores y los golden lo respetan)::
 
     contract, kind, [sector, longitudinal_step], topo_sha256, cutter_version, engine, items
 
-``sector`` y ``longitudinal_step`` solo aparecen en lotes ``station``. Dentro de
+``sector`` y ``longitudinal_step`` solo aparecen en lotes ``station``, y en esos
+lotes son obligatorios: ``sector`` es texto y puede ser ``""`` (sección sin
+sector); ``longitudinal_step`` es un número finito y positivo. Dentro de
 ``engine``: ``kind, version, fp_mode``. Dentro de cada item: ``section_key,
 status, warnings, n, offset``. En un item ``failed`` ``n`` y ``offset`` valen 0
 (obligatorio; el parser rechaza otro valor).
@@ -276,7 +278,11 @@ def _engine_from_json(raw: Any) -> EngineInfo:
 
 
 def validate_batch(batch: TpfBatch) -> None:
-    """Reglas semánticas de C3 sobre un lote ya construido (parseo y codificación)."""
+    """Reglas semánticas de C3 sobre un lote ya construido (parseo y codificación).
+
+    En ``station``, ``sector`` es obligatorio y de tipo texto, pero puede ser ``""``
+    (sección sin sector); ``longitudinal_step`` es obligatorio, finito y positivo.
+    """
     if batch.kind not in ("section", "station"):
         raise _bad("kind must be 'section' or 'station'")
     if not isinstance(batch.topo_sha256, str) or not _HEX64.fullmatch(batch.topo_sha256):
@@ -284,8 +290,8 @@ def validate_batch(batch: TpfBatch) -> None:
     if not isinstance(batch.cutter_version, str) or not batch.cutter_version:
         raise _bad("cutter_version must be a non-empty string")
     if batch.kind == "station":
-        if not isinstance(batch.sector, str) or not batch.sector:
-            raise _bad("station batch requires a non-empty sector")
+        if not isinstance(batch.sector, str):
+            raise _bad("station batch requires a sector (text, may be empty)")
         step = batch.longitudinal_step
         if step is None or not _is_number(step) or not math.isfinite(step) or step <= 0:
             raise _bad("station batch requires a finite positive longitudinal_step")

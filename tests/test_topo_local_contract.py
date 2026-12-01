@@ -322,15 +322,27 @@ def test_station_without_sector_or_step_is_rejected():
     no_step = {k: v for k, v in ok.items() if k != "longitudinal_step"}
     _invalid(_raw(no_sector, blk))
     _invalid(_raw(no_step, blk))
-    _invalid(_raw({**ok, "sector": ""}, blk))
+    _invalid(_raw({**ok, "sector": None}, blk))
     _invalid(_raw({**ok, "sector": 3}, blk))
     for bad in ("2", None, True, float("nan"), 0, -1.0):
         _invalid(_raw({**ok, "longitudinal_step": bad}, blk))
 
 
+def test_station_sector_may_be_empty_text():
+    """``sector=""`` (sección sin sector, sesión real) es texto válido en un lote station."""
+    blk = _f64(0.0, 1.0, 5.0, 6.0)
+    b = c.parse_tpf1(_raw(_hdr([_it()], kind="station", sector="", longitudinal_step=2.0), blk))
+    assert (b.kind, b.sector, b.longitudinal_step) == ("station", "", 2.0)
+    body = c.encode_tpf1(_batch(kind="station", sector="", longitudinal_step=2.0))
+    assert c.parse_tpf1(body).sector == ""
+    (h,) = struct.unpack_from("<I", body, 4)
+    assert b'"sector":""' in body[8 : 8 + h]
+
+
 def test_section_batch_rejects_sector_fields():
     blk = _f64(0.0, 1.0, 5.0, 6.0)
     _invalid(_raw(_hdr([_it()], sector="S"), blk))
+    _invalid(_raw(_hdr([_it()], sector=""), blk))
     _invalid(_raw(_hdr([_it()], longitudinal_step=2.0), blk))
 
 

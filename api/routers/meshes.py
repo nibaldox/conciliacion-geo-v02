@@ -21,8 +21,9 @@ import os
 import tempfile
 import json
 import math
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 import trimesh
@@ -430,6 +431,122 @@ def _drape_horizontal_cell(topo_mesh, corners, spatial_index=None):
     return grid.tolist(), faces, int(np.count_nonzero(~covered))
 
 
+@dataclass(frozen=True)
+class HeatmapPair:
+    """One consecutive pair of same-sector sections of the heatmap.
+
+    ``status`` is ``"ok"`` for a pair that is cut and otherwise the reason it is
+    skipped (``zero_spacing``, ``gap_too_large``, ``azimuth_change_too_large``,
+    ``no_cells``). ``fractions`` (sorted, from 0 to 1 along the pair) and
+    ``interval_edges`` (metres) are empty for a skipped pair. ``offset_m`` is the
+    station of the left section along the sector, adding the gap of every
+    skipped pair except the zero-spacing ones.
+    """
+
+    left_index: int
+    left: SectionLine
+    right_index: int
+    right: SectionLine
+    gap: float
+    status: str
+    offset_m: float
+    interval_edges: tuple[float, ...] = ()
+    fractions: tuple[float, ...] = ()
+
+    @property
+    def compatible(self) -> bool:
+        """``True`` when the pair has coherent spacing and direction."""
+        return self.status in ("ok", "no_cells")
+
+    @property
+    def warning(self) -> Optional[str]:
+        """Heatmap warning of a skipped pair (``None`` when it is cut)."""
+        if self.status == "ok":
+            return None
+        if self.status == "no_cells":
+            return f"section_pair_has_no_cells:{self.left.name}:{self.right.name}"
+        return f"section_pair_{self.status}"
+
+    def station_line(self, fraction: float) -> SectionLine:
+        """Section at ``fraction`` of the pair, named after its station along the sector."""
+        return _section_at_fraction(self.left, self.right, fraction, self.offset_m + fraction * self.gap)
+
+
+def iter_heatmap_stations(
+    sections: list[dict],
+    sector: str,
+    longitudinal_step: float,
+    max_cuts: Optional[int] = None,
+) -> Iterator[HeatmapPair]:
+    """Yield every consecutive pair of the sector with the cut fractions of the heatmap.
+
+    Single source of the fraction layout (interval edges plus the midpoint of each
+    interval) used by ``_build_horizontal_deviation_payload``, by
+    ``GET /topo/local/stations`` and by the validation of ``station`` batches.
+    ``max_cuts`` (``None`` = no limit) raises ``OverflowError`` as soon as the
+    cumulative number of cuts exceeds it. Raises ``ValueError`` with
+    ``insufficient_sections`` when the sector has fewer than two sections or a
+    section is malformed.
+    """
+    indexed_sections = [
+        (index, _section_from_payload(raw))
+        for index, raw in enumerate(sections)
+        if str(raw.get("sector") or "") == sector
+    ]
+    if len(indexed_sections) < 2:
+        raise ValueError("insufficient_sections: at least two configured sections in the selected sector are required for a 3D patch")
+
+    station_offset = 0.0
+    cut_count = 0
+    for pair_index in range(len(indexed_sections) - 1):
+        left_index, left = indexed_sections[pair_index]
+        right_index, right = indexed_sections[pair_index + 1]
+        section_gap = float(np.linalg.norm(right.origin - left.origin))
+        azimuth_delta = abs((right.azimuth - left.azimuth + 180.0) % 360.0 - 180.0)
+
+        def pair(status: str, **extra) -> HeatmapPair:
+            return HeatmapPair(left_index, left, right_index, right, section_gap, status, station_offset, **extra)
+
+        if section_gap <= 1.0e-6:
+            yield pair("zero_spacing")
+            continue
+        if section_gap > HORIZONTAL_DEVIATION.heatmap_max_section_gap_m:
+            yield pair("gap_too_large")
+            station_offset += section_gap
+            continue
+        if azimuth_delta > HORIZONTAL_DEVIATION.heatmap_max_azimuth_delta_deg:
+            yield pair("azimuth_change_too_large")
+            station_offset += section_gap
+            continue
+
+        interval_edges = [float(v) for v in np.arange(0.0, section_gap, longitudinal_step)]
+        if not interval_edges or interval_edges[0] != 0.0:
+            interval_edges.insert(0, 0.0)
+        if section_gap - interval_edges[-1] > 1.0e-8:
+            interval_edges.append(section_gap)
+        else:
+            interval_edges[-1] = section_gap
+        if len(interval_edges) < 2:
+            yield pair("no_cells")
+            station_offset += section_gap
+            continue
+
+        fractions = sorted(set(
+            [distance / section_gap for distance in interval_edges]
+            + [
+                (interval_edges[index] + interval_edges[index + 1]) / (2.0 * section_gap)
+                for index in range(len(interval_edges) - 1)
+            ]
+        ))
+        cut_count += len(fractions)
+        if max_cuts is not None and cut_count > max_cuts:
+            raise OverflowError(
+                f"Requested grid needs more than {max_cuts} source-mesh section cuts; increase longitudinal_step"
+            )
+        yield pair("ok", interval_edges=tuple(interval_edges), fractions=tuple(fractions))
+        station_offset += section_gap
+
+
 def _build_horizontal_deviation_payload(
     topo_id: str,
     design_mesh_id: str,
@@ -440,26 +557,13 @@ def _build_horizontal_deviation_payload(
     vertical_step: float,
     detection_options: dict,
 ) -> dict:
-    indexed_sections = [
-        (index, _section_from_payload(raw))
-        for index, raw in enumerate(sections)
-        if str(raw.get("sector") or "") == sector
-    ]
-    if len(indexed_sections) < 2:
-        raise ValueError("insufficient_sections: at least two configured sections in the selected sector are required for a 3D patch")
+    pairs = list(iter_heatmap_stations(sections, sector, longitudinal_step))
 
     section_refs: list[SectionLine] = []
     section_ref_indices: set[int] = set()
-    for pair_index in range(len(indexed_sections) - 1):
-        left_index, left = indexed_sections[pair_index]
-        right_index, right = indexed_sections[pair_index + 1]
-        gap = float(np.linalg.norm(right.origin - left.origin))
-        azimuth_delta = abs((right.azimuth - left.azimuth + 180.0) % 360.0 - 180.0)
-        if (
-            1.0e-6 < gap <= HORIZONTAL_DEVIATION.heatmap_max_section_gap_m
-            and azimuth_delta <= HORIZONTAL_DEVIATION.heatmap_max_azimuth_delta_deg
-        ):
-            for index, section in ((left_index, left), (right_index, right)):
+    for pair in pairs:
+        if pair.compatible:
+            for index, section in ((pair.left_index, pair.left), (pair.right_index, pair.right)):
                 if index not in section_ref_indices:
                     section_refs.append(section)
                     section_ref_indices.add(index)
@@ -473,7 +577,6 @@ def _build_horizontal_deviation_payload(
     faces: list[list[int]] = []
     cell_index_by_face: list[int] = []
     cells: list[dict] = []
-    station_offset = 0.0
     cut_count = 0
     total_cells = 0
     drape_outside_topo_count = 0
@@ -482,42 +585,15 @@ def _build_horizontal_deviation_payload(
     effective_longitudinal_steps: list[float] = []
     effective_vertical_steps: list[float] = []
 
-    for pair_index in range(len(indexed_sections) - 1):
-        left_index, left = indexed_sections[pair_index]
-        right_index, right = indexed_sections[pair_index + 1]
-        section_gap = float(np.linalg.norm(right.origin - left.origin))
-        azimuth_delta = abs((right.azimuth - left.azimuth + 180.0) % 360.0 - 180.0)
-        if section_gap <= 1.0e-6:
-            warnings.append("section_pair_zero_spacing")
-            continue
-        if section_gap > HORIZONTAL_DEVIATION.heatmap_max_section_gap_m:
-            warnings.append("section_pair_gap_too_large")
-            station_offset += section_gap
-            continue
-        if azimuth_delta > HORIZONTAL_DEVIATION.heatmap_max_azimuth_delta_deg:
-            warnings.append("section_pair_azimuth_change_too_large")
-            station_offset += section_gap
+    for pair in pairs:
+        left, right, section_gap = pair.left, pair.right, pair.gap
+        station_offset = pair.offset_m
+        if pair.warning is not None:
+            warnings.append(pair.warning)
             continue
 
-        interval_edges = [float(v) for v in np.arange(0.0, section_gap, longitudinal_step)]
-        if not interval_edges or interval_edges[0] != 0.0:
-            interval_edges.insert(0, 0.0)
-        if section_gap - interval_edges[-1] > 1.0e-8:
-            interval_edges.append(section_gap)
-        else:
-            interval_edges[-1] = section_gap
-        if len(interval_edges) < 2:
-            warnings.append(f"section_pair_has_no_cells:{left.name}:{right.name}")
-            station_offset += section_gap
-            continue
-
-        fractions = sorted(set(
-            [distance / section_gap for distance in interval_edges]
-            + [
-                (interval_edges[index] + interval_edges[index + 1]) / (2.0 * section_gap)
-                for index in range(len(interval_edges) - 1)
-            ]
-        ))
+        interval_edges = list(pair.interval_edges)
+        fractions = list(pair.fractions)
         cut_count += len(fractions)
         if cut_count > HORIZONTAL_DEVIATION.heatmap_max_cuts:
             raise OverflowError(
@@ -729,8 +805,6 @@ def _build_horizontal_deviation_payload(
                             vertices["z"].append(point[2])
                         faces.extend([[base_index + index for index in face] for face in local_faces])
                         cell_index_by_face.extend([len(cells) - 1] * len(local_faces))
-
-        station_offset += section_gap
 
     measured_values = [cell["deviation_m"] for cell in cells if cell["deviation_m"] is not None]
     within_count = sum(

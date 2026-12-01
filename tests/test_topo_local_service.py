@@ -310,7 +310,7 @@ def test_the_grid_formula_lives_only_in_the_service():
     """``plan_grid_key`` is called from one place of the API (plus the contract itself)."""
     offenders = []
     for path in (ROOT / "api").rglob("*.py"):
-        if path.name in {"topo_local_service.py", "topo_local_contract.py"}:
+        if path.name in {"topo_local_keys.py", "topo_local_contract.py"}:
             continue
         if "plan_grid_key(" in path.read_text() and path.name != "topo_local_upload.py":
             offenders.append(path.name)
@@ -325,9 +325,16 @@ def _run_python(code: str) -> subprocess.CompletedProcess:
 
 
 def test_database_does_not_import_routers_or_break_the_import_cycle():
+    """``api.database`` loads the pure keys module at import time, never the service or a router.
+
+    The dependency runs one way (service -> database, keys -> nothing), so the
+    cycle cannot form in either import order.
+    """
     first = _run_python(
         "import sys, api.database; "
         "assert not [m for m in sys.modules if m.startswith('api.routers')], 'routers loaded'; "
+        "assert 'api.topo_local_keys' in sys.modules, 'database does not load the keys module'; "
+        "assert 'api.topo_local_service' not in sys.modules, 'database loads the service'; "
         "import api.topo_local_service"
     )
     assert first.returncode == 0, first.stderr
@@ -335,15 +342,34 @@ def test_database_does_not_import_routers_or_break_the_import_cycle():
     assert second.returncode == 0, second.stderr
 
 
-def test_invalidation_uses_the_service_keys(monkeypatch, sections):
-    """Section edits prune with the service's derivation (single formula)."""
+def test_keys_module_depends_on_neither_database_nor_routers():
+    leaked = _run_python(
+        "import sys, api.topo_local_keys; "
+        "bad = [m for m in sys.modules if m in ('api.database', 'api.topo_local_service') "
+        "or m.startswith('api.routers')]; "
+        "assert not bad, bad"
+    )
+    assert leaked.returncode == 0, leaked.stderr
+
+
+def test_pure_keys_are_shared_by_database_and_service():
+    import api.topo_local_keys as keys
+
+    assert svc.configured_section_wires is keys.configured_section_wires
+    assert svc.expected_plan_grid is keys.expected_plan_grid
+    assert db.configured_section_wires is keys.configured_section_wires
+    assert db.expected_plan_grid is keys.expected_plan_grid
+
+
+def test_invalidation_uses_the_shared_keys(monkeypatch, sections):
+    """Section edits prune with the shared derivation (single formula, bound in database)."""
     sid = db.create_session()
     _register(sid)
     db.save_sections(sid, sections)
     db.save_plan_grid(sid, _grid(sections))
     seen: List[Any] = []
-    original = svc.expected_plan_grid
-    monkeypatch.setattr(svc, "expected_plan_grid", lambda sha, raw: (seen.append(sha), original(sha, raw))[1])
+    original = db.expected_plan_grid
+    monkeypatch.setattr(db, "expected_plan_grid", lambda sha, raw: (seen.append(sha), original(sha, raw))[1])
 
     db.save_sections(sid, sections[:5])  # new bounds: the stored grid becomes stale
     db.invalidate_analysis(sid)

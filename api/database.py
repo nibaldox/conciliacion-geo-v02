@@ -17,6 +17,7 @@ import trimesh
 from core import load_mesh
 
 from api.topo_local_contract import PlanGrid, TopoLocalError, TopoLocalRegister, TpfItem
+from api.topo_local_keys import configured_section_wires, expected_plan_grid
 
 _DATA_DIR = Path(
     os.environ.get(
@@ -1420,8 +1421,6 @@ def _prune_topo_in(conn: sqlite3.Connection, session_id: str) -> None:
     local = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
     if local is None:
         return
-    # Lazy: the service imports this module at load time (see its docstring).
-    from api import topo_local_service as service
 
     row = conn.execute("SELECT sections FROM sessions WHERE id = ?", (session_id,)).fetchone()
     try:
@@ -1431,13 +1430,13 @@ def _prune_topo_in(conn: sqlite3.Connection, session_id: str) -> None:
     if not isinstance(sections, list):
         sections = []
 
-    # Keys and grid come from the shared pure helpers (one construction).
+    # Keys and grid come from the pure helpers of ``topo_local_keys`` (no service import).
     keys: Dict[str, Optional[str]] = {}
-    for wire in service.configured_section_wires(sections):
+    for wire in configured_section_wires(sections):
         keys.setdefault(wire["section_key"], wire["name"])
     _prune_profiles_in(conn, session_id, keys)
 
-    expected = service.expected_plan_grid(local["sha256"], sections)
+    expected = expected_plan_grid(local["sha256"], sections)
     if expected is None:
         conn.execute("DELETE FROM topo_plan_grid WHERE session_id = ?", (session_id,))
         return

@@ -70,6 +70,7 @@ def _tpf1(
     kind: str = "section",
     n: int = 4,
     items: List[TpfItem] | None = None,
+    sector: str = "S1",
 ) -> bytes:
     batch = TpfBatch(
         kind=kind,
@@ -77,10 +78,25 @@ def _tpf1(
         cutter_version=cutter,
         engine=ENGINE,
         items=items if items is not None else [_item(k, n) for k in keys],
-        sector="S1" if kind == "station" else None,
+        sector=sector if kind == "station" else None,
         longitudinal_step=2.0 if kind == "station" else None,
     )
     return encode_tpf1(batch)
+
+
+def _station_sections(sector: str) -> List[dict]:
+    """Tres secciones paralelas (5 y 7 m) de un sector: el mapa de calor las empareja."""
+    return [
+        {"name": f"S-{i}", "origin": [0.0, y], "azimuth": 90.0, "length": 60.0, "sector": sector}
+        for i, y in enumerate((0.0, 5.0, 12.0), start=1)
+    ]
+
+
+def _station_keys(client: TestClient, sector: str) -> List[str]:
+    """Claves de estación pendientes, tal como las pide el navegador (``GET /stations``)."""
+    resp = client.get(f"{BASE}/stations", headers=_headers(), params={"sector": sector, "longitudinal_step": 2.0})
+    assert resp.status_code == 200, resp.text
+    return [s["section_key"] for s in resp.json()["sections"]]
 
 
 def _register(client: TestClient, sid: str = SID, sha: str = SHA_A) -> None:
@@ -219,8 +235,36 @@ def test_session_without_sections_rejects_every_key(client: TestClient) -> None:
     assert len(resp.json()["rejected"]) == 3
 
 
-def test_station_batch_is_422_until_f4_10a(ready: TestClient) -> None:
-    resp = _put(ready, _tpf1(KEYS, kind="station"))
+def test_station_batch_of_the_session_is_stored(client: TestClient) -> None:
+    _register(client)
+    db.save_sections(SID, _station_sections("S1"))
+    keys = _station_keys(client, "S1")
+    assert len(keys) == 15
+    resp = _put(client, _tpf1(keys, kind="station"))
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"stored": 15, "rejected": []}
+    rows = db.get_topo_profiles(SID, SHA_A, keys, cutter_version=CUTTER_VERSION)
+    assert set(rows) == set(keys) and {r["kind"] for r in rows.values()} == {"station"}
+
+
+def test_station_batch_with_empty_sector_reaches_the_server_and_is_stored(client: TestClient) -> None:
+    _register(client)
+    db.save_sections(SID, _station_sections(""))
+    keys = _station_keys(client, "")
+    assert len(keys) == 15
+    resp = _put(client, _tpf1(keys, kind="station", sector=""))
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"stored": 15, "rejected": []}
+    rows = db.get_topo_profiles(SID, SHA_A, keys, cutter_version=CUTTER_VERSION)
+    assert set(rows) == set(keys) and {r["kind"] for r in rows.values()} == {"station"}
+
+
+def test_empty_sector_is_not_a_wildcard_for_station_keys(client: TestClient) -> None:
+    """Sin secciones de sector "" el lote se rechaza, aunque sus claves sean de otro sector."""
+    _register(client)
+    db.save_sections(SID, _station_sections("S1"))
+    keys = _station_keys(client, "S1")
+    resp = _put(client, _tpf1(keys, kind="station", sector=""))
     assert resp.status_code == 422
     assert resp.json()["detail"]["code"] == "profile_batch_invalid"
     assert _profile_count() == 0

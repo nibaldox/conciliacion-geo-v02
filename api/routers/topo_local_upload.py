@@ -1,11 +1,13 @@
 """Upload of local profiles and plan grid (F3.4, contracts C3, C6, C8, C13).
 
-* ``PUT /topo/local/profiles``: ``TPF1`` batch of raw stage-A nodes. Only
-  ``kind='section'`` batches are accepted until F4.10a (``station`` → 422).
-  Keys are authorised against EVERY configured section of the session (not
-  against the pending ones, which would break idempotent retries); a key
-  outside that set is rejected on its own (``unknown_section_key``) and the
-  rest of the batch is stored.
+* ``PUT /topo/local/profiles``: ``TPF1`` batch of raw stage-A nodes. Keys are
+  authorised against an explicit set, never against the pending ones (that
+  would break idempotent retries): EVERY configured section for
+  ``kind='section'``, and the keys ``heatmap_station_wires`` rebuilds from the
+  batch header (``sector``, ``longitudinal_step``) for ``kind='station'`` -the
+  same function that serves ``GET /topo/local/stations``-. A key outside that
+  set is rejected on its own (``unknown_section_key``) and the rest of the
+  batch is stored. ``save_topo_profiles`` never downgrades a ``section``.
 * ``PUT /topo/local/plan-grid``: ``TPG1`` grid. Its ``grid_key`` must be the one
   ``/topo/local/status`` computes now (the server is the only source of truth).
 
@@ -34,7 +36,7 @@ from api.topo_local_contract import (
     parse_tpg1,
     plan_grid_key,
 )
-from api.topo_local_service import configured_section_wires, expected_plan_grid, require_topo_local
+from api.topo_local_service import configured_section_wires, expected_plan_grid, heatmap_station_wires, require_topo_local
 from core.config import DEFAULTS
 
 router = APIRouter(prefix="/topo/local", tags=["topo-local"])
@@ -70,12 +72,31 @@ async def _read_body(request: Request, limit: int) -> bytes:
     return bytes(buf)
 
 
+def _authorised_names(batch, sections: List[Dict[str, Any]]) -> Dict[str, str]:
+    """``section_key`` -> name of every key the batch may carry."""
+    names: Dict[str, str] = {}
+    for wire in configured_section_wires(sections):  # configured names win on a collision
+        names.setdefault(wire["section_key"], wire["name"])
+    if batch.kind != "station":
+        return names
+    step = batch.longitudinal_step
+    if step is None or not 0.5 <= step <= 20.0:  # same range as GET /topo/local/stations
+        raise TopoLocalError("profile_batch_invalid", reason="longitudinal_step must be between 0.5 and 20 metres")
+    try:
+        wires = heatmap_station_wires(sections, batch.sector or "", step)
+    except (ValueError, OverflowError) as exc:
+        raise TopoLocalError("profile_batch_invalid", reason=str(exc)) from None
+    # Only the stations of the header: a configured section of another sector is not one of them.
+    station_names: Dict[str, str] = {}
+    for wire in wires:
+        station_names.setdefault(wire["section_key"], names.get(wire["section_key"], wire["name"]))
+    return station_names
+
+
 def _store_profiles_sync(session_id: str, batch) -> Dict[str, Any]:
     record = require_topo_local(session_id)
     check_batch_identity(batch, topo_sha256=record["sha256"], cutter_version=CUTTER_VERSION)
-    names: Dict[str, str] = {}
-    for wire in configured_section_wires(db.get_sections(session_id)):
-        names.setdefault(wire["section_key"], wire["name"])
+    names = _authorised_names(batch, db.get_sections(session_id))
     accepted: List[TpfItem] = []
     rejected: List[Dict[str, str]] = []
     for item in batch.items:
@@ -84,7 +105,7 @@ def _store_profiles_sync(session_id: str, batch) -> Dict[str, Any]:
         else:
             rejected.append({"section_key": item.section_key, "reason": _UNKNOWN_KEY})
     stored = db.save_topo_profiles(
-        session_id, record["sha256"], "section", accepted, CUTTER_VERSION, section_names=names
+        session_id, record["sha256"], batch.kind, accepted, CUTTER_VERSION, section_names=names
     )
     return {"stored": stored, "rejected": rejected}
 
@@ -116,13 +137,11 @@ def _store_plan_grid_sync(session_id: str, grid: PlanGrid) -> Dict[str, bool]:
 
 @router.put("/profiles")
 async def put_topo_profiles(request: Request) -> Dict[str, Any]:
-    """Store a ``TPF1`` batch of section nodes (idempotent, partial rejection)."""
+    """Store a ``TPF1`` batch of section or station nodes (idempotent, partial rejection)."""
     limit = _limit_bytes()
     try:
         body = await _read_body(request, limit)
         batch = parse_tpf1(body, max_body_bytes=limit)
-        if batch.kind != "section":
-            raise TopoLocalError("profile_batch_invalid", reason="only 'section' batches are accepted")
         return await run_db(_store_profiles_sync, request.state.session_id, batch)
     except TopoLocalError as exc:
         raise _http(exc) from None

@@ -10,6 +10,11 @@ need a profile and reports the readiness of the session.
 * ``GET /topo/local/pending``: ``SectionWire`` of the sections still without a
   profile, deduplicated by ``section_key`` (duplicate sections are allowed and
   ``parse_tpf1`` rejects repeated keys in a batch).
+* ``GET /topo/local/stations``: the same for the intermediate stations of the
+  heatmap (F4.10a), skipping the keys already stored with ANY ``kind`` (the
+  configured sections coincide with fractions 0 and 1). The parameters follow
+  the legacy heatmap (``sector_required``, ``insufficient_sections``,
+  ``longitudinal_step`` 0.5-20, 413 over ``heatmap_max_cuts``).
 
 Contract errors (``TopoLocalError``) are answered as
 ``{"detail": {"code": ..., ...}}`` with the status of ``ERROR_STATUS``.
@@ -26,7 +31,13 @@ from pydantic import BaseModel
 import api.database as db
 from api._async_db import run_db
 from api.topo_local_contract import CUTTER_VERSION, TopoLocalError, TopoLocalRegister
-from api.topo_local_service import expected_plan_grid, require_topo_local, section_readiness
+from api.topo_local_service import (
+    expected_plan_grid,
+    heatmap_station_wires,
+    require_topo_local,
+    resolve_heatmap_sector,
+    section_readiness,
+)
 
 router = APIRouter(prefix="/topo/local", tags=["topo-local"])
 logger = logging.getLogger(__name__)
@@ -86,6 +97,15 @@ class SectionWire(BaseModel):
 class TopoLocalPendingResponse(BaseModel):
     topo_sha256: str
     cutter_version: str
+    sections: List[SectionWire]
+
+
+class TopoLocalStationsResponse(BaseModel):
+    topo_sha256: str
+    cutter_version: str
+    kind: Literal["station"]
+    sector: str
+    longitudinal_step: float
     sections: List[SectionWire]
 
 
@@ -154,6 +174,31 @@ def _pending_sync(session_id: str) -> Dict[str, Any]:
     return {"topo_sha256": record["sha256"], "cutter_version": CUTTER_VERSION, "sections": pending}
 
 
+def _stations_sync(session_id: str, sector: Optional[str], longitudinal_step: float) -> Dict[str, Any]:
+    record = require_topo_local(session_id)
+    sections = db.get_sections(session_id)
+    resolved = resolve_heatmap_sector(sections, sector)
+    wires = heatmap_station_wires(sections, resolved, longitudinal_step)
+    keys = sorted({w["section_key"] for w in wires})
+    present = set(db.get_topo_profiles(session_id, record["sha256"], keys, cutter_version=CUTTER_VERSION))
+    missing: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for wire in wires:
+        key = wire["section_key"]
+        if key in present or key in seen:
+            continue
+        seen.add(key)
+        missing.append(wire)
+    return {
+        "topo_sha256": record["sha256"],
+        "cutter_version": CUTTER_VERSION,
+        "kind": "station",
+        "sector": resolved,
+        "longitudinal_step": longitudinal_step,
+        "sections": missing,
+    }
+
+
 async def _call(fn, *args):
     try:
         return await run_db(fn, *args)
@@ -189,6 +234,23 @@ async def topo_local_pending(
 ) -> Dict[str, Any]:
     """Sections still without a profile, deduplicated by ``section_key``."""
     return await _call(_pending_sync, _session_id(request))
+
+
+@router.get("/stations", response_model=TopoLocalStationsResponse)
+async def topo_local_stations(
+    request: Request,
+    sector: Optional[str] = None,
+    longitudinal_step: float = 2.0,
+) -> Dict[str, Any]:
+    """Heatmap stations the browser still has to cut (no ``vertical_step``: it does not affect them)."""
+    if not 0.5 <= longitudinal_step <= 20.0:  # same check as the legacy heatmap (also rejects NaN)
+        raise HTTPException(422, "longitudinal_step must be between 0.5 and 20 metres")
+    try:
+        return await _call(_stations_sync, _session_id(request), sector, longitudinal_step)
+    except OverflowError as exc:
+        raise HTTPException(413, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
 
 
 @router.get("")
