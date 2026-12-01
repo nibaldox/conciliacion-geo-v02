@@ -5,13 +5,13 @@
  */
 
 import type { TopoEngine } from './contract';
-import { FakeEngine } from './fake';
+import { createEngine } from './client';
 
 let current: TopoEngine | null = null;
 let fallback: TopoEngine | null = null;
 
 function createFallback(): TopoEngine {
-  return new FakeEngine();
+  return createEngine();
 }
 
 export function getEngine(): TopoEngine {

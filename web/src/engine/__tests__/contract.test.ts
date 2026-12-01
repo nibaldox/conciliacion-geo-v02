@@ -334,18 +334,22 @@ describe('FakeEngine cumple TopoEngine', () => {
 });
 
 describe('getEngine / setEngine', () => {
-  it('el respaldo inicial es FakeEngine y es estable', () => {
-    expect(getEngine()).toBeInstanceOf(FakeEngine);
-    expect(getEngine()).toBe(getEngine());
+  it('el respaldo inicial es el motor del cliente (no FakeEngine) y es estable', async () => {
+    const e = getEngine();
+    expect(e).not.toBeInstanceOf(FakeEngine);
+    // info() no crea Worker: comprobación observable sin efectos laterales
+    expect(await e.info()).toEqual(ENGINE_INFO);
+    expect(getEngine()).toBe(e);
   });
 
-  it('setEngine reemplaza el motor y setEngine(null) restablece el respaldo', async () => {
+  it('setEngine(fake) hace que getEngine() devuelva ese fake; setEngine(null) restablece el respaldo', async () => {
     const custom: TopoEngine = new FakeEngine();
     setEngine(custom);
     expect(getEngine()).toBe(custom);
     setEngine(null);
     expect(getEngine()).not.toBe(custom);
-    expect(getEngine()).toBeInstanceOf(FakeEngine);
+    expect(getEngine()).not.toBeInstanceOf(FakeEngine);
+    expect(await getEngine().info()).toEqual(ENGINE_INFO);
   });
 });
 
