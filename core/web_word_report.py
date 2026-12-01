@@ -559,14 +559,24 @@ def _plan_sections(data: ReportData) -> Sequence[Any]:
 
 
 def _plan_backdrop(data: ReportData):
-    """Surface and shaded relief of the plan views, built once per report."""
+    """Surface and shaded relief of the plan views, built once per report.
+
+    A stored plan surface (local topography) is used as it is; the mesh is turned
+    into a surface only when there is none.
+    """
     plan_inputs = data.plan_inputs
     sections = _plan_sections(data)
-    mesh = plan_inputs.get("mesh_topo") if isinstance(plan_inputs, Mapping) else None
-    if mesh is None or not sections:
+    if not isinstance(plan_inputs, Mapping) or not sections:
+        return None, None
+    stored = plan_inputs.get("plan_surface")
+    mesh = plan_inputs.get("mesh_topo")
+    if stored is None and mesh is None:
         return None, None
     try:
-        surface = plan_surface_from_mesh(mesh, bounds=sections_bounds(sections))
+        surface = (
+            stored if stored is not None
+            else plan_surface_from_mesh(mesh, bounds=sections_bounds(sections))
+        )
         shade = shaded_relief(surface) if surface is not None else None
     except Exception:
         logger.exception("Plan surface backdrop failed; figures render without relief")

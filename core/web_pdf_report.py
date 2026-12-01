@@ -577,12 +577,18 @@ def _plan_statuses(sections: Sequence[Mapping[str, Any]]) -> dict[str, str]:
 
 
 def _plan_backdrop(data: ReportData) -> tuple[Any, Any]:
+    """A stored plan surface (local topography) is used as it is; the mesh only without one."""
     plan_inputs = data.plan_inputs
-    if not isinstance(plan_inputs, Mapping) or plan_inputs.get("mesh_topo") is None:
+    if not isinstance(plan_inputs, Mapping):
+        return None, None
+    stored = plan_inputs.get("plan_surface")
+    mesh = plan_inputs.get("mesh_topo")
+    if stored is None and mesh is None:
         return None, None
     try:
-        surface = plan_surface_from_mesh(
-            plan_inputs["mesh_topo"], bounds=sections_bounds(plan_inputs.get("sections"))
+        surface = (
+            stored if stored is not None
+            else plan_surface_from_mesh(mesh, bounds=sections_bounds(plan_inputs.get("sections")))
         )
         shade = shaded_relief(surface) if surface is not None else None
     except Exception:
