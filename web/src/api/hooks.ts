@@ -136,6 +136,7 @@ export function useUploadMesh() {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['meshes'] });
+      invalidateSectionDependents(qc);
     },
   });
 }
@@ -159,7 +160,10 @@ export function useConfirmDxf() {
   return useMutation({
     mutationFn: ({ uploadId, layers, units }: { uploadId: string; layers: string[]; units: number }): Promise<UploadResponse & { import_report: DxfImportReport }> =>
       client.post(`/meshes/dxf/confirm`, { upload_id: uploadId, layers, units }).then((response) => response.data),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['meshes'] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['meshes'] });
+      invalidateSectionDependents(qc);
+    },
   });
 }
 
@@ -244,7 +248,10 @@ export function useDeleteMesh() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (meshId: string) => client.delete(`/meshes/${meshId}`).then(r => r.data),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['meshes'] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['meshes'] });
+      invalidateSectionDependents(qc);
+    },
   });
 }
 
@@ -391,9 +398,13 @@ export function useClearSections() {
 
 // ─── Process ───────────────────────────────────────────────
 
+/** Clave de la mutación de `useProcess`; `localTopo/sync.ts` la usa para detectar `POST /process` en curso. */
+export const PROCESS_MUTATION_KEY = ['process'] as const;
+
 export function useProcess() {
   const qc = useQueryClient();
   return useMutation({
+    mutationKey: PROCESS_MUTATION_KEY,
     mutationFn: (settings: ProcessSettings & { tolerances?: Tolerances }) =>
       client.post('/process', settings).then(r => r.data),
     onSuccess: () => {

@@ -602,6 +602,7 @@ def save_mesh(
     import_report: Optional[Dict[str, Any]] = None,
     data_path: Optional[str] = None,
     replace_local_topo: bool = False,
+    invalidate_on_replace: bool = True,
 ) -> str:
     """Save a mesh file to the database. Returns mesh ID.
 
@@ -614,16 +615,24 @@ def save_mesh(
     extraction cache; C5 row "manual upload"): a session holds the server
     topography mesh OR the local record, never both. If the insert fails nothing
     is deleted. Without a record the session's analysis is left untouched.
+
+    Replacing an existing mesh of the same type (``invalidate_on_replace``) also
+    clears ``results``, ``extraction_cache`` and the persisted heatmaps in that
+    transaction (bug B3): they derive from the surface that was just replaced.
+    The FIRST mesh of a type leaves the analysis untouched.
     """
     if (data is None) == (data_path is None):
         raise ValueError("save_mesh requires exactly one of data or data_path")
     mesh_id = str(uuid.uuid4())
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         # Remove any existing mesh of same type for this session
-        conn.execute(
+        replaced = conn.execute(
             "DELETE FROM meshes WHERE session_id = ? AND type = ?", (session_id, mesh_type)
         )
+        if replaced.rowcount > 0 and invalidate_on_replace:
+            _invalidate_mesh_derived_in(conn, session_id)
         if replace_local_topo and mesh_type == "topo":
             cursor = conn.execute("DELETE FROM topo_local WHERE session_id = ?", (session_id,))
             if cursor.rowcount > 0:
@@ -671,6 +680,9 @@ def save_mesh(
             "UPDATE sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", (session_id,)
         )
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
     return mesh_id
@@ -759,14 +771,37 @@ def get_trimesh_by_id(mesh_id: str) -> trimesh.Trimesh:
             os.unlink(tmp)
 
 
+def _invalidate_mesh_derived_in(conn: sqlite3.Connection, session_id: str) -> None:
+    """Drop results, extraction cache and heatmaps of a session (caller's transaction).
+
+    Local topography profiles and plan grid are kept: they derive from the local
+    surface and the sections, not from the server meshes.
+    """
+    conn.execute("DELETE FROM horizontal_deviation_results WHERE session_id = ?", (session_id,))
+    _invalidate_analysis_in(conn, session_id)
+
+
 def delete_mesh(mesh_id: str) -> bool:
-    """Delete a mesh by ID. Returns True if deleted."""
+    """Delete a mesh by ID. Returns True if deleted.
+
+    The analysis derived from the session's surfaces (results, extraction cache,
+    heatmaps) is invalidated in the same transaction (bug B3).
+    """
     conn = get_connection()
-    cursor = conn.execute("DELETE FROM meshes WHERE id = ?", (mesh_id,))
-    conn.commit()
-    deleted = cursor.rowcount > 0
-    conn.close()
-    return deleted
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT session_id FROM meshes WHERE id = ?", (mesh_id,)).fetchone()
+        cursor = conn.execute("DELETE FROM meshes WHERE id = ?", (mesh_id,))
+        deleted = cursor.rowcount > 0
+        if deleted and row is not None and row["session_id"] is not None:
+            _invalidate_mesh_derived_in(conn, row["session_id"])
+        conn.commit()
+        return deleted
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def get_all_meshes(session_id: str) -> List[Dict[str, Any]]:
