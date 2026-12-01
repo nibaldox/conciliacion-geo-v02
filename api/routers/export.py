@@ -34,6 +34,8 @@ from api.routers.process import (
     _extraction_to_dict,
 )
 from api.schemas import ExportFilters
+from api.topo_local_service import load_current_plan_surface
+from api.topo_source import MeshTopoSource, StoredTopoSource, TopoSource, cut_both, resolve_topo_source
 from core import (
     build_reconciled_profile,
     export_results,
@@ -42,6 +44,7 @@ from core import (
 from core.config import report_tz
 from core.report_data import ReportData, ReportFilters, build_report_data, filter_comparisons
 from core.report_levels import BENCH_TYPES, assign_nominal_levels
+from core.report_surface import PlanSurfacePoints
 from core.section_cutter import azimuth_to_direction
 from core.param_extractor import ExtractionResult
 from core.reconciliation_summary import compute_section_scores
@@ -95,6 +98,16 @@ def _run_in_executor(func, *args):
     """Schedule a CPU/IO-bound callable on the default executor."""
     loop = asyncio.get_event_loop()
     return loop.run_in_executor(None, func, *args)
+
+
+def _load_topo_source(session_id: str) -> TopoSource:
+    """Topography of the session: server mesh first, else the stored local profiles.
+
+    The mesh is read through this module's ``_load_mesh_from_db`` (resolved at
+    call time, so the existing monkeypatches keep working). Without server mesh
+    and without a local record the original 400 is propagated.
+    """
+    return resolve_topo_source(session_id, lambda: _load_mesh_from_db(session_id, "topo"))
 
 
 _SPILL_BENCH_FIELDS = (
@@ -405,7 +418,7 @@ def _report_meta(
 ) -> Dict[str, Any]:
     """Assemble the report cover meta, including mesh filenames and settings."""
     design_mesh = db.get_mesh(session_id, "design") or {}
-    topo_mesh = db.get_mesh(session_id, "topo") or {}
+    topo_mesh = db.get_mesh(session_id, "topo") or db.get_topo_local(session_id) or {}
     return {
         "project": project or "",
         "author": author or "",
@@ -575,15 +588,29 @@ def _build_section_geometry(
     """
     from core import cut_both_surfaces
 
+    # ``mesh_topo`` is a topography mesh or a ``TopoSource``.
+    topo_source = mesh_topo if isinstance(mesh_topo, (MeshTopoSource, StoredTopoSource)) else None
+    if isinstance(topo_source, MeshTopoSource):
+        mesh_topo, topo_source = topo_source.mesh, None
+
+    selected = [
+        sec
+        for sec in (_section_from_dict(sec_dict) for sec_dict in sections_raw)
+        if _section_selected(sec.name, sec.sector, report_filters, filtered_sections)
+    ]
+    if topo_source is not None:
+        # Every missing profile is reported at once, before any cut or output.
+        topo_source.require_sections(selected)
+
     level_selection = _level_bench_selection(filtered_rows, report_filters)
     all_data: List[Dict[str, Any]] = []
-    for sec_dict in sections_raw:
-        sec = _section_from_dict(sec_dict)
-        if not _section_selected(sec.name, sec.sector, report_filters, filtered_sections):
-            continue
+    for sec in selected:
         section_key = (sec.name, _sector_key(sec.sector))
 
-        pd_prof, pt_prof = cut_both_surfaces(mesh_design, mesh_topo, sec)
+        if topo_source is not None:
+            pd_prof, pt_prof = cut_both(mesh_design, topo_source, sec)
+        else:
+            pd_prof, pt_prof = cut_both_surfaces(mesh_design, mesh_topo, sec)
         design_ext = db.get_extraction(session_id, sec.name, "design")
         topo_ext = db.get_extraction(session_id, sec.name, "topo")
 
@@ -676,13 +703,20 @@ def _build_report_data_sync(
     has_meshes = True
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
-        mesh_topo = _load_mesh_from_db(session_id, "topo")
+        topo_source = _load_topo_source(session_id)
     except HTTPException as exc:
         if require_meshes:
             raise
         logger.info("Report built without section geometry: %s", exc.detail)
-        mesh_design = mesh_topo = None
+        mesh_design = topo_source = None
         has_meshes = False
+    # Local topography has no mesh on the server: the plan uses the stored grid.
+    mesh_topo = topo_source.mesh if isinstance(topo_source, MeshTopoSource) else None
+    plan_surface = (
+        load_current_plan_surface(session_id, topo_source.topo_sha256, sections_raw)
+        if isinstance(topo_source, StoredTopoSource)
+        else None
+    )
 
     report_filters = _report_filters(export_filters)
     filtered = filter_comparisons(results, report_filters)
@@ -690,7 +724,8 @@ def _build_report_data_sync(
 
     all_data = (
         _build_section_geometry(
-            session_id, sections_raw, mesh_design, mesh_topo,
+            session_id, sections_raw, mesh_design,
+            topo_source if isinstance(topo_source, StoredTopoSource) else mesh_topo,
             export_filters, report_filters, filtered_sections, filtered,
         )
         if has_meshes
@@ -704,6 +739,8 @@ def _build_report_data_sync(
         "mesh_topo": mesh_topo,
         "grid_ref": settings.get("grid_ref", 0.0),
     }
+    if plan_surface is not None:
+        plan_inputs["plan_surface"] = plan_surface
 
     heatmaps, heatmap_notes = (
         _current_heatmaps(session_id, _row_sectors(filtered)) if include_heatmaps else ([], [])
@@ -745,6 +782,10 @@ def _legacy_report_inputs(
     settings = db.get_settings(session_id) or {}
     plan_inputs = data.plan_inputs or {}
     holes = settings.get("blast_holes") if export_filters.show_blast_holes else None
+    mesh_topo = plan_inputs.get("mesh_topo")
+    if mesh_topo is None and plan_inputs.get("plan_surface") is not None:
+        # Local topography: the legacy plan only reads ``mesh_topo.vertices`` (M-05).
+        mesh_topo = PlanSurfacePoints(plan_inputs["plan_surface"])
     return {
         "comparisons": plan_inputs.get("comparisons") or [],
         "all_data": list(data.section_geometry),
@@ -756,7 +797,7 @@ def _legacy_report_inputs(
             ),
             "crest_toe_tolerance": (settings.get("tolerances") or {}).get("crest_toe_deviation"),
             "sections": plan_inputs.get("sections") or [],
-            "mesh_topo": plan_inputs.get("mesh_topo"),
+            "mesh_topo": mesh_topo,
             "grid_ref": plan_inputs.get("grid_ref", 0.0),
         },
     }
@@ -1045,7 +1086,7 @@ def _build_dxf_payload_sync(session_id: str) -> str:
     """
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
-        mesh_topo = _load_mesh_from_db(session_id, "topo")
+        topo_source = _load_topo_source(session_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -1090,10 +1131,14 @@ def _build_dxf_payload_sync(session_id: str) -> str:
 
     sections_raw = db.get_sections(session_id)
     n_exported = 0
+    sections = [_section_from_dict(sec_dict) for sec_dict in sections_raw]
+    topo_source.require_sections(sections)  # 409 with every missing name, before cutting
 
-    for i, sec_dict in enumerate(sections_raw):
-        sec = _section_from_dict(sec_dict)
-        pd_prof, pt_prof = cut_both_surfaces(mesh_design, mesh_topo, sec)
+    for sec in sections:
+        if isinstance(topo_source, MeshTopoSource):
+            pd_prof, pt_prof = cut_both_surfaces(mesh_design, topo_source.mesh, sec)
+        else:
+            pd_prof, pt_prof = cut_both(mesh_design, topo_source, sec)
         if not (pd_prof and pt_prof):
             continue
 
