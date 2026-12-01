@@ -65,9 +65,22 @@ function isDemoMeshId(meshId: string | null | undefined): boolean {
   return meshId === DEMO_MESH_IDS.design || meshId === DEMO_MESH_IDS.topo;
 }
 
-export function invalidateSectionDependents(qc: QueryClient): void {
+export interface InvalidateSectionDependentsOptions {
+  /**
+   * Invalida `['process-status']` aunque el store siga con ids de demo.
+   * Usarlo solo tras una mutación de malla confirmada por el servidor: el
+   * `onSuccess` del hook corre antes que el del llamador, que es quien
+   * actualiza `designMeshId`/`topoMeshId`.
+   */
+  force?: boolean;
+}
+
+export function invalidateSectionDependents(
+  qc: QueryClient,
+  { force = false }: InvalidateSectionDependentsOptions = {},
+): void {
   const { demoMode, demoData, designMeshId } = useSession.getState();
-  const demoActive = Boolean(demoMode && demoData && isDemoMeshId(designMeshId));
+  const demoActive = !force && Boolean(demoMode && demoData && isDemoMeshId(designMeshId));
   for (const queryKey of SECTION_DEPENDENT_QUERY_KEYS) {
     qc.invalidateQueries({ queryKey: [...queryKey] });
   }
@@ -136,7 +149,7 @@ export function useUploadMesh() {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['meshes'] });
-      invalidateSectionDependents(qc);
+      invalidateSectionDependents(qc, { force: true });
     },
   });
 }
@@ -162,7 +175,7 @@ export function useConfirmDxf() {
       client.post(`/meshes/dxf/confirm`, { upload_id: uploadId, layers, units }).then((response) => response.data),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['meshes'] });
-      invalidateSectionDependents(qc);
+      invalidateSectionDependents(qc, { force: true });
     },
   });
 }
@@ -250,7 +263,7 @@ export function useDeleteMesh() {
     mutationFn: (meshId: string) => client.delete(`/meshes/${meshId}`).then(r => r.data),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['meshes'] });
-      invalidateSectionDependents(qc);
+      invalidateSectionDependents(qc, { force: true });
     },
   });
 }

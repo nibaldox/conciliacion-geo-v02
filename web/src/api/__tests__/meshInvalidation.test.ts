@@ -4,8 +4,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import client from '../client';
-import { useConfirmDxf, useDeleteMesh, useUploadMesh } from '../hooks';
-import { useSession } from '../../stores/session';
+import { invalidateSectionDependents, useConfirmDxf, useDeleteMesh, useUploadMesh } from '../hooks';
+import { DEMO_MESH_IDS, useSession, type DemoData } from '../../stores/session';
 
 // Replacing or deleting a mesh drops the server-side results, extraction cache,
 // heatmaps and process status (O3). The client must refetch the same queries
@@ -43,6 +43,15 @@ function expectMeshDependentsInvalidated(spy: { mock: { calls: unknown[][] } }):
 
 function setSessionWithDesignMesh(): void {
   useSession.setState({ demoMode: false, demoData: null, designMeshId: 'design-1' });
+}
+
+function setSessionInDemoMode(): void {
+  useSession.setState({
+    demoMode: true,
+    demoData: { sections: [] } as unknown as DemoData,
+    designMeshId: DEMO_MESH_IDS.design,
+    topoMeshId: DEMO_MESH_IDS.topo,
+  });
 }
 
 afterEach(() => {
@@ -91,5 +100,75 @@ describe('mesh mutations invalidate the analysis derived from the surfaces (O3)'
     });
 
     expectMeshDependentsInvalidated(spy);
+  });
+});
+
+// W7C-01: the hook's onSuccess runs before the caller updates designMeshId/topoMeshId,
+// so the store still holds demo ids when the real mesh mutation settles.
+describe('real mesh mutations from demo mode invalidate process-status (W7C-01)', () => {
+  it('demo initial state → upload real mesh → process-status is invalidated', async () => {
+    setSessionInDemoMode();
+    vi.spyOn(client, 'post').mockResolvedValue({ data: { mesh_id: 'm-2', sha256: 'abc' } });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    const { result } = renderHook(() => useUploadMesh(), { wrapper: wrapperFor(qc) });
+
+    await act(async () => {
+      await result.current.mutateAsync({ file: new File(['solid'], 'topo.stl'), type: 'topo' });
+    });
+
+    expect(invalidatedKeys(spy)).toContain('process-status');
+    expectMeshDependentsInvalidated(spy);
+  });
+
+  it('demo initial state → confirm DXF → process-status is invalidated', async () => {
+    setSessionInDemoMode();
+    vi.spyOn(client, 'post').mockResolvedValue({ data: { mesh_id: 'm-3', import_report: {} } });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    const { result } = renderHook(() => useConfirmDxf(), { wrapper: wrapperFor(qc) });
+
+    await act(async () => {
+      await result.current.mutateAsync({ uploadId: 'up-1', layers: ['SURFACE'], units: 6 });
+    });
+
+    expect(invalidatedKeys(spy)).toContain('process-status');
+    expectMeshDependentsInvalidated(spy);
+  });
+
+  it('demo initial state → delete real mesh → process-status is invalidated', async () => {
+    setSessionInDemoMode();
+    vi.spyOn(client, 'delete').mockResolvedValue({ data: { deleted: true } });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    const { result } = renderHook(() => useDeleteMesh(), { wrapper: wrapperFor(qc) });
+
+    await act(async () => {
+      await result.current.mutateAsync('m-1');
+    });
+
+    expect(invalidatedKeys(spy)).toContain('process-status');
+    expectMeshDependentsInvalidated(spy);
+  });
+
+  it('pure demo state keeps omitting process-status for the default helper call', () => {
+    setSessionInDemoMode();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+
+    invalidateSectionDependents(qc);
+
+    expect(invalidatedKeys(spy)).toContain('sections');
+    expect(invalidatedKeys(spy)).not.toContain('process-status');
+  });
+
+  it('force: true invalidates process-status even while the store still holds demo ids', () => {
+    setSessionInDemoMode();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+
+    invalidateSectionDependents(qc, { force: true });
+
+    expect(invalidatedKeys(spy)).toContain('process-status');
   });
 });
