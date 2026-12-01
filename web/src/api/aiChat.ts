@@ -381,16 +381,35 @@ const TOPO_SYNC_ERROR_CODES: readonly string[] = [
 ];
 
 /**
- * Clave i18n que explica un código de error de exportación con topografía
- * local: `localTopo.process.blocked` para `topo_profiles_missing`,
- * `localTopo.sync.error.<code>` para los códigos de sincronización y `null`
- * para cualquier otro (el llamador usa su aviso genérico).
+ * Códigos locales (motor, controlador y sincronización) sin clave propia:
+ * muestran `localTopo.error.generic`, nunca el `detail.message` en español.
+ */
+const LOCAL_TOPO_GENERIC_ERROR_CODES: readonly string[] = [
+  'sync_failed',
+  'unsupported_format',
+  'invalid_stl',
+  'non_finite_coordinates',
+  'too_large',
+  'aborted',
+  'internal',
+  'registration_failed',
+];
+
+/**
+ * Clave i18n que explica un código de error de la topografía local (exportación,
+ * chat y procesamiento): `localTopo.process.blocked` para `topo_profiles_missing`,
+ * `localTopo.sync.error.<code>` para los códigos de sincronización,
+ * `localTopo.error.out_of_memory` / `engine_unavailable` para el motor,
+ * `localTopo.error.generic` para el resto de códigos locales y `null` para
+ * cualquier otro (el llamador usa su aviso genérico).
  */
 export function topoExportErrorKey(code: unknown): string | null {
   if (code === 'topo_profiles_missing') return 'localTopo.process.blocked';
-  if (typeof code === 'string' && TOPO_SYNC_ERROR_CODES.includes(code)) {
-    return `localTopo.sync.error.${code}`;
-  }
+  if (code === 'out_of_memory') return 'localTopo.error.out_of_memory';
+  if (code === 'engine_unavailable') return 'localTopo.error.engine_unavailable';
+  if (typeof code !== 'string') return null;
+  if (TOPO_SYNC_ERROR_CODES.includes(code)) return `localTopo.sync.error.${code}`;
+  if (LOCAL_TOPO_GENERIC_ERROR_CODES.includes(code)) return 'localTopo.error.generic';
   return null;
 }
 
@@ -431,16 +450,19 @@ async function serverErrorCode(response: Response): Promise<string | undefined> 
  * misma regla que `useExportMutation`. Perfiles en `error` o grilla con
  * `topo_fingerprint_mismatch` bloquean la descarga.
  */
-async function syncLocalTopoForExport(queryClient: QueryClient | undefined): Promise<void> {
+async function syncLocalTopoForExport(
+  queryClient: QueryClient | undefined,
+  signal: AbortSignal | undefined,
+): Promise<void> {
   if (!queryClient) throw new Error('export_download_missing_query_client');
-  // Import dinámico: `sync` arrastra el motor y `api/hooks`; solo se carga con topografía local.
+  // Import dinámico: `sync` arrastra el motor y `api/queryKeys`; solo se carga con topografía local.
   const { ensurePlanGrid, ensureProfiles } = await import('../localTopo/sync');
-  const profiles = await ensureProfiles(queryClient);
+  const profiles = await ensureProfiles(queryClient, { signal });
   if (profiles.state === 'error') {
     const code = profiles.error?.code;
     throw new ExportDownloadError(`export_download_blocked_${code ?? 'profiles'}`, code);
   }
-  const grid = await ensurePlanGrid(queryClient);
+  const grid = await ensurePlanGrid(queryClient, { signal });
   if (grid.state === 'error' && grid.error?.code === 'topo_fingerprint_mismatch') {
     throw new ExportDownloadError('export_download_blocked_topo_fingerprint_mismatch', grid.error.code);
   }
@@ -464,8 +486,9 @@ export async function downloadExportFile(
   if (!info.endpoint.startsWith('/')) {
     throw new Error('export_download_unsafe_endpoint');
   }
-  if (isLocalMeshId(useSession.getState().topoMeshId)) {
-    await syncLocalTopoForExport(options.queryClient);
+  const localTopo = isLocalMeshId(useSession.getState().topoMeshId);
+  if (localTopo) {
+    await syncLocalTopoForExport(options.queryClient, options.signal);
   }
   const base = resolveBaseUrl();
   const suffix = info.endpoint.replace(/^\/api\/v1/, '');
@@ -475,7 +498,8 @@ export async function downloadExportFile(
   if (sessionId) headers['X-Session-ID'] = sessionId;
   const response = await fetch(url, { headers, signal: options.signal });
   if (!response.ok) {
-    const code = response.status === 409 ? await serverErrorCode(response) : undefined;
+    // Como `ExportPanel`: el código del 409 solo se lee con topografía local.
+    const code = response.status === 409 && localTopo ? await serverErrorCode(response) : undefined;
     throw new ExportDownloadError(`export_download_failed_${response.status}`, code);
   }
   const blob = new Blob([await response.blob()], { type: info.contentType });

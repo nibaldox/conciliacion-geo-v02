@@ -2,27 +2,19 @@ import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { useProcess, useProcessStatus } from '../../api/hooks';
 import { useSettings } from '../../api/hooks';
+import { topoExportErrorKey } from '../../api/aiChat';
 import { DEFAULT_SETTINGS } from '../../utils/constants';
 import { Button } from '../ui/Button';
 
-function extractMutationErrorReason(
-  error: unknown,
-  t: TFunction,
-  exists: (key: string) => boolean,
-): string | null {
+function extractMutationErrorReason(error: unknown, t: TFunction): string | null {
   if (!error || typeof error !== 'object') return null;
   const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
   if (typeof detail === 'string' && detail.trim() !== '') return detail;
   if (detail && typeof detail === 'object') {
-    // C13: el 409 de perfiles faltantes (topografía local) se traduce por su código.
-    if ((detail as { code?: unknown }).code === 'topo_profiles_missing') {
-      return t('localTopo.process.blocked');
-    }
-    // Fallos de sincronización de perfiles: texto localizado si existe su clave.
-    const code = (detail as { code?: unknown }).code;
-    if (typeof code === 'string' && exists(`localTopo.sync.error.${code}`)) {
-      return t(`localTopo.sync.error.${code}`);
-    }
+    // Códigos de la topografía local (C13, sincronización y motor): texto localizado,
+    // nunca `detail.message` (cadenas fijas en español de `sync.ts`).
+    const key = topoExportErrorKey((detail as { code?: unknown }).code);
+    if (key) return t(key);
     const message = (detail as { message?: unknown }).message;
     if (typeof message === 'string' && message.trim() !== '') return message;
   }
@@ -33,14 +25,14 @@ export function ProcessButton() {
   const processMutation = useProcess();
   const { data: status } = useProcessStatus();
   const { data: settings } = useSettings();
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
 
   const isProcessing = status?.status === 'processing';
   const isComplete = status?.status === 'complete';
   const isError = status?.status === 'error';
   const isPending = processMutation.isPending;
   const mutationErrorReason = processMutation.isError
-    ? (extractMutationErrorReason(processMutation.error, t, (key) => i18n.exists(key)) ?? t('step3.error_detail'))
+    ? (extractMutationErrorReason(processMutation.error, t) ?? t('step3.error_detail'))
     : null;
 
   const handleProcess = () => {

@@ -33,9 +33,12 @@ import { localMeshId } from '../../../localTopo/contract';
 import { useSession } from '../../../stores/session';
 import es from '../../../locales/es.json';
 
-function codeError(code: string | null) {
+function codeError(code: string | null, message?: string) {
   return Object.assign(new Error('Request failed'), {
-    response: { status: 409, data: code ? { detail: { code } } : new Blob(['x']) },
+    response: {
+      status: 409,
+      data: code ? { detail: message === undefined ? { code } : { code, message } } : new Blob(['x']),
+    },
   });
 }
 
@@ -90,4 +93,36 @@ describe('ExportPanel — errores de topografía local', () => {
     const alert = await failWord(codeError(null), localMeshId('a'.repeat(64)));
     expect(alert).toHaveTextContent('export.error_word');
   });
+
+  it('out_of_memory muestra localTopo.error.out_of_memory y no el genérico (W9C-01)', async () => {
+    const alert = await failWord(codeError('out_of_memory'), localMeshId('a'.repeat(64)));
+    expect(alert).toHaveTextContent('localTopo.error.out_of_memory');
+    expect(alert).not.toHaveTextContent('export.error_word');
+  });
+
+  it('engine_unavailable muestra localTopo.error.engine_unavailable (W9C-01)', async () => {
+    const alert = await failWord(codeError('engine_unavailable'), localMeshId('a'.repeat(64)));
+    expect(alert).toHaveTextContent('localTopo.error.engine_unavailable');
+  });
+
+  it('sync_failed muestra localTopo.error.generic y no el detail.message en español (W9C-01)', async () => {
+    const alert = await failWord(
+      codeError('sync_failed', 'No se pudieron sincronizar los perfiles con el servidor.'),
+      localMeshId('a'.repeat(64)),
+    );
+    expect(alert).toHaveTextContent('localTopo.error.generic');
+    expect(alert).not.toHaveTextContent('No se pudieron sincronizar');
+  });
+
+  it('un código local sin clave propia usa localTopo.error.generic (W9C-01)', async () => {
+    const alert = await failWord(codeError('invalid_stl', 'índice fuera de rango'), localMeshId('a'.repeat(64)));
+    expect(alert).toHaveTextContent('localTopo.error.generic');
+    expect(alert).not.toHaveTextContent('índice fuera de rango');
+  });
+
+  it('con ids de servidor out_of_memory conserva el aviso genérico (W9C-01)', async () => {
+    const alert = await failWord(codeError('out_of_memory'), 'server-mesh');
+    expect(alert).toHaveTextContent('export.error_word');
+  });
 });
+

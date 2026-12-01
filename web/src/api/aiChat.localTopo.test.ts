@@ -29,11 +29,13 @@ import {
   ExportDownloadError,
   downloadExportFile,
   exportDownloadNoticeKey,
+  topoExportErrorKey,
   type ExportDownloadInfo,
 } from './aiChat';
 import { localMeshId } from '../localTopo/contract';
 import { useSession } from '../stores/session';
 import es from '../locales/es.json';
+import en from '../locales/en.json';
 
 const INFO: ExportDownloadInfo = {
   format: 'word',
@@ -80,9 +82,34 @@ describe('downloadExportFile — topografía local', () => {
   it('sincroniza perfiles y grilla (con el QueryClient recibido) antes de descargar', async () => {
     useSession.getState().setTopoMeshId(localMeshId('a'.repeat(64)));
     await downloadExportFile(INFO, { queryClient: qc });
-    expect(ensureProfiles).toHaveBeenCalledWith(qc);
-    expect(ensurePlanGrid).toHaveBeenCalledWith(qc);
+    expect(ensureProfiles.mock.calls[0]?.[0]).toBe(qc);
+    expect(ensurePlanGrid.mock.calls[0]?.[0]).toBe(qc);
     expect(order).toEqual(['profiles', 'grid', 'fetch']);
+  });
+
+  it('reenvía la señal del llamador a ensureProfiles y ensurePlanGrid (W9C-02 b)', async () => {
+    useSession.getState().setTopoMeshId(localMeshId('a'.repeat(64)));
+    const controller = new AbortController();
+    await downloadExportFile(INFO, { queryClient: qc, signal: controller.signal });
+    const profileOptions = ensureProfiles.mock.calls[0]?.[1] as { signal?: AbortSignal } | undefined;
+    const gridOptions = ensurePlanGrid.mock.calls[0]?.[1] as { signal?: AbortSignal } | undefined;
+    expect(profileOptions?.signal).toBe(controller.signal);
+    expect(gridOptions?.signal).toBe(controller.signal);
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ signal: controller.signal });
+  });
+
+  it('con id de servidor no lee el código de un 409 (W9C-02 a)', async () => {
+    useSession.getState().setTopoMeshId('server-mesh');
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ detail: { code: 'topo_profiles_missing' } }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const err = await downloadExportFile(INFO, { queryClient: qc }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ExportDownloadError);
+    expect((err as ExportDownloadError).code).toBeUndefined();
+    expect(exportDownloadNoticeKey(err)).toBe('aiChat.notice.download_failed');
   });
 
   it('con id de servidor no sincroniza nada y descarga igual', async () => {
@@ -157,6 +184,66 @@ describe('exportDownloadNoticeKey', () => {
     const sync = (es as { localTopo: { sync: { error: Record<string, string> } } }).localTopo.sync.error;
     for (const code of Object.keys(sync)) {
       expect(exportDownloadNoticeKey(new ExportDownloadError('x', code))).toBe(`localTopo.sync.error.${code}`);
+    }
+  });
+
+  it('out_of_memory y engine_unavailable usan sus claves localTopo.error.* (W9C-01)', () => {
+    expect(exportDownloadNoticeKey(new ExportDownloadError('x', 'out_of_memory'))).toBe(
+      'localTopo.error.out_of_memory',
+    );
+    expect(exportDownloadNoticeKey(new ExportDownloadError('x', 'engine_unavailable'))).toBe(
+      'localTopo.error.engine_unavailable',
+    );
+  });
+
+  it('sync_failed y otros códigos locales sin clave propia usan localTopo.error.generic (W9C-01)', () => {
+    for (const code of ['sync_failed', 'invalid_stl', 'internal']) {
+      expect(exportDownloadNoticeKey(new ExportDownloadError('x', code))).toBe('localTopo.error.generic');
+    }
+  });
+});
+
+describe('topoExportErrorKey', () => {
+  it('mapea los códigos locales a sus claves y deja sin clave los códigos de servidor ajenos', () => {
+    expect(topoExportErrorKey('topo_profiles_missing')).toBe('localTopo.process.blocked');
+    expect(topoExportErrorKey('topo_fingerprint_mismatch')).toBe(
+      'localTopo.sync.error.topo_fingerprint_mismatch',
+    );
+    expect(topoExportErrorKey('out_of_memory')).toBe('localTopo.error.out_of_memory');
+    expect(topoExportErrorKey('engine_unavailable')).toBe('localTopo.error.engine_unavailable');
+    expect(topoExportErrorKey('sync_failed')).toBe('localTopo.error.generic');
+    expect(topoExportErrorKey('topo_server_mesh_exists')).toBeNull();
+    expect(topoExportErrorKey('constructor')).toBeNull();
+    expect(topoExportErrorKey(undefined)).toBeNull();
+  });
+
+  it('toda clave devuelta existe en es.json y en.json', () => {
+    const codes = [
+      'topo_profiles_missing',
+      'topo_fingerprint_mismatch',
+      'cutter_version_mismatch',
+      'topo_local_not_registered',
+      'profile_body_too_large',
+      'profile_batch_invalid',
+      'profile_rejected',
+      'plan_grid_spec_mismatch',
+      'plan_grid_invalid',
+      'out_of_memory',
+      'engine_unavailable',
+      'sync_failed',
+      'invalid_stl',
+      'internal',
+    ];
+    const lookup = (dict: unknown, dotted: string): unknown =>
+      dotted.split('.').reduce<unknown>(
+        (node, part) => (node && typeof node === 'object' ? (node as Record<string, unknown>)[part] : undefined),
+        dict,
+      );
+    for (const code of codes) {
+      const key = topoExportErrorKey(code);
+      expect(key, code).not.toBeNull();
+      expect(typeof lookup(es, key as string), `es ${key}`).toBe('string');
+      expect(typeof lookup(en, key as string), `en ${key}`).toBe('string');
     }
   });
 });

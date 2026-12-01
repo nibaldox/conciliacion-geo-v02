@@ -51,8 +51,8 @@ interface ExportFormatRow {
 
 /**
  * Clave i18n del motivo cuando el error decodificado trae
- * `response.data.detail.code` (409 `topo_profiles_missing` y códigos de
- * sincronización de la topografía local); `null` → aviso genérico del formato.
+ * `response.data.detail.code` (409 `topo_profiles_missing`, códigos de
+ * sincronización y del motor de la topografía local); `null` → aviso genérico del formato.
  */
 function exportErrorReasonKey(error: unknown): string | null {
   const detail = (error as { response?: { data?: { detail?: unknown } } } | null)?.response?.data?.detail;

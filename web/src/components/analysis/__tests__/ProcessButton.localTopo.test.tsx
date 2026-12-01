@@ -20,6 +20,9 @@ import { useProcess, useProcessStatus, useSettings } from '../../../api/hooks';
 
 const MISMATCH = 'La topografía de este equipo no coincide con la registrada en el servidor.';
 const BLOCKED = 'Faltan perfiles de topografía. Cargue la topografía en este equipo para continuar.';
+const GENERIC = 'No se pudo procesar la topografía en este equipo.';
+const OUT_OF_MEMORY = 'Memoria insuficiente en este equipo.';
+const ENGINE = 'Este navegador no puede ejecutar el motor local.';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -39,6 +42,7 @@ void i18n.use(initReactI18next).init({
         localTopo: {
           process: { blocked: BLOCKED },
           sync: { error: { topo_fingerprint_mismatch: MISMATCH } },
+          error: { generic: GENERIC, out_of_memory: OUT_OF_MEMORY, engine_unavailable: ENGINE },
         },
       },
     },
@@ -99,10 +103,31 @@ describe('ProcessButton con topografía local', () => {
     expect(screen.queryByText(/texto en inglés del cliente/)).toBeNull();
   });
 
-  it('un código de sincronización sin clave usa su message (W9-01)', () => {
+  it('sync_failed (código local sin clave propia) muestra localTopo.error.generic y no su detail.message (W9C-01)', () => {
     mockMutation({ response: { data: { detail: { code: 'sync_failed', message: 'No se pudo sincronizar.' } } } });
     renderButton();
-    expect(screen.getByText(/No se pudo sincronizar\./)).toBeTruthy();
+    expect(screen.getByText(new RegExp(GENERIC))).toBeTruthy();
+    expect(screen.queryByText(/No se pudo sincronizar\./)).toBeNull();
+  });
+
+  it('out_of_memory y engine_unavailable muestran sus claves localTopo.error.* (W9C-01)', () => {
+    mockMutation({ response: { data: { detail: { code: 'out_of_memory', message: 'texto del cliente' } } } });
+    const first = renderButton();
+    expect(screen.getByText(new RegExp(OUT_OF_MEMORY))).toBeTruthy();
+    expect(screen.queryByText(/texto del cliente/)).toBeNull();
+    first.unmount();
+
+    mockMutation({ response: { data: { detail: { code: 'engine_unavailable', message: 'otro texto' } } } });
+    renderButton();
+    expect(screen.getByText(new RegExp(ENGINE))).toBeTruthy();
+    expect(screen.queryByText(/otro texto/)).toBeNull();
+  });
+
+  it('un código local sin clave propia (invalid_stl) usa localTopo.error.generic (W9C-01)', () => {
+    mockMutation({ response: { data: { detail: { code: 'invalid_stl', message: 'índice fuera de rango' } } } });
+    renderButton();
+    expect(screen.getByText(new RegExp(GENERIC))).toBeTruthy();
+    expect(screen.queryByText(/índice fuera de rango/)).toBeNull();
   });
 
   it('un detail de texto sigue mostrándose', () => {

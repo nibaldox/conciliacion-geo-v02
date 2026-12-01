@@ -81,10 +81,39 @@ describe('ToolCallCard — descarga con topografía local', () => {
     );
     await clickDownload();
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    expect(ensureProfiles).toHaveBeenCalledWith(qc);
-    expect(ensurePlanGrid).toHaveBeenCalledWith(qc);
+    expect(ensureProfiles.mock.calls[0]?.[0]).toBe(qc);
+    expect(ensurePlanGrid.mock.calls[0]?.[0]).toBe(qc);
     expect(useAIChat.getState().notice).toBeNull();
   });
+
+  it('out_of_memory al sincronizar: aviso localTopo.error.out_of_memory y no descarga (W9C-01)', async () => {
+    useSession.getState().setTopoMeshId(localMeshId('a'.repeat(64)));
+    ensureProfiles.mockResolvedValue({
+      state: 'error',
+      stored: 0,
+      rejected: [],
+      error: { code: 'out_of_memory', message: 'El navegador se quedó sin memoria.' },
+    });
+    renderWithProviders(<ToolCallCard message={MESSAGE} />);
+    await clickDownload();
+    await waitFor(() => expect(useAIChat.getState().notice?.key).toBe('localTopo.error.out_of_memory'));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('sync_failed al sincronizar: aviso localTopo.error.generic (W9C-01)', async () => {
+    useSession.getState().setTopoMeshId(localMeshId('a'.repeat(64)));
+    ensureProfiles.mockResolvedValue({
+      state: 'error',
+      stored: 0,
+      rejected: [],
+      error: { code: 'sync_failed', message: 'No se pudieron sincronizar.' },
+    });
+    renderWithProviders(<ToolCallCard message={MESSAGE} />);
+    await clickDownload();
+    await waitFor(() => expect(useAIChat.getState().notice?.key).toBe('localTopo.error.generic'));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
 
   it('perfiles en error: no descarga y el aviso es el texto del código', async () => {
     useSession.getState().setTopoMeshId(localMeshId('a'.repeat(64)));
