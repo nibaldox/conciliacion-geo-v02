@@ -84,6 +84,50 @@ jobs:
         working-directory: web
         run: npm run build
 
+  engine-wasm:
+    name: Engine WASM Build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # Deben coincidir con rust-toolchain.toml y con WASM_BINDGEN_VERSION de scripts/build_engine_wasm.sh.
+      # El artefacto wasm es reproducible byte a byte solo con el mismo compilador.
+      RUST_VERSION: "1.97.1"
+      WASM_BINDGEN_VERSION: "0.2.130"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain with wasm32 target
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target wasm32-unknown-unknown
+          # rust-toolchain.toml selecciona la misma versión; se comprueba que coincidan.
+          test "$(rustc --version | awk '{print $2}')" = "$RUST_VERSION"
+
+      - name: Test engine
+        working-directory: engine
+        run: cargo test --locked
+
+      - name: Cache wasm-bindgen CLI
+        id: wasm-bindgen-cache
+        uses: actions/cache@v6
+        with:
+          # Solo el binario: ~/.cargo/bin también contiene los proxies de rustup.
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-${{ env.WASM_BINDGEN_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install wasm-bindgen CLI
+        if: steps.wasm-bindgen-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "$WASM_BINDGEN_VERSION" wasm-bindgen-cli
+
+      - name: Build wasm artifact (reproducible)
+        run: bash scripts/build_engine_wasm.sh
+
+      - name: Fail if the wasm artifact differs from the versioned one
+        run: |
+          git diff --exit-code -- web/src/engine/wasm engine/ARTIFACT.sha256
+          # git diff no ve archivos nuevos sin versionar: también deben no existir.
+          test -z "$(git status --porcelain --untracked-files=all -- web/src/engine/wasm engine/ARTIFACT.sha256)"
+
   docker-build:
     name: Docker Build
     runs-on: ubuntu-latest
