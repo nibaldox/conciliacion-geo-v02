@@ -2065,5 +2065,73 @@
     "title": "This view could not be displayed",
     "hint": "The other views are still available in the top bar.",
     "retry": "Retry"
+  },
+  "localTopo": {
+    "badge": {
+      "local": "Topography processed on this computer",
+      "local_hint": "The STL file was not sent to the server: only section profiles and a plan grid were sent.",
+      "server": "Topography stored on the server",
+      "needs_reload": "Topography not yet loaded on this computer",
+      "fingerprint": "Fingerprint {{short}}"
+    },
+    "drop": {
+      "title": "Topography (processed on this computer)",
+      "hint": "Drag a binary STL or click. The file never leaves this computer."
+    },
+    "progress": {
+      "reading": "Reading file…",
+      "parsing": "Processing the mesh…",
+      "hashing": "Computing the fingerprint…",
+      "cutting": "Cutting sections {{done}} of {{total}}",
+      "uploading_profiles": "Sending profiles to the server…",
+      "plan_grid": "Building the plan grid…"
+    },
+    "ready": "Topography ready: {{faces}} faces",
+    "reload": {
+      "title": "This session uses a topography that is not in this browser",
+      "body": "Load the file “{{name}}” again (fingerprint {{short}}). It will be verified to be the same before continuing.",
+      "action": "Load file",
+      "mismatch": "The file does not match the session topography (fingerprint {{got}} instead of {{expected}}).",
+      "replace": "Use this file and discard the results"
+    },
+    "error": {
+      "unsupported_format": "This format is not processed in the browser. Use a binary STL or upload the file to the server.",
+      "upload_action": "Upload to server",
+      "invalid_stl": "The file is not a valid binary STL.",
+      "out_of_memory": "Not enough memory on this computer. Enable server upload to process this file.",
+      "engine_unavailable": "This browser cannot run the local engine. Enable server upload.",
+      "generic": "The topography could not be processed on this computer."
+    },
+    "storage": {
+      "unavailable": "This browser cannot store the topography: you will need to load it again after reloading the page.",
+      "quota": "There is not enough space to store the topography in this browser.",
+      "clear": "Free up space"
+    },
+    "upload": {
+      "title": "Upload the topography to the server (optional)",
+      "hint": "Use it on low-memory computers or to work from another PC. The whole file will be sent.",
+      "confirm": "Send the whole topography to the server?",
+      "done": "Topography uploaded to the server"
+    },
+    "sync": {
+      "pending_one": "The profile for {{count}} section is missing. It will be computed on this computer.",
+      "pending_other": "Profiles for {{count}} sections are missing. They will be computed on this computer.",
+      "failed_one": "{{count}} section could not be computed.",
+      "failed_other": "{{count}} sections could not be computed."
+    },
+    "process": {
+      "blocked": "Topography profiles are missing. Load the topography on this computer to continue."
+    },
+    "heatmap": {
+      "preparing": "Preparing the heat map stations…",
+      "missing": "Topography profiles are missing for the heat map. Load the topography on this computer."
+    },
+    "recent": {
+      "available": "In this browser",
+      "metadata_only": "Metadata only: load the file again"
+    },
+    "viewer": {
+      "simplified": "Simplified view of {{faces}} faces generated on this computer"
+    }
   }
 }

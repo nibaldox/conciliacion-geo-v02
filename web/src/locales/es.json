@@ -2065,5 +2065,73 @@
     "title": "No se pudo mostrar esta vista",
     "hint": "Las demás vistas siguen disponibles en la barra superior.",
     "retry": "Reintentar"
+  },
+  "localTopo": {
+    "badge": {
+      "local": "Topografía procesada en este equipo",
+      "local_hint": "El archivo STL no se envió al servidor: solo viajaron perfiles por sección y una grilla de planta.",
+      "server": "Topografía guardada en el servidor",
+      "needs_reload": "Topografía pendiente de cargar en este equipo",
+      "fingerprint": "Huella {{short}}"
+    },
+    "drop": {
+      "title": "Topografía (se procesa en este equipo)",
+      "hint": "Arrastre un STL binario o haga clic. El archivo no sale de este equipo."
+    },
+    "progress": {
+      "reading": "Leyendo archivo…",
+      "parsing": "Procesando la malla…",
+      "hashing": "Calculando la huella…",
+      "cutting": "Cortando secciones {{done}} de {{total}}",
+      "uploading_profiles": "Enviando perfiles al servidor…",
+      "plan_grid": "Generando la grilla de planta…"
+    },
+    "ready": "Topografía lista: {{faces}} caras",
+    "reload": {
+      "title": "Esta sesión usa una topografía que no está en este navegador",
+      "body": "Cargue de nuevo el archivo «{{name}}» (huella {{short}}). Se verificará que sea el mismo antes de continuar.",
+      "action": "Cargar archivo",
+      "mismatch": "El archivo no coincide con la topografía de la sesión (huella {{got}} en lugar de {{expected}}).",
+      "replace": "Usar este archivo y descartar los resultados"
+    },
+    "error": {
+      "unsupported_format": "Este formato no se procesa en el navegador. Use un STL binario o suba el archivo al servidor.",
+      "upload_action": "Subir al servidor",
+      "invalid_stl": "El archivo no es un STL binario válido.",
+      "out_of_memory": "Memoria insuficiente en este equipo. Active la subida al servidor para procesar este archivo.",
+      "engine_unavailable": "Este navegador no puede ejecutar el motor local. Active la subida al servidor.",
+      "generic": "No se pudo procesar la topografía en este equipo."
+    },
+    "storage": {
+      "unavailable": "Este navegador no permite guardar la topografía: deberá cargarla de nuevo al recargar la página.",
+      "quota": "No hay espacio suficiente para guardar la topografía en este navegador.",
+      "clear": "Liberar espacio"
+    },
+    "upload": {
+      "title": "Subir la topografía al servidor (opcional)",
+      "hint": "Úselo en equipos con poca memoria o para trabajar desde otro PC. Se enviará el archivo completo.",
+      "confirm": "¿Enviar la topografía completa al servidor?",
+      "done": "Topografía subida al servidor"
+    },
+    "sync": {
+      "pending_one": "Falta el perfil de {{count}} sección. Se calculará en este equipo.",
+      "pending_other": "Faltan perfiles de {{count}} secciones. Se calcularán en este equipo.",
+      "failed_one": "No se pudo calcular {{count}} sección.",
+      "failed_other": "No se pudieron calcular {{count}} secciones."
+    },
+    "process": {
+      "blocked": "Faltan perfiles de topografía. Cargue la topografía en este equipo para continuar."
+    },
+    "heatmap": {
+      "preparing": "Preparando las estaciones del mapa de calor…",
+      "missing": "Faltan perfiles de topografía para el mapa de calor. Cargue la topografía en este equipo."
+    },
+    "recent": {
+      "available": "En este navegador",
+      "metadata_only": "Solo metadatos: cargue el archivo de nuevo"
+    },
+    "viewer": {
+      "simplified": "Vista simplificada de {{faces}} caras generada en este equipo"
+    }
   }
 }
