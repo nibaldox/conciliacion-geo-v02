@@ -605,6 +605,8 @@ describe('montaje en App', () => {
     });
     afterEach(() => {
       vi.unstubAllEnvs();
+      // Un espía del prototipo no puede sobrevivir a su prueba, aunque esta falle a mitad (W8C2-02).
+      expect(vi.isMockFunction(QueryClient.prototype.invalidateQueries)).toBe(false);
     });
 
     it('en reposo no deja el contenedor app-banner en el DOM', () => {
@@ -625,32 +627,36 @@ describe('montaje en App', () => {
       const otherSha = (await fingerprintOf(other)).sha256;
       // App crea su propio QueryClient: se espía el prototipo.
       const appInvalidate = vi.spyOn(QueryClient.prototype, 'invalidateQueries');
-      renderApp();
+      let unsubscribe: () => void = () => {};
+      try {
+        renderApp();
+        // Durante `loading` el banner desaparece y la puerta se desmonta.
+        let unmountedDuringLoading = false;
+        unsubscribe = useLocalTopo.subscribe((st) => {
+          if (st.status === 'loading' && document.querySelector(GATE) === null) unmountedDuringLoading = true;
+        });
+        await userEvent.upload(gateNode()!.querySelector('input[type="file"]') as HTMLInputElement, other);
+        await waitFor(() => expect(gateNode()?.getAttribute('data-state')).toBe('mismatch'));
+        unsubscribe();
+        expect(unmountedDuringLoading).toBe(true);
+        expect(useLocalTopo.getState().candidate?.file).toBe(other);
 
-      // Durante `loading` el banner desaparece y la puerta se desmonta.
-      let unmountedDuringLoading = false;
-      const unsubscribe = useLocalTopo.subscribe((st) => {
-        if (st.status === 'loading' && document.querySelector(GATE) === null) unmountedDuringLoading = true;
-      });
-      await userEvent.upload(gateNode()!.querySelector('input[type="file"]') as HTMLInputElement, other);
-      await waitFor(() => expect(gateNode()?.getAttribute('data-state')).toBe('mismatch'));
-      unsubscribe();
-      expect(unmountedDuringLoading).toBe(true);
-      expect(useLocalTopo.getState().candidate?.file).toBe(other);
+        const replace = screen.getByRole('button', { name: es.localTopo.reload.replace });
+        appInvalidate.mockClear();
+        await userEvent.click(replace);
 
-      const replace = screen.getByRole('button', { name: es.localTopo.reload.replace });
-      appInvalidate.mockClear();
-      await userEvent.click(replace);
-
-      await waitFor(() => expect(useLocalTopo.getState().status).toBe('ready'));
-      expect(loadFile).toHaveBeenCalledTimes(1);
-      expect(loadFile.mock.calls[0][0]).toBe(other);
-      expect(register).toHaveBeenCalledTimes(1);
-      expect((register.mock.calls[0][0] as TopoLocalRegister).sha256).toBe(otherSha);
-      const keys = appInvalidate.mock.calls.map((call: unknown[]) => JSON.stringify((call[0] as { queryKey: unknown }).queryKey));
-      appInvalidate.mockRestore();
-      for (const key of ['meshes', 'recent-sessions', 'design-achievement', 'blast-damage-model']) {
-        expect(keys).toContain(JSON.stringify([key]));
+        await waitFor(() => expect(useLocalTopo.getState().status).toBe('ready'));
+        expect(loadFile).toHaveBeenCalledTimes(1);
+        expect(loadFile.mock.calls[0][0]).toBe(other);
+        expect(register).toHaveBeenCalledTimes(1);
+        expect((register.mock.calls[0][0] as TopoLocalRegister).sha256).toBe(otherSha);
+        const keys = appInvalidate.mock.calls.map((call: unknown[]) => JSON.stringify((call[0] as { queryKey: unknown }).queryKey));
+        for (const key of ['meshes', 'recent-sessions', 'design-achievement', 'blast-damage-model']) {
+          expect(keys).toContain(JSON.stringify([key]));
+        }
+      } finally {
+        unsubscribe();
+        appInvalidate.mockRestore();
       }
     });
 

@@ -13,7 +13,7 @@
  */
 
 import { useEffect } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type Query } from '@tanstack/react-query';
 import type { ContourData, MeshInfo, VerticesResponse } from '../api/types';
 import { getEngine } from '../engine';
 import { useLocalTopo } from '../stores/localTopo';
@@ -33,6 +33,8 @@ const DEFAULT_ROI_STEP = 60_000;
 const DEFAULT_CONTOUR_INTERVAL = 15.0;
 /** Cada ROI distinto retiene 0,5–1,5 MiB: se libera pronto (W8-05). */
 const ROI_GC_TIME_MS = 60_000;
+/** Reintento de la purga si queda una entrada ajena observada (W8C2-01). */
+const PURGE_RETRY_MS = 50;
 
 /** Prefijo común de las claves de React Query de este archivo (la purga las reconoce por él). */
 const KEY_PREFIX = 'local-mesh-';
@@ -86,28 +88,45 @@ function currentFingerprint(s: FingerprintState): string | null {
  * coalescen en un único `setTimeout(0)` que lee el estado vivo al ejecutarse:
  * así una transición rápida A→B nunca purga con una huella obsoleta y los
  * observadores de la clave nueva ya están adjuntos.
+ *
+ * En una transición de un solo paso (A→null sin desmontar el visor) el efecto
+ * pasivo que reasigna observadores puede correr después del barrido: si tras
+ * él queda una entrada de otra huella con observadores, se reintenta UNA vez a
+ * los `PURGE_RETRY_MS` (W8C2-01). El presupuesto es de un reintento por cambio
+ * de huella; desmontar cancela el temporizador pendiente. Solo cuentan las
+ * entradas con huella de tipo texto: las de huella `null` (hooks deshabilitados
+ * de F4.7, p. ej. el diseño) observadas no disparan el reintento (W9-02).
  */
 export function useLocalMeshCachePurgeMount(): void {
   const qc = useQueryClient();
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const purge = () => {
-      timer = null;
+    // Reintento ya usado para el cambio de huella en curso.
+    let retried = false;
+    /** Descarta las entradas ajenas sin observadores; `true` si queda alguna observada. */
+    const sweep = (): boolean => {
       const active = currentFingerprint(useLocalTopo.getState());
+      const isStale = (query: Query) => {
+        const [prefix, sha] = query.queryKey;
+        return typeof prefix === 'string' && prefix.startsWith(KEY_PREFIX) && sha !== active;
+      };
       qc.removeQueries({
-        predicate: (query) => {
-          const [prefix, sha] = query.queryKey;
-          return (
-            typeof prefix === 'string' &&
-            prefix.startsWith(KEY_PREFIX) &&
-            sha !== active &&
-            query.getObserversCount() === 0
-          );
-        },
+        predicate: (query) => isStale(query) && query.getObserversCount() === 0,
       });
+      return qc.getQueryCache().findAll({
+        predicate: (query) => isStale(query) && typeof query.queryKey[1] === 'string' && query.getObserversCount() > 0,
+      }).length > 0;
+    };
+    const run = () => {
+      timer = null;
+      if (sweep() && !retried) {
+        retried = true;
+        timer = setTimeout(run, PURGE_RETRY_MS);
+      }
     };
     const schedule = () => {
-      if (timer === null) timer = setTimeout(purge, 0);
+      retried = false;
+      if (timer === null) timer = setTimeout(run, 0);
     };
     const unsubscribe = useLocalTopo.subscribe((state, prev) => {
       if (currentFingerprint(state) !== currentFingerprint(prev)) schedule();

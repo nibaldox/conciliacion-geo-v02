@@ -816,3 +816,157 @@ describe('purga única de la caché local-mesh-* (W8C-02/03/04)', () => {
     expect(sweep).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+// W8C2-01: reintento tardío si el barrido aún ve observadores (temporizadores falsos)
+// ---------------------------------------------------------------------------
+
+describe('reintento de la purga con observadores vivos (W8C2-01)', () => {
+  const keyOf = (sha: string) => ['local-mesh-vertices', sha, 600_000];
+  const shas = (qc: QueryClient) =>
+    qc
+      .getQueryCache()
+      .getAll()
+      .filter((q) => String(q.queryKey[0]).startsWith('local-mesh-'))
+      .map((q) => q.queryKey[1]);
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Observador vivo de `sha` (como el del visor antes de reasignar sus observadores). */
+  function observe(qc: QueryClient, sha: string): () => void {
+    qc.setQueryData(keyOf(sha), { x: [], y: [], z: [] });
+    const observer = new QueryObserver(qc, { queryKey: keyOf(sha), staleTime: Infinity });
+    return observer.subscribe(() => {});
+  }
+
+  const advance = (ms: number) =>
+    act(() => {
+      vi.advanceTimersByTime(ms);
+    });
+
+  it('transición A→null sin desmontar: si el barrido aún ve el observador de A, reintenta a los 50 ms', async () => {
+    const qc = makeClient();
+    const a = await readyTopo(engine, 'a.stl', 7);
+    vi.useFakeTimers();
+    renderHook(() => useLocalMeshCachePurgeMount(), { wrapper: wrapperFor(qc) });
+    advance(0); // barrido inicial: A es la vigente y se conserva
+    const sweep = vi.spyOn(qc, 'removeQueries');
+    const unobserve = observe(qc, a.sha256); // el visor aún observa A
+
+    act(() => {
+      useLocalTopo.getState().reset(); // A → null sin desmontar
+    });
+    advance(0); // primer barrido: A tiene observador y se omite
+    expect(sweep).toHaveBeenCalledTimes(1);
+    expect(shas(qc)).toEqual([a.sha256]);
+
+    unobserve(); // React Query reasigna los observadores (efecto pasivo)
+    advance(49);
+    expect(shas(qc)).toEqual([a.sha256]);
+    advance(1); // reintento a los 50 ms: ya sin observadores
+    expect(shas(qc)).toEqual([]);
+    expect(sweep).toHaveBeenCalledTimes(2);
+  });
+
+  it('como máximo un reintento por cambio de huella; un cambio nuevo renueva el reintento', async () => {
+    const qc = makeClient();
+    const a = await readyTopo(engine, 'a.stl', 7);
+    vi.useFakeTimers();
+    renderHook(() => useLocalMeshCachePurgeMount(), { wrapper: wrapperFor(qc) });
+    advance(0);
+    const sweep = vi.spyOn(qc, 'removeQueries');
+    const unobserve = observe(qc, a.sha256);
+
+    act(() => {
+      useLocalTopo.getState().reset();
+    });
+    advance(0); // barrido de A → null
+    advance(50); // único reintento: A sigue observada
+    advance(1000);
+    expect(sweep).toHaveBeenCalledTimes(2);
+    expect(shas(qc)).toEqual([a.sha256]);
+
+    // Otro cambio de huella (null → EXPECTED): barrido y un reintento propio.
+    act(() => {
+      useLocalTopo.getState().patch({ status: 'needs_reload', expected: EXPECTED });
+    });
+    advance(0);
+    advance(50);
+    advance(1000);
+    expect(sweep).toHaveBeenCalledTimes(4);
+    expect(shas(qc)).toEqual([a.sha256]);
+    unobserve();
+  });
+
+  it('sin observadores no programa reintento', async () => {
+    const qc = makeClient();
+    const a = await readyTopo(engine, 'a.stl', 7);
+    qc.setQueryData(keyOf(a.sha256), { x: [], y: [], z: [] });
+    vi.useFakeTimers();
+    renderHook(() => useLocalMeshCachePurgeMount(), { wrapper: wrapperFor(qc) });
+    advance(0);
+    const sweep = vi.spyOn(qc, 'removeQueries');
+    act(() => {
+      useLocalTopo.getState().reset();
+    });
+    advance(0);
+    expect(shas(qc)).toEqual([]);
+    advance(100);
+    expect(sweep).toHaveBeenCalledTimes(1);
+  });
+
+  it('al desmontar cancela el reintento pendiente', async () => {
+    const qc = makeClient();
+    const a = await readyTopo(engine, 'a.stl', 7);
+    vi.useFakeTimers();
+    const view = renderHook(() => useLocalMeshCachePurgeMount(), { wrapper: wrapperFor(qc) });
+    advance(0);
+    const sweep = vi.spyOn(qc, 'removeQueries');
+    const unobserve = observe(qc, a.sha256);
+    act(() => {
+      useLocalTopo.getState().reset();
+    });
+    advance(0); // primer barrido: queda el reintento programado
+    expect(sweep).toHaveBeenCalledTimes(1);
+    view.unmount();
+    advance(100);
+    expect(sweep).toHaveBeenCalledTimes(1);
+    unobserve();
+  });
+
+  it('una clave con huella null observada (hook de diseño deshabilitado) no programa reintento (W9-02)', async () => {
+    const qc = makeClient();
+    await readyTopo(engine, 'a.stl', 7);
+    const b = await engine.loadStl(stlFile('b.stl', 8));
+    vi.useFakeTimers();
+    // Malla de servidor + topo local: el hook local va deshabilitado y observa la clave `null`.
+    renderHook(() => useLocalMeshVertices({ enabled: false }), { wrapper: wrapperFor(qc) });
+    renderHook(() => useLocalMeshCachePurgeMount(), { wrapper: wrapperFor(qc) });
+    advance(0);
+    const sweep = vi.spyOn(qc, 'removeQueries');
+    act(() => {
+      useLocalTopo.getState().patch({ status: 'ready', sha256: b.sha256, handle: b.handle, info: b });
+    });
+    advance(0); // barrido de A → B: la clave `null` observada se conserva
+    advance(1000); // sin reintento de 50 ms
+    expect(sweep).toHaveBeenCalledTimes(1);
+    expect(shas(qc)).toEqual([null]);
+  });
+
+  it('la clave con huella null sin observadores se sigue purgando en el cambio de huella (W9-02)', async () => {
+    const qc = makeClient();
+    await readyTopo(engine, 'a.stl', 7);
+    const b = await engine.loadStl(stlFile('b.stl', 8));
+    vi.useFakeTimers();
+    renderHook(() => useLocalMeshCachePurgeMount(), { wrapper: wrapperFor(qc) });
+    advance(0);
+    qc.setQueryData(['local-mesh-vertices', null, 600_000], { x: [], y: [], z: [] }); // sin observadores
+    act(() => {
+      useLocalTopo.getState().patch({ status: 'ready', sha256: b.sha256, handle: b.handle, info: b });
+    });
+    advance(0);
+    expect(shas(qc)).toEqual([]);
+  });
+});
