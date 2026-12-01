@@ -429,6 +429,94 @@ describe('encodeTpg1 (C8)', () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Lote station con sector vacío (W4-01): `validate_batch` acepta `sector: ""`.
+// ---------------------------------------------------------------------------
+
+/** Cabecera station cruda y sin ítems; `sector` no se escribe si es `undefined`. */
+function stationHeader(sector: unknown): string {
+  return padJson(
+    JSON.stringify({
+      contract: 'section-nodes.v1',
+      kind: 'station',
+      ...(sector === undefined ? {} : { sector }),
+      longitudinal_step: 2,
+      topo_sha256: SHA,
+      cutter_version: CUTTER_VERSION,
+      engine: ENGINE_HEADER,
+      items: [],
+    }),
+  );
+}
+
+function stationMeta(overrides: Record<string, unknown> = {}): Tpf1BatchMeta {
+  return {
+    ...sectionMeta(),
+    kind: 'station',
+    sector: '',
+    longitudinal_step: 2,
+    ...overrides,
+  } as unknown as Tpf1BatchMeta;
+}
+
+describe('lote station con sector vacío (W4-01)', () => {
+  it('round-trip: codifica y decodifica sector "" sin alterar ítems', async () => {
+    const items: CutItem[] = [
+      okCut(KEY(1), [0, 2, 4], [3100, 3101.5, 3099.25]),
+      {
+        sectionKey: KEY(2),
+        status: 'failed',
+        warnings: ['ambiguous_profile_geometry'],
+        distances: new Float64Array(0),
+        elevations: new Float64Array(0),
+      },
+      okCut(KEY(3), [0, 1], [-0, 1e-9]),
+    ];
+    const bytes = await bytesOf(encodeTpf1(stationMeta(), items));
+    expect(headerTextOf(bytes)).toContain('"sector":""');
+    const decoded = decodeTpf1(bytes);
+    expect(decoded.header.kind).toBe('station');
+    expect(decoded.header.sector).toBe('');
+    expect(decoded.header.longitudinal_step).toBe(2);
+    expect(decoded.items).toEqual(items);
+  });
+
+  it('decodifica una cabecera station con sector "" y sin ítems', () => {
+    const decoded = decodeTpf1(frameRaw('TPF1', stationHeader(''), new Uint8Array(0)));
+    expect(decoded.header.sector).toBe('');
+    expect(decoded.items).toEqual([]);
+  });
+
+  it('rechaza sector ausente o no texto al codificar', () => {
+    const ok = okCut(KEY(1), [0, 1], [2, 3]);
+    expect(() => encodeTpf1(stationMeta({ sector: undefined }), [ok])).toThrow(/sector/);
+    for (const bad of [null, 5, ['A'], { name: 'A' }]) {
+      expect(() => encodeTpf1(stationMeta({ sector: bad }), [ok])).toThrow(/sector/);
+    }
+  });
+
+  it('rechaza sector ausente o no texto al decodificar', () => {
+    expect(() => decodeTpf1(frameRaw('TPF1', stationHeader(undefined), new Uint8Array(0)))).toThrow(
+      /sector/,
+    );
+    for (const bad of [null, 5, ['A']]) {
+      expect(() => decodeTpf1(frameRaw('TPF1', stationHeader(bad), new Uint8Array(0)))).toThrow(
+        /sector/,
+      );
+    }
+  });
+
+  it('el golden station sigue decodificando igual (sector no vacío)', () => {
+    const station = decodeTpf1(goldenStation);
+    expect(station.header.sector).toBe(golden.station.sector);
+    expect(station.header.longitudinal_step).toBe(golden.station.longitudinal_step);
+    expect(station.items).toEqual(itemsOf(golden.station));
+    const section = decodeTpf1(goldenSection);
+    expect(section.header.kind).toBe('section');
+    expect(section.items).toEqual(itemsOf(golden.section));
+  });
+});
+
 describe('tipo MIME del Blob (C6)', () => {
   it('encodeTpf1 devuelve application/vnd.conciliacion.tpf1 en lote section y station', () => {
     expect(encodeTpf1(metaOf(golden.section), itemsOf(golden.section)).type).toBe(

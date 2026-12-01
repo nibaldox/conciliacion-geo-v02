@@ -6,6 +6,9 @@
  *
  * Espejo de `api/topo_local_contract.py` (`encode_tpf1`, `parse_tpf1`,
  * `encode_tpg1`): los golden de `tests/fixtures/topo_local/` se reproducen byte a byte.
+ * Las reglas semánticas de C3 son las de `validate_batch`. En lotes `station`,
+ * `sector` es texto obligatorio que puede ser `""` (sección sin sector) y
+ * `longitudinal_step` es finito y positivo. En lotes `section` no aparece ninguno de los dos.
  *
  * Formato (little-endian):
  *   0   4 B  "TPF1" | "TPG1"
@@ -122,8 +125,9 @@ function checkBatchMeta(meta: Tpf1BatchMeta): void {
     throw new Error('TPF1: cutter_version must be a non-empty string');
   }
   if (meta.kind === 'station') {
-    if (typeof meta.sector !== 'string' || meta.sector === '') {
-      throw new Error('TPF1: station batch requires a non-empty sector');
+    // Texto obligatorio; `""` es válido (sección sin sector), igual que `validate_batch`.
+    if (typeof meta.sector !== 'string') {
+      throw new Error('TPF1: station batch requires a sector (text, may be empty)');
     }
     if (!Number.isFinite(meta.longitudinal_step) || meta.longitudinal_step <= 0) {
       throw new Error('TPF1: station batch requires a finite positive longitudinal_step');
@@ -321,8 +325,9 @@ export function decodeTpf1(input: ArrayBuffer | Uint8Array): DecodedTpf1 {
     throw new Error('TPF1: cutter_version must be a non-empty string');
   }
   if (kind === 'station') {
-    if (typeof header.sector !== 'string' || header.sector === '') {
-      throw new Error('TPF1: station batch requires a non-empty sector');
+    // Mismo criterio que en `checkBatchMeta`: texto obligatorio, `""` permitido.
+    if (typeof header.sector !== 'string') {
+      throw new Error('TPF1: station batch requires a sector (text, may be empty)');
     }
     if (
       typeof header.longitudinal_step !== 'number' ||
