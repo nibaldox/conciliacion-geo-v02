@@ -1,0 +1,140 @@
+"""Upload of local profiles and plan grid (F3.4, contracts C3, C6, C8, C13).
+
+* ``PUT /topo/local/profiles``: ``TPF1`` batch of raw stage-A nodes. Only
+  ``kind='section'`` batches are accepted until F4.10a (``station`` → 422).
+  Keys are authorised against EVERY configured section of the session (not
+  against the pending ones, which would break idempotent retries); a key
+  outside that set is rejected on its own (``unknown_section_key``) and the
+  rest of the batch is stored.
+* ``PUT /topo/local/plan-grid``: ``TPG1`` grid. Its ``grid_key`` must be the one
+  ``/topo/local/status`` computes now (the server is the only source of truth).
+
+The body is read as a stream against ``DEFAULTS.max_profile_body_mb``, read on
+EVERY request: ``api.main`` exempts ``/api/v1/topo/local/`` from its global
+``body_size_middleware`` (it freezes ``max_upload_mb`` at import time and
+answers 413 with a text ``detail``).
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, List
+
+from fastapi import APIRouter, HTTPException, Request
+
+import api.database as db
+from api._async_db import run_db
+from api.topo_local_contract import (
+    CUTTER_VERSION,
+    PlanGrid,
+    TopoLocalError,
+    TpfItem,
+    check_batch_identity,
+    parse_tpf1,
+    parse_tpg1,
+    plan_grid_key,
+)
+from api.topo_local_service import configured_section_wires, expected_plan_grid, require_topo_local
+from core.config import DEFAULTS
+
+router = APIRouter(prefix="/topo/local", tags=["topo-local"])
+logger = logging.getLogger(__name__)
+
+_UNKNOWN_KEY = "unknown_section_key"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _http(exc: TopoLocalError) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+def _limit_bytes() -> int:
+    """Body limit of this request (``max_profile_body_mb`` is read every time)."""
+    return int(DEFAULTS.max_profile_body_mb * 1024 * 1024)
+
+
+async def _read_body(request: Request, limit: int) -> bytes:
+    """Read the body in chunks and fail with 413 before holding more than ``limit``."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > limit:
+        raise TopoLocalError("profile_body_too_large", max_bytes=limit)
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > limit:  # check BEFORE growing the buffer
+            raise TopoLocalError("profile_body_too_large", max_bytes=limit)
+        buf += chunk
+    return bytes(buf)
+
+
+def _store_profiles_sync(session_id: str, batch) -> Dict[str, Any]:
+    record = require_topo_local(session_id)
+    check_batch_identity(batch, topo_sha256=record["sha256"], cutter_version=CUTTER_VERSION)
+    names: Dict[str, str] = {}
+    for wire in configured_section_wires(db.get_sections(session_id)):
+        names.setdefault(wire["section_key"], wire["name"])
+    accepted: List[TpfItem] = []
+    rejected: List[Dict[str, str]] = []
+    for item in batch.items:
+        if item.section_key in names:
+            accepted.append(item)
+        else:
+            rejected.append({"section_key": item.section_key, "reason": _UNKNOWN_KEY})
+    stored = db.save_topo_profiles(
+        session_id, record["sha256"], "section", accepted, CUTTER_VERSION, section_names=names
+    )
+    return {"stored": stored, "rejected": rejected}
+
+
+def _store_plan_grid_sync(session_id: str, grid: PlanGrid) -> Dict[str, bool]:
+    record = require_topo_local(session_id)
+    sha256 = record["sha256"]
+    if grid.topo_sha256 != sha256:
+        raise TopoLocalError("topo_fingerprint_mismatch")
+    # Same derivation as GET /topo/local/status (shared service, no stored blob read).
+    spec = expected_plan_grid(sha256, db.get_sections(session_id))
+    if spec is None:
+        raise TopoLocalError("plan_grid_spec_mismatch", reason="the session has no sections")
+    if grid.grid_key != spec["grid_key"] or (grid.nx, grid.ny) != (spec["nx"], spec["ny"]):
+        raise TopoLocalError("plan_grid_spec_mismatch", expected=spec["grid_key"])
+    # The key hashes the geometry: the header must reproduce it, not just quote it.
+    if plan_grid_key(sha256, grid.x0, grid.y0, grid.cell_m, grid.nx, grid.ny) != spec["grid_key"]:
+        raise TopoLocalError("plan_grid_spec_mismatch", expected=spec["grid_key"])
+    # Persist the server's own values (the client's may differ below the key's 1e-6 resolution).
+    grid.x0, grid.y0, grid.cell_m = spec["x0"], spec["y0"], spec["cell_m"]
+    db.save_plan_grid(session_id, grid)
+    return {"stored": True}
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+
+@router.put("/profiles")
+async def put_topo_profiles(request: Request) -> Dict[str, Any]:
+    """Store a ``TPF1`` batch of section nodes (idempotent, partial rejection)."""
+    limit = _limit_bytes()
+    try:
+        body = await _read_body(request, limit)
+        batch = parse_tpf1(body, max_body_bytes=limit)
+        if batch.kind != "section":
+            raise TopoLocalError("profile_batch_invalid", reason="only 'section' batches are accepted")
+        return await run_db(_store_profiles_sync, request.state.session_id, batch)
+    except TopoLocalError as exc:
+        raise _http(exc) from None
+
+
+@router.put("/plan-grid")
+async def put_topo_plan_grid(request: Request) -> Dict[str, bool]:
+    """Store the ``TPG1`` plan grid whose ``grid_key`` matches the current spec."""
+    limit = _limit_bytes()
+    try:
+        body = await _read_body(request, limit)
+        grid = parse_tpg1(body, max_body_bytes=limit)
+        return await run_db(_store_plan_grid_sync, request.state.session_id, grid)
+    except TopoLocalError as exc:
+        raise _http(exc) from None

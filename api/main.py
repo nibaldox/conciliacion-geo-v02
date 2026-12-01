@@ -20,7 +20,7 @@ from api.ai_agent_conversations import CONVERSATION_TTL_HOURS
 from api.middleware import install_health_endpoints, install_middleware
 from api.middleware_auth import install_api_key_auth
 from api.middleware_ratelimit import install_rate_limiter
-from api.routers import ai, blast, mapping, meshes, sections, process, export, settings, simulations, session, topo_local
+from api.routers import ai, blast, mapping, meshes, sections, process, export, settings, simulations, session, topo_local, topo_local_upload
 from core.config import DEFAULTS, DEPLOY, STORAGE_MAINTENANCE
 
 logger = logging.getLogger(__name__)
@@ -196,6 +196,7 @@ async def session_middleware(request: Request, call_next):
 # ---------------------------------------------------------------------------
 
 _MAX_UPLOAD_BYTES = DEFAULTS.max_upload_mb * 1024 * 1024
+_TOPO_LOCAL_PREFIX = "/api/v1/topo/local/"
 
 
 @app.middleware("http")
@@ -204,7 +205,12 @@ async def body_size_middleware(request: Request, call_next):
 
     Acts as a defense-in-depth check; FastAPI/Starlette will still enforce
     per-route limits via its own mechanisms.
+
+    ``/api/v1/topo/local/`` is exempt: its routes read ``max_profile_body_mb`` on
+    every request and answer ``profile_body_too_large`` in the C13 format.
     """
+    if request.url.path.startswith(_TOPO_LOCAL_PREFIX):
+        return await call_next(request)
     cl = request.headers.get("content-length")
     if cl and cl.isdigit() and int(cl) > _MAX_UPLOAD_BYTES:
         from fastapi.responses import JSONResponse
@@ -313,6 +319,7 @@ app.include_router(ai.router, prefix="/api/v1")
 app.include_router(simulations.router, prefix="/api/v1")
 app.include_router(session.router, prefix="/api/v1")
 app.include_router(topo_local.router, prefix="/api/v1")
+app.include_router(topo_local_upload.router, prefix="/api/v1")
 
 
 # ---------------------------------------------------------------------------
