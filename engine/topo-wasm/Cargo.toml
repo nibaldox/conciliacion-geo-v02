@@ -1,0 +1,12 @@
+[package]
+name = "topo-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+topo-core = { path = "../topo-core" }
+wasm-bindgen = "=0.2.130"
