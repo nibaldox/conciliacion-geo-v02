@@ -1,10 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useUploadMesh, useDeleteMesh, useMeshInfo, useInspectDxf, useConfirmDxf, useCancelDxf } from '../../api/hooks';
-import { useSession } from '../../stores/session';
+import { useQueryClient } from '@tanstack/react-query';
+import { invalidateSectionDependents, useUploadMesh, useDeleteMesh, useMeshInfo, useInspectDxf, useConfirmDxf, useCancelDxf } from '../../api/hooks';
+import { DEMO_MESH_IDS, useSession } from '../../stores/session';
+import { useLocalTopo } from '../../stores/localTopo';
+import { getLocalTopoController } from '../../localTopo/controller';
+import { isLocalMeshId } from '../../localTopo/contract';
+import { getTopoMode } from '../../localTopo/mode';
+import { decideTopoRoute, needsManualUploadConfirmation } from '../../localTopo/routing';
 import { TryDemoButton } from '../demo/TryDemoButton';
 import { ErrorBanner } from '../ui/ErrorBanner';
 import type { DxfImportReport, DxfInspectResponse, MeshType } from '../../api/types';
+import type { Progress } from '../../engine/contract';
 import { DxfImportDialog, DxfImportSummary } from './DxfImportDialog';
 import { IconMesh } from '../ui/Icons';
 import { Spinner } from '../ui/Spinner';
@@ -12,6 +19,34 @@ import { Spinner } from '../ui/Spinner';
 /** Accepted file extensions */
 const ACCEPTED_EXTENSIONS = ['.stl', '.obj', '.ply', '.dxf'];
 const ACCEPTED_MIME = '.stl,.obj,.ply,.dxf';
+
+type Translate = (key: string, options?: Record<string, unknown>) => string;
+
+/** Texto `localTopo.progress.*` de la fase vigente del motor (sin dato aún: lectura). */
+function localProgressText(t: Translate, progress: Progress | null): string {
+  switch (progress?.phase) {
+    case 'cut':
+      return t('localTopo.progress.cutting', { done: progress.done, total: progress.total });
+    case 'grid':
+      return t('localTopo.progress.plan_grid');
+    case 'hash':
+      return t('localTopo.progress.hashing');
+    case 'parse':
+    case 'decimate':
+    case 'contours':
+      return t('localTopo.progress.parsing');
+    default:
+      return t('localTopo.progress.reading');
+  }
+}
+
+/** Claves `localTopo.error.*` de los errores del motor local; el resto usa el texto genérico. */
+const LOCAL_ERROR_KEYS: Readonly<Record<string, string>> = {
+  unsupported_format: 'localTopo.error.unsupported_format',
+  invalid_stl: 'localTopo.error.invalid_stl',
+  out_of_memory: 'localTopo.error.out_of_memory',
+  engine_unavailable: 'localTopo.error.engine_unavailable',
+};
 
 interface DropZoneProps {
   type: MeshType;
@@ -29,6 +64,17 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
   const [dxfReport, setDxfReport] = useState<DxfInspectResponse | null>(null);
   const [dxfImportResult, setDxfImportResult] = useState<DxfImportReport | null>(null);
   const [dxfError, setDxfError] = useState<string | null>(null);
+  // Topografía local (F5.2): archivo en proceso, oferta de subida manual y su confirmación.
+  const [localFile, setLocalFile] = useState<File | null>(null);
+  const [manualOffer, setManualOffer] = useState<File | null>(null);
+  const [manualConfirm, setManualConfirm] = useState<File | null>(null);
+  // `topo_server_mesh_exists` sin id conocido: archivo a la espera de confirmar el reemplazo.
+  const [replaceOffer, setReplaceOffer] = useState<File | null>(null);
+  const localRunRef = useRef(0);
+  const localProgress = useLocalTopo((s) => s.progress);
+  const uploadToServer = useLocalTopo((s) => s.uploadToServer);
+  const setUploadToServer = useLocalTopo((s) => s.setUploadToServer);
+  const switchId = useId();
   const inspectDxf = useInspectDxf();
   const confirmDxf = useConfirmDxf();
   const cancelDxf = useCancelDxf();
@@ -38,6 +84,7 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
   const upload = useUploadMesh();
   const removeMesh = useDeleteMesh();
   const { data: meshInfo } = useMeshInfo(meshId);
+  const queryClient = useQueryClient();
   const { t } = useTranslation();
 
   const label = type === 'design' ? t('step1.design') : t('step1.topo');
@@ -71,14 +118,25 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
     return getApiError(error);
   }, [t, getApiError]);
 
-  const handleFile = useCallback(
+  const discardStagedDxf = useCallback(() => {
+    setDxfError(null);
+    setDxfReport(null);
+    if (stagedDxfRef.current) {
+      cancelDxfMutation(stagedDxfRef.current);
+      stagedDxfRef.current = null;
+    }
+  }, [cancelDxfMutation]);
+
+  /** Tras una subida manual al servidor, el registro y el Worker locales ya no valen (M-07.5). */
+  const releaseLocalTopo = useCallback(() => {
+    if (type === 'topo' && getTopoMode() === 'local') void getLocalTopoController().clear();
+  }, [type]);
+
+  /** Camino heredado: el servidor valida y procesa el archivo (DXF por inspección previa). */
+  const sendToServer = useCallback(
     (file: File) => {
       const ext = '.' + file.name.split('.').pop()?.toLowerCase();
       const requestId = ++dxfRequestRef.current;
-      if (!ACCEPTED_EXTENSIONS.includes(ext)) {
-        setUploadError(t('step1.unsupported_format', { formats: ACCEPTED_EXTENSIONS.join(', ') }));
-        return;
-      }
       if (ext === '.dxf') {
         setUploadError(null);
         setDxfError(null);
@@ -98,20 +156,17 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
         });
         return;
       }
-      setDxfError(null);
-      setDxfReport(null);
+      discardStagedDxf();
       setUploadError(null);
-      if (stagedDxfRef.current) {
-        cancelDxfMutation(stagedDxfRef.current);
-        stagedDxfRef.current = null;
-      }
       upload.mutate(
         { file, type },
         {
           onSuccess: (res) => {
             setUploadError(null);
             setDxfImportResult(null);
+            // Primero el id del servidor y luego se libera la topografía local (sin `topoMeshId = null` intermedio).
             onSetMeshId(res.mesh_id);
+            releaseLocalTopo();
           },
           onError: (err) => {
             console.error('Upload failed:', err);
@@ -120,8 +175,104 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
         },
       );
     },
-    [upload, type, onSetMeshId, t, inspectDxf, cancelDxfMutation, getApiError, getUploadError],
+    [upload, type, onSetMeshId, inspectDxf, cancelDxfMutation, getApiError, getUploadError, discardStagedDxf, releaseLocalTopo],
   );
+
+  /** Topografía STL en modo local: motor del navegador con progreso; los errores quedan en el store. */
+  const processLocally = useCallback(
+    async (file: File, confirmedReplace = false) => {
+      const runId = ++localRunRef.current;
+      dxfRequestRef.current += 1;
+      discardStagedDxf();
+      setUploadError(null);
+      setLocalFile(file);
+      let failure: string | null = null;
+      let offer = false;
+      let askReplace = false;
+      // El id de demostración no es una malla del servidor: nunca se pide reemplazarlo.
+      const knownServerMesh = meshId !== null && !isLocalMeshId(meshId) && meshId !== DEMO_MESH_IDS.topo;
+      const replaceServerMesh = knownServerMesh || confirmedReplace;
+      try {
+        // Se decide con el resultado de ESTA corrida: el store puede ser ya de otra topografía.
+        const result = await getLocalTopoController().loadFile(file, { replaceServerMesh });
+        if (result.status === 'ready') {
+          // Como `useUploadMesh`/`LocalTopoGate`: la topografía cambió, lo derivado queda obsoleto.
+          invalidateSectionDependents(queryClient, { force: true });
+          void queryClient.invalidateQueries({ queryKey: ['meshes'] });
+          void queryClient.invalidateQueries({ queryKey: ['recent-sessions'] });
+        } else if (result.status === 'error') {
+          if (result.error.code === 'topo_server_mesh_exists' && !replaceServerMesh) askReplace = true;
+          else if (result.error.code === 'unsupported_format') offer = true;
+          else failure = t(LOCAL_ERROR_KEYS[result.error.code] ?? 'localTopo.error.generic');
+        }
+        // `aborted` / `superseded`: otra operación es dueña del estado; no se invalida ni se ofrece nada.
+      } catch (error) {
+        console.error('Local topography load failed:', error);
+        failure = t('localTopo.error.generic');
+      }
+      if (runId !== localRunRef.current) return;
+      setLocalFile(null);
+      if (offer) setManualOffer(file);
+      else if (askReplace) setReplaceOffer(file);
+      else if (failure) setUploadError(failure);
+    },
+    [meshId, t, discardStagedDxf, queryClient],
+  );
+
+  const handleFile = useCallback(
+    (file: File) => {
+      const ext = '.' + file.name.split('.').pop()?.toLowerCase();
+      if (!ACCEPTED_EXTENSIONS.includes(ext)) {
+        setUploadError(t('step1.unsupported_format', { formats: ACCEPTED_EXTENSIONS.join(', ') }));
+        return;
+      }
+      localRunRef.current += 1;
+      setLocalFile(null);
+      setManualOffer(null);
+      setManualConfirm(null);
+      setReplaceOffer(null);
+      if (type === 'topo') {
+        const options = { mode: getTopoMode(), uploadToServer: useLocalTopo.getState().uploadToServer };
+        const route = decideTopoRoute(file, options);
+        if (route === 'local') {
+          void processLocally(file);
+          return;
+        }
+        if (route === 'unsupported') {
+          setUploadError(t('step1.unsupported_format', { formats: ACCEPTED_EXTENSIONS.join(', ') }));
+          return;
+        }
+        if (needsManualUploadConfirmation(file, options)) {
+          // Subida manual: el archivo completo sale del equipo solo si el usuario lo confirma.
+          discardStagedDxf();
+          setUploadError(null);
+          setManualConfirm(file);
+          return;
+        }
+      }
+      sendToServer(file);
+    },
+    [type, t, processLocally, sendToServer, discardStagedDxf],
+  );
+
+  const handleManualConfirm = useCallback(() => {
+    if (!manualConfirm) return;
+    const file = manualConfirm;
+    setManualConfirm(null);
+    sendToServer(file);
+  }, [manualConfirm, sendToServer]);
+
+  const handleReplaceConfirm = useCallback(() => {
+    if (!replaceOffer) return;
+    const file = replaceOffer;
+    setReplaceOffer(null);
+    void processLocally(file, true);
+  }, [replaceOffer, processLocally]);
+
+  const handleManualOffer = useCallback(() => {
+    setManualConfirm(manualOffer);
+    setManualOffer(null);
+  }, [manualOffer]);
 
   const handleDxfCancel = useCallback(() => {
     dxfRequestRef.current += 1;
@@ -141,18 +292,73 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
         setDxfReport(null);
         setDxfImportResult(result.import_report);
         onSetMeshId(result.mesh_id);
+        releaseLocalTopo();
       },
       onError: (error) => setDxfError(getApiError(error)),
     });
-  }, [dxfReport, confirmDxf, onSetMeshId, getApiError]);
+  }, [dxfReport, confirmDxf, onSetMeshId, getApiError, releaseLocalTopo]);
 
   useEffect(() => () => {
     dxfRequestRef.current += 1;
+    localRunRef.current += 1;
     if (stagedDxfRef.current) cancelDxfMutation(stagedDxfRef.current);
   }, [cancelDxfMutation]);
 
   const dxfDialog = dxfReport ? <DxfImportDialog report={dxfReport} type={type} busy={confirmDxf.isPending} error={dxfError} onConfirm={handleDxfConfirm} onCancel={handleDxfCancel} /> : null;
+  const topoMode = type === 'topo' ? getTopoMode() : 'server';
+  const busy = upload.isPending || localFile !== null;
+  const busyName = upload.isPending ? upload.variables?.file.name : localFile?.name;
+  const busyMessage = upload.isPending ? t('step1.uploading', { label }) : localProgressText(t, localProgress);
+  const topoNotices = <>
+    {manualOffer && (
+      <div role="alert" className="mb-2 rounded-lg border border-[var(--status-warn-border)] bg-surface px-3 py-2 text-xs">
+        <p className="text-text-primary">{t('localTopo.error.unsupported_format')}</p>
+        <button type="button" onClick={handleManualOffer} className="mt-2 rounded-md border border-border px-3 py-1 font-medium text-text-primary hover:bg-surface-muted">
+          {t('localTopo.error.upload_action')}
+        </button>
+      </div>
+    )}
+    {replaceOffer && (
+      <div role="alert" className="mb-2 rounded-lg border border-[var(--status-warn-border)] bg-surface px-3 py-2 text-xs">
+        <p className="text-text-primary">
+          {t('aiChat.upload.replace_warning', { role: t('aiChat.upload.type_topo'), filename: replaceOffer.name })}
+        </p>
+        <div className="mt-2 flex gap-2">
+          <button type="button" onClick={handleReplaceConfirm} className="rounded-md bg-accent px-3 py-1 font-medium text-accent-fg">{t('aiChat.upload.replace_confirm')}</button>
+          <button type="button" onClick={() => setReplaceOffer(null)} className="rounded-md border border-border px-3 py-1 text-text-secondary hover:bg-surface-muted">{t('aiChat.upload.replace_cancel')}</button>
+        </div>
+      </div>
+    )}
+    {manualConfirm && (
+      <div role="group" aria-label={t('localTopo.upload.confirm')} className="mb-2 rounded-lg border border-[var(--status-warn-border)] bg-surface px-3 py-2 text-xs">
+        <p className="text-text-primary">{t('localTopo.upload.confirm')}</p>
+        <p className="mt-1 truncate font-mono text-text-muted" title={manualConfirm.name}>{manualConfirm.name}</p>
+        <div className="mt-2 flex gap-2">
+          <button type="button" onClick={handleManualConfirm} className="rounded-md bg-accent px-3 py-1 font-medium text-accent-fg">{t('common.confirm')}</button>
+          <button type="button" onClick={() => setManualConfirm(null)} className="rounded-md border border-border px-3 py-1 text-text-secondary hover:bg-surface-muted">{t('common.cancel')}</button>
+        </div>
+      </div>
+    )}
+  </>;
+  const serverSwitch = type === 'topo' && topoMode === 'local' ? (
+    <label className="mt-2 flex cursor-pointer items-start gap-2 text-xs text-text-secondary">
+      <input
+        type="checkbox"
+        role="switch"
+        checked={uploadToServer}
+        aria-labelledby={`${switchId}-title`}
+        aria-describedby={`${switchId}-hint`}
+        onChange={(event) => setUploadToServer(event.target.checked)}
+        className="mt-0.5 shrink-0"
+      />
+      <span className="min-w-0">
+        <span id={`${switchId}-title`} className="block font-medium text-text-primary">{t('localTopo.upload.title')}</span>
+        <span id={`${switchId}-hint`} className="block text-text-muted">{t('localTopo.upload.hint')}</span>
+      </span>
+    </label>
+  ) : null;
   const dxfStatus = <>
+    {topoNotices}
     {inspectDxf.isPending && <div role="status" className="mb-2 flex items-center gap-2 text-sm text-text-secondary"><Spinner size="sm" />{t('step1.dxf.inspecting')}</div>}
     {dxfError && !dxfReport && <ErrorBanner message={dxfError} onDismiss={() => setDxfError(null)} autoDismissMs={10000} />}
   </>;
@@ -188,10 +394,10 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
       <><div data-slot="mesh-upload-zone" data-compact="true" className="min-w-0">
         <ErrorBanner message={uploadError} onDismiss={() => setUploadError(null)} autoDismissMs={6000} />
         {dxfStatus}
-        {upload.isPending ? (
+        {busy ? (
           <div role="status" className="flex items-center gap-3 rounded-lg border border-border bg-surface px-3 py-2">
             <Spinner size="sm" />
-            <div className="min-w-0"><p className="text-sm font-medium">{t('step1.uploading', { label })}</p><p className="truncate text-xs text-text-muted" title={upload.variables?.file.name}>{upload.variables?.file.name}</p></div>
+            <div className="min-w-0"><p className="text-sm font-medium">{busyMessage}</p><p className="truncate text-xs text-text-muted" title={busyName}>{busyName}</p></div>
           </div>
         ) : meshId && meshInfo ? (
           <div className="rounded-lg border border-border bg-surface px-3 py-2">
@@ -220,12 +426,13 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
           </button>
         )}
         <input ref={fileInputRef} type="file" accept={ACCEPTED_MIME} className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) handleFile(file); event.target.value = ''; }} />
+        {serverSwitch}
       </div>{dxfDialog}</>
     );
   }
 
   // ── Upload in progress ──
-  if (upload.isPending) {
+  if (busy) {
     return (
       <><div
         data-slot="mesh-upload-zone"
@@ -234,9 +441,9 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
       >
         {dxfStatus}
         <Spinner size="md" />
-        <p className="text-sm font-medium text-text-primary">{t('step1.uploading', { label })}</p>
+        <p className="text-sm font-medium text-text-primary">{busyMessage}</p>
         <p className="max-w-full truncate font-mono text-xs text-text-muted">
-          {upload.variables?.file.name ?? ''}
+          {busyName ?? ''}
         </p>
         <div className="h-1 w-full max-w-[200px] overflow-hidden rounded-full bg-surface-muted">
           <div className="h-full w-2/3 animate-pulse rounded-full bg-accent" />
@@ -306,6 +513,7 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
             e.target.value = '';
           }}
         />
+        {serverSwitch}
       </div>{dxfDialog}</>
     );
   }
@@ -351,6 +559,7 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
         }}
       />
       </div>
+      {serverSwitch}
     </div>{dxfDialog}</>
   );
 }
