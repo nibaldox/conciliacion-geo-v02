@@ -56,6 +56,8 @@ from core.design_achievement import (
     build_sector_achievement_summary,
 )
 from core.report_data import ReportFilters, filter_comparisons as _filter_report_comparisons
+from core.section_cutter import section_line_from_dict
+from api.topo_source import TopoProfilesMissing, TopoSource, resolve_topo_source
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +103,22 @@ def _load_mesh_from_db(session_id: str, mesh_type: str) -> trimesh.Trimesh:
         raise HTTPException(400, f"Error loading {mesh_type} mesh: {exc}")
 
 
+def _load_topo_source(session_id: str) -> TopoSource:
+    """Topography source of the session: server mesh, or stored local profiles.
+
+    The mesh path keeps calling ``_load_mesh_from_db`` and
+    ``cut_mesh_with_section_diagnostics`` by name of THIS module (looked up at
+    each call) so tests that monkeypatch them keep working. Only the
+    "topo mesh not uploaded" 400 of a session with a local registration falls
+    back to the stored profiles.
+    """
+    return resolve_topo_source(
+        session_id,
+        lambda: _load_mesh_from_db(session_id, "topo"),
+        cutter="api.routers.process:cut_mesh_with_section_diagnostics",
+    )
+
+
 def _extraction_to_dict(er: ExtractionResult) -> dict:
     """Convert an ExtractionResult to a JSON-serialisable dict."""
     return {
@@ -134,15 +152,7 @@ def _extraction_to_dict(er: ExtractionResult) -> dict:
 
 def _section_from_dict(d: dict) -> SectionLine:
     """Reconstruct a SectionLine from a database dict."""
-    return SectionLine(
-        name=d["name"],
-        origin=np.array(d["origin"]),
-        azimuth=float(d["azimuth"]),
-        length=float(d.get("length", 200)),
-        sector=d.get("sector", ""),
-        length_up=d.get("length_up"),
-        length_down=d.get("length_down"),
-    )
+    return section_line_from_dict(d)
 
 
 def _bench_to_dict(b: BenchParams) -> dict:
@@ -403,10 +413,10 @@ def _execute_pipeline_sync(
     run per-section work in a ``ThreadPoolExecutor``, persist extractions,
     and return a result dict ready for JSON encoding.
     """
-    # Load both meshes (will raise 400 if missing)
+    # Load the design mesh and the topography source (raise 400 if missing)
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
-        mesh_topo = _load_mesh_from_db(session_id, "topo")
+        topo_source = _load_topo_source(session_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -436,6 +446,10 @@ def _execute_pipeline_sync(
     # Reconstruct SectionLine objects
     sections = [_section_from_dict(s) for s in sections_raw]
 
+    # Missing local profiles -> 409 BEFORE opening the pool or touching the
+    # status (run_process then leaves the session at ``idle``).
+    topo_source.require_sections(sections)
+
     # Mark processing started
     db.update_process_status(session_id, "processing", 0, len(sections))
 
@@ -449,7 +463,7 @@ def _execute_pipeline_sync(
         idx, sec = args
         try:
             design_cut = cut_mesh_with_section_diagnostics(mesh_design, sec)
-            topo_cut = cut_mesh_with_section_diagnostics(mesh_topo, sec)
+            topo_cut = topo_source.cut(sec)
             pd_prof = design_cut.profile
             pt_prof = topo_cut.profile
             if pd_prof is not None:
@@ -707,14 +721,15 @@ def _build_profile_payload_sync(
     # Load meshes and cut profiles
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
-        mesh_topo = _load_mesh_from_db(session_id, "topo")
+        topo_source = _load_topo_source(session_id)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(400, f"Error loading meshes: {exc}")
 
+    topo_source.require_sections([sec])
     design_cut = cut_mesh_with_section_diagnostics(mesh_design, sec)
-    topo_cut = cut_mesh_with_section_diagnostics(mesh_topo, sec)
+    topo_cut = topo_source.cut(sec)
     pd_prof = design_cut.profile
     pt_prof = topo_cut.profile
 
@@ -879,6 +894,22 @@ def _update_reconciled_sync(
     if not topo_extraction:
         raise HTTPException(404, f"No extraction data for section {sec_name}")
 
+    # Resolve the topography source and require its profile BEFORE any write:
+    # a 409 here must leave ``extraction_cache`` and ``results`` untouched. Runs
+    # after the 404 so a session without extraction never reads the mesh. Any
+    # other failure keeps the legacy degraded behaviour (no as-built profile).
+    topo_source: Optional[TopoSource] = None
+    sec: Optional[SectionLine] = None
+    try:
+        sec = _section_from_dict(sections_raw[section_id])
+        topo_source = _load_topo_source(session_id)
+        topo_source.require_sections([sec])
+    except TopoProfilesMissing:
+        raise
+    except Exception as exc:
+        topo_source = None
+        logger.warning("As-built profile unavailable for %s: %s", sec_name, exc)
+
     # Reconstruct benches from cache and apply updates
     benches = [_dict_to_bench(b) for b in topo_extraction.get("benches", [])]
 
@@ -934,11 +965,12 @@ def _update_reconciled_sync(
 
     asbuilt_profile = None
     try:
-        sec = _section_from_dict(sections_raw[section_id])
-        mesh_topo = _load_mesh_from_db(session_id, "topo")
-        topo_cut = cut_mesh_with_section_diagnostics(mesh_topo, sec)
-        if topo_cut.profile is not None:
-            asbuilt_profile = (topo_cut.profile.distances, topo_cut.profile.elevations)
+        if topo_source is not None and sec is not None:
+            topo_cut = topo_source.cut(sec)
+            if topo_cut.profile is not None:
+                asbuilt_profile = (topo_cut.profile.distances, topo_cut.profile.elevations)
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.warning("As-built profile unavailable for %s: %s", sec_name, exc)
 
