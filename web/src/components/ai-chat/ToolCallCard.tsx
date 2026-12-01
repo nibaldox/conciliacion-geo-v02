@@ -1,8 +1,10 @@
 import { useId, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
+import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import {
   downloadExportFile,
+  exportDownloadNoticeKey,
   exportDownloadFromEvent,
   extractExportDownload,
   type ExportDownloadInfo,
@@ -30,6 +32,7 @@ function exportDownloadInfoOf(
 
 function ExportDownloadButton({ message }: { message: ToolCardMessage }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
   const info =
     message.name === 'export_report' && message.status === 'ok'
@@ -39,10 +42,10 @@ function ExportDownloadButton({ message }: { message: ToolCardMessage }) {
   const handleDownload = async () => {
     setBusy(true);
     try {
-      await downloadExportFile(info);
-    } catch {
+      await downloadExportFile(info, { queryClient });
+    } catch (error) {
       useAIChat.setState({
-        notice: { severity: 'error', key: 'aiChat.notice.download_failed' },
+        notice: { severity: 'error', key: exportDownloadNoticeKey(error) },
       });
     } finally {
       setBusy(false);

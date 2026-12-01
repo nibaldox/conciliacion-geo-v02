@@ -11,7 +11,10 @@
  * concern, and only the conversation id is ever persisted.
  */
 import { parseAgentEventLine, type AgentEvent } from './agentChat';
+import type { QueryClient } from '@tanstack/react-query';
 import client, { getSessionId } from './client';
+import { isLocalMeshId } from '../localTopo/contract';
+import { useSession } from '../stores/session';
 
 export type AIModelsStatus = 'ok' | 'unavailable' | 'not_supported' | 'disabled';
 
@@ -359,19 +362,110 @@ export function extractExportDownload(
   return buildExportInfo(format, undefined);
 }
 
+/** Aviso genérico de una descarga fallida (`ToolCallCard`). */
+const DOWNLOAD_FAILED_NOTICE_KEY = 'aiChat.notice.download_failed';
+
+/**
+ * Códigos de sincronización de la topografía local con texto propio en
+ * `localTopo.sync.error.<code>` (es.json). Otros códigos usan el aviso genérico.
+ */
+const TOPO_SYNC_ERROR_CODES: readonly string[] = [
+  'topo_fingerprint_mismatch',
+  'cutter_version_mismatch',
+  'profile_body_too_large',
+  'profile_batch_invalid',
+  'topo_local_not_registered',
+  'profile_rejected',
+  'plan_grid_spec_mismatch',
+  'plan_grid_invalid',
+];
+
+/**
+ * Clave i18n que explica un código de error de exportación con topografía
+ * local: `localTopo.process.blocked` para `topo_profiles_missing`,
+ * `localTopo.sync.error.<code>` para los códigos de sincronización y `null`
+ * para cualquier otro (el llamador usa su aviso genérico).
+ */
+export function topoExportErrorKey(code: unknown): string | null {
+  if (code === 'topo_profiles_missing') return 'localTopo.process.blocked';
+  if (typeof code === 'string' && TOPO_SYNC_ERROR_CODES.includes(code)) {
+    return `localTopo.sync.error.${code}`;
+  }
+  return null;
+}
+
+/** Fallo de una descarga de exportación; `code` es el código C13/de sincronización si lo hay. */
+export class ExportDownloadError extends Error {
+  readonly code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'ExportDownloadError';
+    this.code = code;
+  }
+}
+
+/** Aviso del chat para un fallo de `downloadExportFile`. */
+export function exportDownloadNoticeKey(error: unknown): string {
+  const code = error instanceof ExportDownloadError ? error.code : undefined;
+  return topoExportErrorKey(code) ?? DOWNLOAD_FAILED_NOTICE_KEY;
+}
+
+export interface DownloadExportOptions extends StreamCallOptions {
+  /** Cliente de la aplicación (`useQueryClient()`); obligatorio con topografía local. */
+  queryClient?: QueryClient;
+}
+
+/** `detail.code` de un cuerpo de error JSON del servidor, o `undefined`. */
+async function serverErrorCode(response: Response): Promise<string | undefined> {
+  try {
+    const body = (await response.json()) as { detail?: { code?: unknown } } | null;
+    const code = body?.detail?.code;
+    return typeof code === 'string' ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Topografía local: sube perfiles y grilla de planta antes de exportar, con la
+ * misma regla que `useExportMutation`. Perfiles en `error` o grilla con
+ * `topo_fingerprint_mismatch` bloquean la descarga.
+ */
+async function syncLocalTopoForExport(queryClient: QueryClient | undefined): Promise<void> {
+  if (!queryClient) throw new Error('export_download_missing_query_client');
+  // Import dinámico: `sync` arrastra el motor y `api/hooks`; solo se carga con topografía local.
+  const { ensurePlanGrid, ensureProfiles } = await import('../localTopo/sync');
+  const profiles = await ensureProfiles(queryClient);
+  if (profiles.state === 'error') {
+    const code = profiles.error?.code;
+    throw new ExportDownloadError(`export_download_blocked_${code ?? 'profiles'}`, code);
+  }
+  const grid = await ensurePlanGrid(queryClient);
+  if (grid.state === 'error' && grid.error?.code === 'topo_fingerprint_mismatch') {
+    throw new ExportDownloadError('export_download_blocked_topo_fingerprint_mismatch', grid.error.code);
+  }
+}
+
 /**
  * Download one export file with the session headers.
  *
  * Mirrors the app's download/blob mechanism (createObjectURL + temp
  * anchor click) used by the AIReporter markdown download, saving the
  * blob under the server-provided filename and content type.
+ *
+ * With a local topography (`local:<sha>` id in the session store) profiles
+ * and the plan grid are synchronised first; failures throw an
+ * `ExportDownloadError` whose `code` drives the notice.
  */
 export async function downloadExportFile(
   info: ExportDownloadInfo,
-  options: StreamCallOptions = {},
+  options: DownloadExportOptions = {},
 ): Promise<void> {
   if (!info.endpoint.startsWith('/')) {
     throw new Error('export_download_unsafe_endpoint');
+  }
+  if (isLocalMeshId(useSession.getState().topoMeshId)) {
+    await syncLocalTopoForExport(options.queryClient);
   }
   const base = resolveBaseUrl();
   const suffix = info.endpoint.replace(/^\/api\/v1/, '');
@@ -381,7 +475,8 @@ export async function downloadExportFile(
   if (sessionId) headers['X-Session-ID'] = sessionId;
   const response = await fetch(url, { headers, signal: options.signal });
   if (!response.ok) {
-    throw new Error(`export_download_failed_${response.status}`);
+    const code = response.status === 409 ? await serverErrorCode(response) : undefined;
+    throw new ExportDownloadError(`export_download_failed_${response.status}`, code);
   }
   const blob = new Blob([await response.blob()], { type: info.contentType });
   const fileUrl = URL.createObjectURL(blob);

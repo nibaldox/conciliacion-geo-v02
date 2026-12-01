@@ -12,6 +12,8 @@ import {
   type ExportProjectInfo,
   type ExportResult,
 } from '../../api/hooks';
+import { topoExportErrorKey } from '../../api/aiChat';
+import { isLocalMeshId } from '../../localTopo/contract';
 import { DEMO_MESH_IDS, useSession } from '../../stores/session';
 import { Button } from '../ui/Button';
 import { ExportLevelSelector } from './ExportLevelSelector';
@@ -45,6 +47,17 @@ interface ExportFormatRow {
   failed: boolean;
   errorLabel: string;
   onClick: () => void;
+}
+
+/**
+ * Clave i18n del motivo cuando el error decodificado trae
+ * `response.data.detail.code` (409 `topo_profiles_missing` y códigos de
+ * sincronización de la topografía local); `null` → aviso genérico del formato.
+ */
+function exportErrorReasonKey(error: unknown): string | null {
+  const detail = (error as { response?: { data?: { detail?: unknown } } } | null)?.response?.data?.detail;
+  if (!detail || typeof detail !== 'object') return null;
+  return topoExportErrorKey((detail as { code?: unknown }).code);
 }
 
 const PROFILE_FILTERS_STORAGE_KEY = 'profileView.filters';
@@ -237,6 +250,10 @@ export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
     exportDxf.isPending ||
     exportImages.isPending;
 
+  // Solo con topografía local; con ids de servidor el aviso genérico no cambia.
+  const errorLabelFor = (error: unknown, genericKey: string) =>
+    t((isLocalMeshId(topoMeshId) ? exportErrorReasonKey(error) : null) ?? genericKey);
+
   const formats: ExportFormatRow[] = [
     {
       id: 'excel',
@@ -247,7 +264,7 @@ export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
       actionLabel: t('export.excel'),
       pending: exportExcel.isPending,
       failed: exportExcel.isError,
-      errorLabel: t('export.error_excel'),
+      errorLabel: errorLabelFor(exportExcel.error, 'export.error_excel'),
       onClick: () => void runExport(() => exportExcel.mutateAsync(baseParams)),
     },
     {
@@ -257,7 +274,7 @@ export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
       actionLabel: t('export.word'),
       pending: exportWord.isPending,
       failed: exportWord.isError,
-      errorLabel: t('export.error_word'),
+      errorLabel: errorLabelFor(exportWord.error, 'export.error_word'),
       onClick: () => void runExport(() => exportWord.mutateAsync(baseParams)),
     },
     {
@@ -267,7 +284,7 @@ export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
       actionLabel: t('export.pdf'),
       pending: exportPdf.isPending,
       failed: exportPdf.isError,
-      errorLabel: t('export.error_pdf'),
+      errorLabel: errorLabelFor(exportPdf.error, 'export.error_pdf'),
       onClick: () => void runExport(() => exportPdf.mutateAsync(baseParams)),
     },
     {
@@ -277,7 +294,7 @@ export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
       actionLabel: t('export.dxf'),
       pending: exportDxf.isPending,
       failed: exportDxf.isError,
-      errorLabel: t('export.error_dxf'),
+      errorLabel: errorLabelFor(exportDxf.error, 'export.error_dxf'),
       onClick: () => { if (!exportsBlocked) exportDxf.mutate(); },
     },
     {
@@ -287,7 +304,7 @@ export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
       actionLabel: t('export.images'),
       pending: exportImages.isPending,
       failed: exportImages.isError,
-      errorLabel: t('export.error_images'),
+      errorLabel: errorLabelFor(exportImages.error, 'export.error_images'),
       onClick: () => void runExport(() => exportImages.mutateAsync({ filters: exportFilters })),
     },
   ];
