@@ -42,7 +42,7 @@ El archivo no sale del equipo salvo que se active la subida manual (más abajo).
 
 1. En el paso 1, arrastre un STL binario o haga clic en la zona de topografía. El aviso dice «Topografía (se procesa en este equipo)».
 2. El navegador calcula la huella y guarda una copia del archivo en su almacén (OPFS o IndexedDB). Guarda como máximo tres topografías; expulsa la que lleva más tiempo sin usarse y nunca la de la sesión activa.
-3. Registra la huella en el servidor. Si la sesión ya tiene una topografía en el servidor, la app pide confirmación para reemplazarla.
+3. Registra la huella en el servidor. Si el servidor ya tiene una topografía que la zona de carga no conocía, la app pide confirmación para reemplazarla. En el paso 1, si la sesión ya tenía su topografía en el servidor, la reemplaza sin preguntar. En la zona del chat, en cambio, siempre pide confirmación antes de reemplazar una topografía ya cargada.
 4. Cuando hacen falta perfiles (al procesar, al exportar o al abrir el mapa de calor), calcula solo los que faltan y los envía por lotes. Si cambia una sección, se recalcula solo esa.
 5. El tablero muestra «Topografía procesada en este equipo», con la huella corta.
 
@@ -58,9 +58,9 @@ El archivo no sale del equipo salvo que se active la subida manual (más abajo).
 ## Subida manual de la topografía (opcional)
 
 - En el paso 1, bajo la zona de topografía, hay un interruptor: **«Subir la topografía al servidor (opcional)»**. Está apagado por defecto y se recuerda en este navegador (clave `conciliacion.uploadTopoToServer` en `localStorage`).
-- Con el interruptor encendido, el archivo completo se envía al servidor, como antes. Antes de enviarlo, la app pide confirmación: «¿Enviar la topografía completa al servidor?».
+- Con el interruptor encendido, el archivo completo se envía al servidor, como antes, sin pedir confirmación.
 - La subida reemplaza el registro local. Se borran los perfiles, la grilla, el mapa de calor y los resultados de la sesión, igual que con cualquier reemplazo de malla.
-- Los formatos que el navegador no procesa van por la subida manual. Son OBJ, PLY y DXF, con confirmación, y el STL ASCII, que la app ofrece subir al servidor cuando el motor lo rechaza.
+- Con el interruptor apagado (modo local), OBJ, PLY y DXF van a la subida manual y piden confirmación («¿Enviar la topografía completa al servidor?»). El STL ASCII se intenta en el navegador; si el motor lo rechaza, la app ofrece subirlo al servidor y lo sube solo al confirmar. En la zona del chat, la falta de memoria o un navegador incompatible también ofrecen la subida manual con confirmación; en el paso 1 solo muestran el aviso de error.
 
 ## Límites conocidos
 
