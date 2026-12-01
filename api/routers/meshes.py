@@ -34,6 +34,8 @@ import api.dxf_uploads as dxf_uploads
 from api.schemas import DxfImportConfirmation
 from api._async_db import run_db
 from api.byte_cache import mesh_cache
+from api.topo_local_contract import CUTTER_VERSION
+from api.topo_source import StoredTopoSource, TopoProfilesMissing
 from core import (
     HorizontalFaceGeometry,
     SectionLine,
@@ -47,6 +49,7 @@ from core import (
     profile_intersections_at_elevation,
 )
 from core.config import DEFAULTS, DETECTION, HORIZONTAL_DEVIATION
+from core.section_cutter import section_wire
 
 router = APIRouter(prefix="/meshes", tags=["meshes"])
 logger = logging.getLogger(__name__)
@@ -170,6 +173,27 @@ def _profile_data_with_diagnostics(
     section: SectionLine,
 ) -> tuple[tuple[np.ndarray, np.ndarray] | None, tuple[str, ...]]:
     cut = cut_mesh_with_section_diagnostics(mesh, section)
+    profile = cut.profile
+    if profile is None or len(profile.distances) < 2:
+        return None, cut.warnings
+    return (
+        (
+            np.asarray(profile.distances, dtype=float),
+            np.asarray(profile.elevations, dtype=float),
+        ),
+        cut.warnings,
+    )
+
+
+def _stored_profile_data(
+    source: StoredTopoSource,
+    section: SectionLine,
+) -> tuple[tuple[np.ndarray, np.ndarray] | None, tuple[str, ...]]:
+    """Like ``_profile_data_with_diagnostics`` but the topo profile comes from stored nodes."""
+    try:
+        cut = source.cut(section)
+    except ValueError:
+        return None, ("invalid_stored_profile",)
     profile = cut.profile
     if profile is None or len(profile.distances) < 2:
         return None, cut.warnings
@@ -375,7 +399,8 @@ def _horizontal_drape_index(topo_mesh):
     return result
 
 
-def _drape_horizontal_cell(topo_mesh, corners, spatial_index=None):
+def _horizontal_cell_grid(corners):
+    """Subdivide the quad ``corners`` in plan: ``(grid (n, 3) array, triangle index tuples)``."""
     points = np.asarray(corners, dtype=float)
     step = HORIZONTAL_DEVIATION.drape_max_step_m
     cap = HORIZONTAL_DEVIATION.drape_max_subdivisions
@@ -395,6 +420,30 @@ def _drape_horizontal_cell(topo_mesh, corners, spatial_index=None):
             grid.append((1 - v) * ((1 - u) * points[0] + u * points[1])
                         + v * ((1 - u) * points[3] + u * points[2]))
     grid = np.asarray(grid)
+    faces = []
+    for j in range(ny):
+        for i in range(nx):
+            a = j * (nx + 1) + i
+            b = a + 1
+            d = a + nx + 1
+            c = d + 1
+            faces.extend(((a, b, c), (a, c, d)))
+    return grid, faces
+
+
+def _client_horizontal_cell(corners):
+    """Patch of one cell for ``drape_source="client"``: plan grid with ``z = 0`` as a marker.
+
+    The browser replaces ``z`` by the height of its own topography plus
+    ``drape_lift_m`` (C9); the server neither decimates nor drapes.
+    """
+    grid, faces = _horizontal_cell_grid(corners)
+    grid[:, 2] = 0.0
+    return grid.tolist(), faces
+
+
+def _drape_horizontal_cell(topo_mesh, corners, spatial_index=None):
+    grid, faces = _horizontal_cell_grid(corners)
     trees = spatial_index if spatial_index is not None else _horizontal_drape_index(topo_mesh)
     heights = np.full(len(grid), np.nan)
     candidates_by_point = [[] for _ in grid]
@@ -420,14 +469,6 @@ def _drape_horizontal_cell(topo_mesh, corners, spatial_index=None):
             heights[index] = np.max(z[inside])
     covered = np.isfinite(heights)
     grid[covered, 2] = heights[covered] + HORIZONTAL_DEVIATION.drape_lift_m
-    faces = []
-    for j in range(ny):
-        for i in range(nx):
-            a = j * (nx + 1) + i
-            b = a + 1
-            d = a + nx + 1
-            c = d + 1
-            faces.extend(((a, b, c), (a, c, d)))
     return grid.tolist(), faces, int(np.count_nonzero(~covered))
 
 
@@ -556,7 +597,15 @@ def _build_horizontal_deviation_payload(
     longitudinal_step: float,
     vertical_step: float,
     detection_options: dict,
+    *,
+    topo_source: Optional[StoredTopoSource] = None,
 ) -> dict:
+    """Heatmap payload. ``topo_source`` (local topography, F4.10b) replaces the topo mesh.
+
+    With a ``topo_source`` the topo profiles are the stored stage-A nodes of every station
+    (any ``kind``), the patch is not draped on the server (``drape_source="client"``, z = 0)
+    and ``topo_id`` is only a label. Without it the legacy behaviour is unchanged.
+    """
     pairs = list(iter_heatmap_stations(sections, sector, longitudinal_step))
 
     section_refs: list[SectionLine] = []
@@ -569,7 +618,11 @@ def _build_horizontal_deviation_payload(
                     section_ref_indices.add(index)
     if not section_refs:
         raise ValueError("no_compatible_section_pairs: no same-sector section pair has coherent spacing and direction")
-    topo_mesh = _crop_mesh_to_sections(db.get_trimesh_by_id(topo_id), section_refs)
+    topo_mesh = None
+    if topo_source is None:
+        topo_mesh = _crop_mesh_to_sections(db.get_trimesh_by_id(topo_id), section_refs)
+    else:
+        _require_station_profiles(topo_source, pairs)
     design_mesh = _crop_mesh_to_sections(db.get_trimesh_by_id(design_mesh_id), section_refs)
 
     warnings: list[str] = []
@@ -609,9 +662,12 @@ def _build_horizontal_deviation_payload(
             design_profile, design_profile_warnings = _profile_data_with_diagnostics(
                 design_mesh, section
             )
-            topo_profile, topo_profile_warnings = _profile_data_with_diagnostics(
-                topo_mesh, section
-            )
+            if topo_source is None:
+                topo_profile, topo_profile_warnings = _profile_data_with_diagnostics(
+                    topo_mesh, section
+                )
+            else:
+                topo_profile, topo_profile_warnings = _stored_profile_data(topo_source, section)
             station_data[fraction] = {
                 "section": section,
                 "station_m": station_offset + local_station_m,
@@ -789,15 +845,19 @@ def _build_horizontal_deviation_payload(
 
                     if is_measured:
                         base_index = len(vertices["x"])
-                        if drape_index is None:
-                            viewer = _get_decimated_vertices_cached(topo_id, 150000)
-                            drape_mesh = trimesh.Trimesh(
-                                vertices=np.column_stack((viewer["x"], viewer["y"], viewer["z"])),
-                                faces=np.asarray(viewer["faces"], dtype=np.int64).reshape((-1, 3)),
-                                process=False,
-                            )
-                            drape_index = _horizontal_drape_index(drape_mesh)
-                        draped, local_faces, outside = _drape_horizontal_cell(drape_mesh, corner_points, drape_index)
+                        if topo_source is not None:
+                            draped, local_faces = _client_horizontal_cell(corner_points)
+                            outside = 0
+                        else:
+                            if drape_index is None:
+                                viewer = _get_decimated_vertices_cached(topo_id, 150000)
+                                drape_mesh = trimesh.Trimesh(
+                                    vertices=np.column_stack((viewer["x"], viewer["y"], viewer["z"])),
+                                    faces=np.asarray(viewer["faces"], dtype=np.int64).reshape((-1, 3)),
+                                    process=False,
+                                )
+                                drape_index = _horizontal_drape_index(drape_mesh)
+                            draped, local_faces, outside = _drape_horizontal_cell(drape_mesh, corner_points, drape_index)
                         drape_outside_topo_count += outside
                         for point in draped:
                             vertices["x"].append(point[0])
@@ -822,7 +882,7 @@ def _build_horizontal_deviation_payload(
         "vertical_step_min": min(effective_vertical_steps) if effective_vertical_steps else None,
         "vertical_step_max": max(effective_vertical_steps) if effective_vertical_steps else None,
     }
-    return {
+    payload = {
         "vertices": vertices,
         "faces": faces,
         "cell_index_by_face": cell_index_by_face,
@@ -862,6 +922,83 @@ def _build_horizontal_deviation_payload(
         "sector": sector,
         "bench_num": bench_num,
     }
+    if topo_source is not None:
+        payload["drape_source"] = "client"
+        payload["drape_lift_m"] = HORIZONTAL_DEVIATION.drape_lift_m
+        payload["assumptions"][0] = "cross_sections_cut_from_original_design_mesh_and_stored_topo_profiles"
+    return payload
+
+
+def _heatmap_station_lines(pairs: list[HeatmapPair]) -> list[SectionLine]:
+    """Every cut of the compatible pairs, with the ``heatmap_max_cuts`` limit (``OverflowError`` -> 413)."""
+    stations: list[SectionLine] = []
+    for pair in pairs:
+        if pair.warning is not None:
+            continue
+        stations.extend(pair.station_line(fraction) for fraction in pair.fractions)
+        if len(stations) > HORIZONTAL_DEVIATION.heatmap_max_cuts:
+            raise OverflowError(
+                f"Requested grid needs more than {HORIZONTAL_DEVIATION.heatmap_max_cuts} source-mesh section cuts; increase longitudinal_step"
+            )
+    return stations
+
+
+def _require_station_profiles(topo_source: StoredTopoSource, pairs: list[HeatmapPair]) -> None:
+    """Fail before any work with 409 ``topo_profiles_missing`` (``kind="station"``) if a cut is absent.
+
+    Applies the same ``heatmap_max_cuts`` limit as the legacy loop and as
+    ``GET /topo/local/stations`` (413 through ``OverflowError``).
+    """
+    try:
+        topo_source.require_sections(_heatmap_station_lines(pairs))
+    except TopoProfilesMissing as exc:
+        exc.detail["kind"] = "station"
+        raise
+
+
+def _local_profiles_signature(cached_args: tuple) -> str:
+    """Check the required station profiles NOW and sign them for the in-memory cache (W5-01).
+
+    ``_build_horizontal_deviation_local`` is cached in memory under ``local:<sha>``, an identity
+    that survives ``DELETE /topo/local`` + re-registration, a section-edit prune and a profile
+    re-upload. So every request first reads the stored rows of the stations the heatmap needs
+    (one indexed ``IN (...)`` query: only those rows, never the plan grid or the topo blob):
+
+    * a missing row (or one of another ``cutter_version``) is 409 ``topo_profiles_missing`` here,
+      before any cache is consulted, with the same detail as the builder;
+    * otherwise the result is the SHA-256 of ``(section_key, status, warnings, n_nodes, nodes)``
+      sorted by key. Those are exactly the stored fields that reach the payload (``kind`` and
+      ``section_name`` do not, so re-saving identical nodes keeps the cache hit). The signature
+      goes into the in-memory key only; the persisted key stays unchanged.
+
+    Cost is hashing the bytes the query already returned (O(stored nodes), microseconds per
+    station); cheaper than the cuts it protects and, unlike a counter or ``created_at``
+    (never bumped by the upsert), it is correct for in-place corrections.
+    """
+    session_id, topo_sha256, cutter_version, _, sections_payload, sector, _, step, _, _ = cached_args
+    record = db.get_topo_local(session_id)
+    if record is None:
+        raise HTTPException(404, {"code": "topo_local_not_registered"})
+    if record["sha256"] != topo_sha256:
+        raise HTTPException(409, {"code": "topo_fingerprint_mismatch"})
+    pairs = list(iter_heatmap_stations(json.loads(sections_payload), sector, step))
+    stations = _heatmap_station_lines(pairs)
+    wires = {section_wire(line)["section_key"]: line.name for line in stations}
+    rows = db.get_topo_profiles(session_id, topo_sha256, sorted(wires), cutter_version=cutter_version)
+    missing = list(dict.fromkeys(line.name for line in stations if section_wire(line)["section_key"] not in rows))
+    if missing:
+        exc = TopoProfilesMissing(missing)
+        exc.detail["kind"] = "station"
+        raise exc
+    digest = hashlib.sha256()
+    for key in sorted(rows):
+        row = rows[key]
+        digest.update(
+            json.dumps([key, row["status"], row["warnings"], row["n_nodes"]], separators=(",", ":")).encode()
+        )
+        digest.update(np.ascontiguousarray(row["distances"], dtype="<f8").tobytes())
+        digest.update(np.ascontiguousarray(row["elevations"], dtype="<f8").tobytes())
+    return digest.hexdigest()
 
 
 @mesh_cache
@@ -888,6 +1025,47 @@ def _build_horizontal_deviation_cached(
     )
 
 
+@mesh_cache
+def _build_horizontal_deviation_local(
+    session_id: str,
+    topo_sha256: str,
+    cutter_version: str,
+    design_mesh_id: str,
+    sections_payload: str,
+    sector: str,
+    bench_num: int | None,
+    longitudinal_step: float,
+    vertical_step: float,
+    config_payload: str,
+    profiles_signature: str,
+) -> dict:
+    """Heatmap of a session with local topography (F4.10b, C9).
+
+    ``profiles_signature`` (``_local_profiles_signature``) is unused in the body: it exists so
+    the in-memory key changes whenever the stored profiles do (W5-01).
+
+    Separate from ``_build_horizontal_deviation_cached`` (global cache without
+    ``session_id`` and frozen 8-argument signature): the stored profiles belong to a
+    session. The topo profiles come from ``topo_profiles`` (``StoredTopoSource``, any
+    ``kind``) and the patch leaves with ``drape_source="client"``.
+    """
+    source = StoredTopoSource(session_id, cutter_version=cutter_version)
+    if source.topo_sha256 != topo_sha256:
+        raise HTTPException(409, {"code": "topo_fingerprint_mismatch"})
+    config = json.loads(config_payload)
+    return _build_horizontal_deviation_payload(
+        f"local:{topo_sha256}",
+        design_mesh_id,
+        json.loads(sections_payload),
+        sector,
+        bench_num,
+        longitudinal_step,
+        vertical_step,
+        config["detection"],
+        topo_source=source,
+    )
+
+
 def _horizontal_deviation_cached_args(
     session_id: str,
     topo_id: str,
@@ -896,9 +1074,15 @@ def _horizontal_deviation_cached_args(
     bench_num: Optional[int],
     longitudinal_step: float,
     vertical_step: float,
-) -> tuple[str, str, str, str, Optional[int], float, float, str]:
-    """Build the exact ``_build_horizontal_deviation_cached`` arguments from the session state."""
-    mesh_by_id = {row["id"]: row for row in db.get_all_meshes(session_id)}
+) -> tuple:
+    """Build the exact arguments of the heatmap builder from the session state.
+
+    A server topo gives the 8 arguments of ``_build_horizontal_deviation_cached``. A local
+    topo (``topo_id = "local:<sha256>"``) gives the 10 arguments of
+    ``_build_horizontal_deviation_local``: ``(session_id, topo_sha256, cutter_version,
+    design_mesh_id, sections, sector, bench_num, longitudinal_step, vertical_step, config)``.
+    """
+    mesh_by_id = {row["id"]: row for row in db.get_all_meshes_with_local(session_id)}
     topo_info = mesh_by_id.get(topo_id)
     design_info = mesh_by_id.get(design_mesh_id)
     if topo_info is None or design_info is None:
@@ -941,6 +1125,20 @@ def _horizontal_deviation_cached_args(
         "detection": detection_options,
         "horizontal_deviation": vars(HORIZONTAL_DEVIATION),
     }, sort_keys=True, separators=(",", ":"))
+    if topo_info.get("source") == "local":
+        # No ``grid_key``: with drape_source="client" the server does not use the plan grid (C9).
+        return (
+            session_id,
+            topo_id.removeprefix("local:"),
+            CUTTER_VERSION,
+            design_mesh_id,
+            json.dumps(sections, sort_keys=True, separators=(",", ":")),
+            sector,
+            bench_num,
+            float(longitudinal_step),
+            float(vertical_step),
+            config_payload,
+        )
     return (
         topo_id,
         design_mesh_id,
@@ -951,6 +1149,10 @@ def _horizontal_deviation_cached_args(
         float(vertical_step),
         config_payload,
     )
+
+
+def _is_local_heatmap_args(cached_args: tuple) -> bool:
+    return len(cached_args) == 10
 
 
 def _horizontal_deviation_key_from_args(cached_args: tuple) -> str:
@@ -971,7 +1173,7 @@ def horizontal_deviation_cache_key(
     a design or topo mesh is missing, the sector has fewer than two sections,
     the sector is ambiguous, or a stored detection setting is invalid.
     """
-    mesh_id_by_type = {row.get("type"): row["id"] for row in db.get_all_meshes(session_id)}
+    mesh_id_by_type = {row.get("type"): row["id"] for row in db.get_all_meshes_with_local(session_id)}
     topo_id = mesh_id_by_type.get("topo")
     design_mesh_id = mesh_id_by_type.get("design")
     if topo_id is None or design_mesh_id is None:
@@ -1021,6 +1223,25 @@ def horizontal_deviation_section_stations(
 
 
 def _persist_horizontal_deviation(session_id: str, cached_args: tuple, payload: dict) -> None:
+    if _is_local_heatmap_args(cached_args):
+        _, topo_sha256, cutter_version, design_mesh_id, _, sector, bench_num, longitudinal_step, vertical_step, _ = cached_args
+        db.save_horizontal_deviation(
+            session_id,
+            sector,
+            _horizontal_deviation_key_from_args(cached_args),
+            {
+                "topo_id": f"local:{topo_sha256}",
+                "topo_sha256": topo_sha256,
+                "cutter_version": cutter_version,
+                "design_mesh_id": design_mesh_id,
+                "sector": sector,
+                "bench_num": bench_num,
+                "longitudinal_step": longitudinal_step,
+                "vertical_step": vertical_step,
+            },
+            payload,
+        )
+        return
     topo_id, design_mesh_id, _, sector, bench_num, longitudinal_step, vertical_step, _ = cached_args
     db.save_horizontal_deviation(
         session_id,
@@ -1466,7 +1687,17 @@ async def mesh_horizontal_deviation(
         vertical_step,
     )
     try:
-        payload = await run_db(_build_horizontal_deviation_cached, *cached_args)
+        builder = (
+            _build_horizontal_deviation_local
+            if _is_local_heatmap_args(cached_args)
+            else _build_horizontal_deviation_cached
+        )
+        if _is_local_heatmap_args(cached_args):
+            # Before any in-memory cache: 409 when stations are missing, and a key that follows the profiles.
+            signature = await run_db(_local_profiles_signature, cached_args)
+            payload = await run_db(builder, *cached_args, signature)
+        else:
+            payload = await run_db(builder, *cached_args)
     except OverflowError as exc:
         raise HTTPException(413, str(exc))
     except ValueError as exc:
