@@ -68,8 +68,12 @@ export const useLocalTopo = create<LocalTopoStore>((set) => ({
 
 /**
  * `true` si el error deja disponible la subida manual al servidor (STL ASCII
- * u otro formato que el motor local no lee).
+ * u otro formato que el motor local no lee). También en `needs_reload`: un
+ * reemplazo fallido conserva el registro previo y deja el error.
  */
 export function manualUploadAvailable(state: Pick<LocalTopoState, 'status' | 'error'>): boolean {
-  return state.status === 'error' && state.error?.code === 'unsupported_format';
+  return (
+    (state.status === 'error' || state.status === 'needs_reload') &&
+    state.error?.code === 'unsupported_format'
+  );
 }

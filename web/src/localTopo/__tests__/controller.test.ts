@@ -36,12 +36,15 @@ class SpyEngine extends FakeEngine {
   failWith: EngineError | null = null;
   /** Se ejecuta al empezar cada `dispose` (permite cancelar o frenar la liberación). */
   onDispose: ((handle: number) => Promise<void> | void) | null = null;
+  /** Se ejecuta tras abrir cada archivo (permite frenar el final de `loadStl`). */
+  afterLoad: ((name: string) => Promise<void> | void) | null = null;
 
   override async loadStl(file: File, o?: EngineCallOptions): Promise<LoadedTopo> {
     this.log.push(`load:${file.name}`);
     if (this.failWith) throw this.failWith;
     const topo = await super.loadStl(file, o);
     this.log.push(`loaded:${topo.handle}`);
+    await this.afterLoad?.(file.name);
     return topo;
   }
 
@@ -176,6 +179,18 @@ describe('store de la topografía local', () => {
     useLocalTopo.setState({ status: 'error', error: { code: 'unsupported_format', message: 'x' } });
     expect(manualUploadAvailable(useLocalTopo.getState())).toBe(true);
     useLocalTopo.setState({ status: 'error', error: { code: 'out_of_memory', message: 'x' } });
+    expect(manualUploadAvailable(useLocalTopo.getState())).toBe(false);
+  });
+
+  it('W4-03: manualUploadAvailable también en needs_reload con unsupported_format', () => {
+    const unsupported = { code: 'unsupported_format', message: 'x' };
+    useLocalTopo.setState({ status: 'needs_reload', error: unsupported });
+    expect(manualUploadAvailable(useLocalTopo.getState())).toBe(true);
+    useLocalTopo.setState({ status: 'needs_reload', error: { code: 'out_of_memory', message: 'x' } });
+    expect(manualUploadAvailable(useLocalTopo.getState())).toBe(false);
+    useLocalTopo.setState({ status: 'needs_reload', error: null });
+    expect(manualUploadAvailable(useLocalTopo.getState())).toBe(false);
+    useLocalTopo.setState({ status: 'mismatch', error: unsupported });
     expect(manualUploadAvailable(useLocalTopo.getState())).toBe(false);
   });
 });
@@ -423,6 +438,7 @@ describe('restore', () => {
     expect(s.expected).toEqual(expected);
     expect(s.handle).toBeNull();
     expect(log.some((l) => l.startsWith('load:'))).toBe(false);
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
   });
 
   it('bytes del catálogo con otra huella → mismatch, no se adopta y se descarta la entrada', async () => {
@@ -435,7 +451,8 @@ describe('restore', () => {
     const s = useLocalTopo.getState();
     expect(s.status).toBe('mismatch');
     expect(s.handle).toBeNull();
-    expect(useSession.getState().topoMeshId).toBeNull();
+    // El registro del servidor sigue vigente: topoMeshId refleja `expected`, no el motor.
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
     const opened = log.filter((l) => l.startsWith('loaded:')).map((l) => l.split(':')[1]);
     expect(log).toContain(`dispose:${opened[0]}`);
     expect(catalog.files.has(known.sha256)).toBe(false);
@@ -491,7 +508,7 @@ describe('verifyAndAdopt', () => {
     expect(s.handle).toBeNull();
     expect(s.expected?.sha256).toBe(known.sha256);
     expect(s.error?.code).toBe('topo_fingerprint_mismatch');
-    expect(useSession.getState().topoMeshId).toBeNull();
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
     expect(log.some((l) => l.startsWith('save:'))).toBe(false);
     const opened = log.filter((l) => l.startsWith('loaded:')).map((l) => l.split(':')[1]);
     expect(log).toContain(`dispose:${opened[0]}`);
@@ -585,7 +602,7 @@ describe('C3c / W3-02 — estados sin salida', () => {
     expect(s.expected).toEqual(expected);
     expect(s.handle).toBeNull();
     expect(s.error).toBeNull();
-    expect(useSession.getState().topoMeshId).toBeNull();
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
   });
 
   it('(1) cancelar restore con expected → needs_reload conservando expected', async () => {
@@ -603,7 +620,7 @@ describe('C3c / W3-02 — estados sin salida', () => {
     expect(s.status).toBe('needs_reload');
     expect(s.expected).toEqual(expected);
     expect(s.handle).toBeNull();
-    expect(useSession.getState().topoMeshId).toBeNull();
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
   });
 
   it('(1) cancelar verifyAndAdopt tras el motor (al guardar en el catálogo) también vuelve a needs_reload', async () => {
@@ -623,11 +640,15 @@ describe('C3c / W3-02 — estados sin salida', () => {
     expect(s.status).toBe('needs_reload');
     expect(s.expected).toEqual(expected);
     expect(s.handle).toBeNull();
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
   });
 
-  it('(2) cancelar un segundo loadFile sin expected suelta el topoMeshId local colgante', async () => {
-    await controller.loadFile(stlFile('a.stl', 1));
-    expect(useSession.getState().topoMeshId).toMatch(/^local:/);
+  it('(2) cancelar un segundo loadFile con registro previo ready vuelve a needs_reload con ese registro', async () => {
+    const fileA = stlFile('a.stl', 1);
+    await controller.loadFile(fileA);
+    const meshA = useSession.getState().topoMeshId;
+    expect(meshA).toMatch(/^local:/);
+    const shaA = useLocalTopo.getState().sha256 as string;
 
     const ac = new AbortController();
     const p = controller.loadFile(stlFile('b.stl', 2), { signal: ac.signal });
@@ -635,20 +656,132 @@ describe('C3c / W3-02 — estados sin salida', () => {
     await p;
 
     const s = useLocalTopo.getState();
-    expect(s.status).toBe('idle');
+    expect(s.status).toBe('needs_reload');
     expect(s.handle).toBeNull();
-    expect(useSession.getState().topoMeshId).toBeNull();
+    expect(s.error).toBeNull();
+    expect(s.expected).toMatchObject({ sha256: shaA, filename: 'a.stl' });
+    expect(useSession.getState().topoMeshId).toBe(meshA);
+    // El motor viejo ya se liberó.
+    const opened = log.filter((l) => l.startsWith('loaded:')).map((l) => l.split(':')[1]);
+    for (const h of opened) expect(log).toContain(`dispose:${h}`);
   });
 
-  it('(2) un segundo loadFile que falla sin expected suelta el topoMeshId local colgante', async () => {
+  it('(2) un segundo loadFile que falla con registro previo ready vuelve a needs_reload con el error', async () => {
     await controller.loadFile(stlFile('a.stl', 1));
-    expect(useSession.getState().topoMeshId).toMatch(/^local:/);
+    const meshA = useSession.getState().topoMeshId;
+    const shaA = useLocalTopo.getState().sha256 as string;
+    engine.failWith = new EngineError('out_of_memory');
+
+    await controller.loadFile(stlFile('b.stl', 2));
+
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('needs_reload');
+    expect(s.expected).toMatchObject({ sha256: shaA, filename: 'a.stl' });
+    expect(s.error?.code).toBe('out_of_memory');
+    expect(s.handle).toBeNull();
+    expect(useSession.getState().topoMeshId).toBe(meshA);
+  });
+
+  it('(2) un loadFile cuyo PUT falla con registro previo ready conserva el registro previo', async () => {
+    await controller.loadFile(stlFile('a.stl', 1));
+    const meshA = useSession.getState().topoMeshId;
+    register.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 500, data: {} },
+    });
+
+    await controller.loadFile(stlFile('b.stl', 2));
+
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('needs_reload');
+    expect(s.expected?.filename).toBe('a.stl');
+    expect(s.error?.code).toBe('registration_failed');
+    expect(useSession.getState().topoMeshId).toBe(meshA);
+  });
+
+  it('(2) un loadFile que falla con registro previo en needs_reload vuelve a ese expected', async () => {
+    const known = await fingerprintOf(stlFile('topo.stl', 1));
+    const expected = expectedFrom(known);
+    await controller.restore(expected); // → needs_reload
+    engine.failWith = new EngineError('out_of_memory');
+
+    await controller.loadFile(stlFile('otra.stl', 2));
+
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('needs_reload');
+    expect(s.expected).toEqual(expected);
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
+  });
+
+  it('(2) cancelar un loadFile con registro previo en mismatch vuelve a needs_reload con ese expected', async () => {
+    const known = await fingerprintOf(stlFile('topo.stl', 1));
+    const expected = expectedFrom(known);
+    await controller.restore(expected);
+    await controller.verifyAndAdopt(stlFile('otra.stl', 7)); // → mismatch
+    expect(useLocalTopo.getState().status).toBe('mismatch');
+
+    const ac = new AbortController();
+    const p = controller.loadFile(stlFile('c.stl', 3), { signal: ac.signal });
+    ac.abort();
+    await p;
+
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('needs_reload');
+    expect(s.expected).toEqual(expected);
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
+  });
+
+  it('(2) un loadFile que falla sin registro previo suelta un topoMeshId local colgante', async () => {
+    useSession.getState().setTopoMeshId('local:colgante');
     engine.failWith = new EngineError('out_of_memory');
 
     await controller.loadFile(stlFile('b.stl', 2));
 
     expect(useLocalTopo.getState().status).toBe('error');
     expect(useSession.getState().topoMeshId).toBeNull();
+  });
+
+  it('(2) cancelar un loadFile sin registro previo suelta un topoMeshId local colgante', async () => {
+    useSession.getState().setTopoMeshId('local:colgante');
+    const ac = new AbortController();
+    const p = controller.loadFile(stlFile('b.stl', 2), { signal: ac.signal });
+    ac.abort();
+    await p;
+
+    expect(useLocalTopo.getState().status).toBe('idle');
+    expect(useSession.getState().topoMeshId).toBeNull();
+  });
+
+  it('(2) con registro previo, la cancelación durante el PUT ya registrado queda en el registro nuevo', async () => {
+    await controller.loadFile(stlFile('a.stl', 1));
+    const ac = new AbortController();
+    register.mockImplementationOnce(async () => {
+      ac.abort(); // el servidor ya aceptó la topografía nueva
+      return { registered: true, changed: true, invalidated: false };
+    });
+    const fileB = stlFile('b.stl', 2);
+    await controller.loadFile(fileB, { signal: ac.signal, replaceServerMesh: true });
+
+    const s = useLocalTopo.getState();
+    const shaB = (await fingerprintOf(fileB)).sha256;
+    expect(s.status).toBe('needs_reload');
+    expect(s.expected?.sha256).toBe(shaB);
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(shaB));
+  });
+
+  it('(2) tras un PUT con replace aceptado y cancelado, el id del servidor cede al registro local', async () => {
+    useSession.getState().setTopoMeshId('abc123');
+    const ac = new AbortController();
+    register.mockImplementationOnce(async () => {
+      ac.abort();
+      return { registered: true, changed: true, invalidated: true };
+    });
+    const file = stlFile('b.stl', 2);
+    await controller.loadFile(file, { signal: ac.signal, replaceServerMesh: true });
+
+    const shaB = (await fingerprintOf(file)).sha256;
+    expect(useLocalTopo.getState().status).toBe('needs_reload');
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(shaB));
   });
 
   it('(2) no toca un topoMeshId del servidor al cancelar o fallar', async () => {
@@ -797,5 +930,351 @@ describe('C3c / W3-07 — ciclo de vida y store', () => {
       spy.mockRestore();
       useLocalTopo.getState().setUploadToServer(false);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Correctivo C4c (R11: W3C-01, W3C-03)
+// ---------------------------------------------------------------------------
+
+/** Registra los estados por los que pasa el store (para detectar un `loading` transitorio). */
+/** Varios turnos del bucle de eventos: el motor falso cede con `setTimeout` en cada paso. */
+const settle = async (): Promise<void> => {
+  for (let i = 0; i < 12; i++) await flush();
+};
+
+function recordStatuses(): { seen: string[]; stop: () => void } {
+  const seen: string[] = [];
+  const stop = useLocalTopo.subscribe((s) => seen.push(s.status));
+  return { seen, stop };
+}
+
+describe('C4c / W3C-01 — releaseOwn encadenado y recomprobación de superseded', () => {
+  it('una carga nueva espera al dispose de error/cancelación que sigue en curso', async () => {
+    const ac = new AbortController();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let gated = false;
+    engine.onDispose = () => {
+      if (gated) return undefined;
+      gated = true;
+      return gate;
+    };
+    register.mockImplementationOnce(async () => {
+      ac.abort(); // cancelación durante el PUT → shouldStop → releaseOwn
+      return { registered: true, changed: true, invalidated: false };
+    });
+
+    const b = controller.loadFile(stlFile('b.stl', 2), { signal: ac.signal });
+    await settle();
+    expect(log.some((l) => l.startsWith('dispose:'))).toBe(true);
+    expect(log.some((l) => l.startsWith('disposed:'))).toBe(false);
+
+    const c = controller.loadFile(stlFile('c.stl', 3));
+    await settle();
+    expect(log).not.toContain('load:c.stl');
+
+    release();
+    await Promise.all([b, c]);
+    const disposed = log.findIndex((l) => l.startsWith('disposed:'));
+    expect(disposed).toBeGreaterThan(-1);
+    expect(disposed).toBeLessThan(log.indexOf('load:c.stl'));
+  });
+
+  it('la corrida reemplazada durante releaseOwn (cancelación) no escribe estado', async () => {
+    const ac = new AbortController();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let gated = false;
+    engine.onDispose = () => {
+      if (gated) return undefined;
+      gated = true;
+      return gate;
+    };
+    register.mockImplementationOnce(async () => {
+      ac.abort();
+      return { registered: true, changed: true, invalidated: false };
+    });
+
+    const b = controller.loadFile(stlFile('b.stl', 2), { signal: ac.signal });
+    await settle();
+    const c = controller.loadFile(stlFile('c.stl', 3));
+    await settle();
+    release();
+    await Promise.all([b, c]);
+
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('ready');
+    expect(s.filename).toBe('c.stl');
+    expect(useSession.getState().topoMeshId).toBe(s.sha256 ? localMeshId(s.sha256) : 'x');
+  });
+
+  it('la corrida reemplazada durante releaseOwn (fallo) no escribe error ni aborto', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let gated = false;
+    engine.onDispose = () => {
+      if (gated) return undefined;
+      gated = true;
+      return gate;
+    };
+    register.mockImplementationOnce(async () => {
+      throw new Error('boom');
+    });
+
+    const b = controller.loadFile(stlFile('b.stl', 2));
+    await settle();
+    const c = controller.loadFile(stlFile('c.stl', 3));
+    await settle();
+    release();
+    await Promise.all([b, c]);
+
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('ready');
+    expect(s.filename).toBe('c.stl');
+    expect(s.error).toBeNull();
+  });
+
+  it('un motor tomado por releaseActive no se libera dos veces desde releaseOwn', async () => {
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => (releaseSave = resolve));
+    const realSave = catalog.save.bind(catalog);
+    let first = true;
+    catalog.save = async (...args) => {
+      if (first) {
+        first = false;
+        await saveGate;
+      }
+      return realSave(...args);
+    };
+
+    const b = controller.loadFile(stlFile('b.stl', 2)); // queda en saveToCatalog con `active` = b
+    await settle();
+    const c = controller.loadFile(stlFile('c.stl', 3)); // releaseActive toma el motor de b
+    await settle();
+    releaseSave();
+    await Promise.all([b, c]);
+
+    const firstHandleDisposals = log.filter((l) => /^dispose:\d+$/.test(l));
+    const unique = new Set(firstHandleDisposals);
+    expect(firstHandleDisposals.length).toBe(unique.size);
+  });
+});
+
+describe('C4c / W3C-03 — señal ya abortada y restore con topoMeshId previo', () => {
+  const abortedFirst = (): AbortController => {
+    const ac = new AbortController();
+    ac.abort();
+    return ac;
+  };
+
+  it('loadFile con señal ya abortada no pasa por loading ni toca el motor', async () => {
+    const rec = recordStatuses();
+    await controller.loadFile(stlFile('a.stl', 1), { signal: abortedFirst().signal });
+    rec.stop();
+
+    expect(rec.seen).not.toContain('loading');
+    expect(log.filter((l) => l.startsWith('load:'))).toEqual([]);
+    expect(useLocalTopo.getState().status).toBe('idle');
+    expect(useSession.getState().topoMeshId).toBeNull();
+  });
+
+  it('restore con señal ya abortada no pasa por loading ni consulta el catálogo', async () => {
+    const known = await fingerprintOf(stlFile('topo.stl', 1));
+    const expected = expectedFrom(known);
+    const rec = recordStatuses();
+    await controller.restore(expected, { signal: abortedFirst().signal });
+    rec.stop();
+
+    expect(rec.seen).not.toContain('loading');
+    expect(log.filter((l) => l.startsWith('restore:') || l.startsWith('load:'))).toEqual([]);
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('needs_reload');
+    expect(s.expected).toEqual(expected);
+  });
+
+  it('verifyAndAdopt con señal ya abortada no pasa por loading ni toca el motor', async () => {
+    const file = stlFile('topo.stl', 1);
+    const expected = expectedFrom(await fingerprintOf(file));
+    await controller.restore(expected); // → needs_reload
+    log.length = 0;
+    const rec = recordStatuses();
+    await controller.verifyAndAdopt(file, { signal: abortedFirst().signal });
+    rec.stop();
+
+    expect(rec.seen).not.toContain('loading');
+    expect(log.filter((l) => l.startsWith('load:'))).toEqual([]);
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('needs_reload');
+    expect(s.expected).toEqual(expected);
+  });
+
+  it.each(['loadFile', 'restore', 'verifyAndAdopt'] as const)(
+    '%s abortado durante releaseActive sale antes de loading y de la E/S',
+    async (op) => {
+      const file = stlFile('topo.stl', 1);
+      const expected = expectedFrom(await fingerprintOf(file));
+      catalog.files.set(expected.sha256, file);
+      await controller.loadFile(stlFile('previa.stl', 5)); // motor activo que hay que liberar
+      const previousSha = useLocalTopo.getState().sha256 as string;
+      if (op === 'verifyAndAdopt') {
+        useLocalTopo.getState().patch({ expected });
+      }
+      log.length = 0;
+      const ac = new AbortController();
+      engine.onDispose = () => ac.abort();
+      const rec = recordStatuses();
+
+      if (op === 'loadFile') await controller.loadFile(file, { signal: ac.signal });
+      else if (op === 'restore') await controller.restore(expected, { signal: ac.signal });
+      else await controller.verifyAndAdopt(file, { signal: ac.signal });
+      rec.stop();
+
+      expect(rec.seen).not.toContain('loading');
+      expect(log.filter((l) => l.startsWith('load:') || l.startsWith('restore:'))).toEqual([]);
+      // Todas las variantes tenían un registro (la carga previa o `expected`): vuelven a needs_reload.
+      expect(useLocalTopo.getState().status).toBe('needs_reload');
+      expect(useSession.getState().topoMeshId).toBe(
+        localMeshId(op === 'loadFile' ? previousSha : expected.sha256),
+      );
+    },
+  );
+
+  describe('restore(expectedB) con topoMeshId local:<shaA> previo', () => {
+    async function withPreviousA(): Promise<string> {
+      await controller.loadFile(stlFile('a.stl', 1));
+      const mesh = useSession.getState().topoMeshId;
+      expect(mesh).toMatch(/^local:/);
+      return mesh as string;
+    }
+
+    it('needs_reload (sin archivo en el catálogo) pasa al local:<shaB> del registro vigente', async () => {
+      await withPreviousA();
+      const expectedB = expectedFrom(await fingerprintOf(stlFile('b.stl', 2)), 'b.stl');
+      await controller.restore(expectedB);
+      expect(useLocalTopo.getState().status).toBe('needs_reload');
+      expect(useSession.getState().topoMeshId).toBe(localMeshId(expectedB.sha256));
+    });
+
+    it('mismatch pasa al local:<shaB> del registro vigente', async () => {
+      await withPreviousA();
+      const expectedB = expectedFrom(await fingerprintOf(stlFile('b.stl', 2)), 'b.stl');
+      catalog.files.set(expectedB.sha256, stlFile('b.stl', 99)); // bytes alterados
+      await controller.restore(expectedB);
+      expect(useLocalTopo.getState().status).toBe('mismatch');
+      expect(useSession.getState().topoMeshId).toBe(localMeshId(expectedB.sha256));
+    });
+
+    it('error pasa al local:<shaB> del registro vigente', async () => {
+      await withPreviousA();
+      const fileB = stlFile('b.stl', 2);
+      const expectedB = expectedFrom(await fingerprintOf(fileB), 'b.stl');
+      catalog.files.set(expectedB.sha256, fileB);
+      engine.failWith = new EngineError('out_of_memory');
+      await controller.restore(expectedB);
+      expect(useLocalTopo.getState().status).toBe('error');
+      expect(useSession.getState().topoMeshId).toBe(localMeshId(expectedB.sha256));
+    });
+
+    it('no toca un topoMeshId del servidor', async () => {
+      useSession.getState().setTopoMeshId('abc123');
+      const expectedB = expectedFrom(await fingerprintOf(stlFile('b.stl', 2)), 'b.stl');
+      await controller.restore(expectedB);
+      expect(useLocalTopo.getState().status).toBe('needs_reload');
+      expect(useSession.getState().topoMeshId).toBe('abc123');
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C6c — W4-02a, W4-03, W4-05
+// ---------------------------------------------------------------------------
+
+describe('C6c / W4-02a — markReady no pisa ids del servidor ni de demostración', () => {
+  it.each(['abc123', '__demo_topo__'])('restore que termina en ready no toca el id %s', async (serverId) => {
+    const file = stlFile('topo.stl', 1);
+    const known = await fingerprintOf(file);
+    catalog.files.set(known.sha256, file);
+    useSession.getState().setTopoMeshId(serverId);
+
+    await controller.restore(expectedFrom(known));
+
+    expect(useLocalTopo.getState().status).toBe('ready');
+    expect(useSession.getState().topoMeshId).toBe(serverId);
+  });
+
+  it.each(['abc123', '__demo_topo__'])('verifyAndAdopt que termina en ready no toca el id %s', async (serverId) => {
+    const file = stlFile('topo.stl', 1);
+    const known = await fingerprintOf(file);
+    await controller.restore(expectedFrom(known)); // needs_reload: el catálogo no tiene la huella
+    useSession.getState().setTopoMeshId(serverId);
+
+    await controller.verifyAndAdopt(file);
+
+    expect(useLocalTopo.getState().status).toBe('ready');
+    expect(useSession.getState().topoMeshId).toBe(serverId);
+  });
+
+  it('con topoMeshId nulo o local, restore sigue fijando local:<sha256>', async () => {
+    const file = stlFile('topo.stl', 1);
+    const known = await fingerprintOf(file);
+    catalog.files.set(known.sha256, file);
+    await controller.restore(expectedFrom(known));
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
+  });
+});
+
+describe('C6c / W4-03 — reemplazo por un STL ASCII', () => {
+  it('una topo local reemplazada por un STL ASCII queda en needs_reload con subida manual', async () => {
+    await controller.loadFile(stlFile('a.stl', 1));
+    const meshA = useSession.getState().topoMeshId;
+
+    await controller.loadFile(new File(['solid ascii\nendsolid ascii\n'], 'ascii.txt'));
+
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('needs_reload');
+    expect(s.error?.code).toBe('unsupported_format');
+    expect(manualUploadAvailable(s)).toBe(true);
+    expect(useSession.getState().topoMeshId).toBe(meshA);
+  });
+});
+
+describe('C6c / W4-05 — releaseActive drena pendingRelease en bucle', () => {
+  it('con 3 corridas solapadas, la última espera también el dispose encadenado durante su espera', async () => {
+    const gate = (): { promise: Promise<void>; open: () => void } => {
+      let open!: () => void;
+      const promise = new Promise<void>((resolve) => (open = resolve));
+      return { promise, open };
+    };
+    const loadB = gate();
+    const loadC = gate();
+    const disposeB = gate();
+    const disposeC = gate();
+    engine.afterLoad = (name) => (name === 'b.stl' ? loadB.promise : name === 'c.stl' ? loadC.promise : undefined);
+    const disposeGates = [disposeB.promise, disposeC.promise];
+    engine.onDispose = () => disposeGates.shift();
+
+    const opened = () => log.filter((l) => l.startsWith('loaded:')).length;
+    const b = controller.loadFile(stlFile('b.stl', 2));
+    await vi.waitFor(() => expect(opened()).toBe(1)); // b ya abrió su motor y queda frenada
+    const c = controller.loadFile(stlFile('c.stl', 3)); // reemplaza a b
+    await vi.waitFor(() => expect(opened()).toBe(2));
+    loadB.open(); // b reemplazada: su dispose queda frenado
+    await vi.waitFor(() => expect(log.filter((l) => l.startsWith('dispose:')).length).toBe(1));
+    const d = controller.loadFile(stlFile('d.stl', 4)); // espera el dispose de b
+    await flush();
+    loadC.open(); // c reemplazada por d: encadena otro dispose mientras d espera
+    await flush();
+    disposeB.open();
+    await flush();
+    await flush();
+
+    expect(log).not.toContain('load:d.stl');
+
+    disposeC.open();
+    await Promise.all([b, c, d]);
+    const cHandle = log.filter((l) => l.startsWith('loaded:'))[1].split(':')[1];
+    expect(log.indexOf(`disposed:${cHandle}`)).toBeLessThan(log.indexOf('load:d.stl'));
+    expect(useLocalTopo.getState().filename).toBe('d.stl');
   });
 });

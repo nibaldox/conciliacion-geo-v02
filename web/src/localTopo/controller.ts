@@ -10,6 +10,11 @@
  *    hace `dispose` del anterior (C7).
  *  - Una sola operación vigente: empezar otra (o `clear()`) cancela la
  *    anterior; la cancelada no escribe estado y libera su propio motor.
+ *  - `useSession.topoMeshId` refleja el REGISTRO de la topografía en el servidor,
+ *    no el motor: con un registro vigente (`expected`, o el último `PUT`
+ *    aceptado) se conserva `local:<sha256>` en `needs_reload`, `mismatch`,
+ *    `error` y cancelaciones; solo `clear()` y la demostración lo sueltan.
+ *    Los ids del servidor nunca se tocan.
  *  - Un fallo del catálogo (cuota, almacenamiento) no es fatal: la topografía
  *    sigue en memoria y tras recargar quedará en `needs_reload`.
  *  - Entrar o salir del modo demostración llama `clear()` (M-07.5).
@@ -29,6 +34,7 @@ import {
   isTopoErrorCode,
   localMeshId,
   type ExpectedTopo,
+  type LocalTopoState,
   type TopoCatalog,
   type TopoLocalRegister,
   type TopoLocalRegisterResponse,
@@ -145,6 +151,8 @@ interface ActiveTopo {
 interface Run {
   id: number;
   signal: AbortSignal;
+  /** Huella que la operación espera (`restore`/`verifyAndAdopt`); `null` en `loadFile`. */
+  expected: ExpectedTopo | null;
   /** Quita el listener de la señal externa; se llama al terminar la corrida. */
   end: () => void;
 }
@@ -167,12 +175,20 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
   let generation = 0;
   let controller: AbortController | null = null;
   let active: ActiveTopo | null = null;
+  /**
+   * Último registro conocido de la topografía local en el servidor (`expected`
+   * de `restore`/`verifyAndAdopt`, o lo aceptado por el último `PUT`). Solo vale
+   * mientras `topoMeshId` siga siendo su `local:<sha256>` (ver `previousRegistry`).
+   */
+  let registry: ExpectedTopo | null = null;
   /** Cola de `dispose` en curso: una carga nueva espera a que terminen. */
   let pendingRelease: Promise<void> = Promise.resolve();
+  /** Motores ya encadenados en `pendingRelease`: nunca se libera dos veces el mismo. */
+  const scheduled = new WeakSet<ActiveTopo>();
 
   const superseded = (run: Run): boolean => run.id !== generation;
 
-  function beginRun(external?: AbortSignal): Run {
+  function beginRun(external: AbortSignal | undefined, expected: ExpectedTopo | null): Run {
     controller?.abort();
     const own = new AbortController();
     controller = own;
@@ -186,7 +202,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
         end = () => external.removeEventListener('abort', onAbort);
       }
     }
-    return { id: generation, signal: own.signal, end };
+    return { id: generation, signal: own.signal, expected, end };
   }
 
   async function disposeSafely(engine: TopoEngine, handle: number): Promise<void> {
@@ -201,45 +217,104 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
    * Libera el motor vigente (suelta la referencia en forma síncrona) y espera
    * a todo `dispose` pendiente, también el de cargas anteriores.
    */
-  async function releaseActive(): Promise<void> {
-    const current = active;
-    active = null;
-    if (current) {
-      pendingRelease = pendingRelease.then(() => disposeSafely(current.engine, current.handle));
-    }
-    await pendingRelease;
-  }
-
-  async function releaseOwn(owned: ActiveTopo | null): Promise<void> {
-    if (!owned) return;
-    if (active && active.engine === owned.engine && active.handle === owned.handle) active = null;
-    await disposeSafely(owned.engine, owned.handle);
-  }
-
-  /** Sin motor activo, un `local:<sha>` en la sesión apunta a nada: se suelta. */
-  function dropDanglingLocalMesh(): void {
-    if (!active && isLocalMeshId(session.getState().topoMeshId)) {
-      session.getState().setTopoMeshId(null);
-    }
+  /** Encadena el `dispose` de `topo` en `pendingRelease` (una sola vez por motor). */
+  function scheduleDispose(topo: ActiveTopo): void {
+    if (scheduled.has(topo)) return;
+    scheduled.add(topo);
+    pendingRelease = pendingRelease.then(() => disposeSafely(topo.engine, topo.handle));
   }
 
   /**
-   * Cancelación del usuario: con `expected` vuelve a pedir el archivo
-   * (`needs_reload`); sin él vuelve a reposo y no deja un `topoMeshId` local colgante.
+   * Espera la cola de `dispose` hasta que no cambie durante la espera: otra
+   * corrida pudo encadenar un `dispose` nuevo mientras tanto.
    */
-  function settleAborted(): void {
-    const { expected } = store.getState();
-    if (expected) {
-      store.getState().patch({
-        ...initialLocalTopoState,
-        status: 'needs_reload',
-        expected,
-        filename: expected.filename,
-      });
+  async function drainPendingRelease(): Promise<void> {
+    let seen: Promise<void>;
+    do {
+      seen = pendingRelease;
+      await seen;
+    } while (seen !== pendingRelease);
+  }
+
+  async function releaseActive(): Promise<void> {
+    const current = active;
+    active = null;
+    if (current) scheduleDispose(current);
+    await drainPendingRelease();
+  }
+
+  /**
+   * Libera el motor propio de una corrida. Su `dispose` también queda en
+   * `pendingRelease` (una operación nueva lo espera) y no se repite si
+   * `releaseActive` ya lo tomó.
+   */
+  async function releaseOwn(owned: ActiveTopo | null): Promise<void> {
+    if (!owned) return;
+    if (active === owned) active = null;
+    scheduleDispose(owned);
+    await drainPendingRelease();
+  }
+
+  /** Suelta un `topoMeshId` local sin registro que lo respalde (nunca uno del servidor). */
+  function dropLocalMesh(): void {
+    if (isLocalMeshId(session.getState().topoMeshId)) session.getState().setTopoMeshId(null);
+  }
+
+  /**
+   * `topoMeshId` sigue al registro vigente: pasa a `local:<sha256>` salvo que ya
+   * sea un id del servidor (que no se toca).
+   */
+  function holdRegistry(target: ExpectedTopo): void {
+    registry = target;
+    const current = session.getState().topoMeshId;
+    const id = localMeshId(target.sha256);
+    if ((current === null || isLocalMeshId(current)) && current !== id) {
+      session.getState().setTopoMeshId(id);
+    }
+  }
+
+  /** Registro previo de una carga nueva: solo si `topoMeshId` aún lo refleja. */
+  function previousRegistry(): ExpectedTopo | null {
+    if (!registry) return null;
+    return session.getState().topoMeshId === localMeshId(registry.sha256) ? registry : null;
+  }
+
+  function expectedOf(filename: string, info: LoadedTopo): ExpectedTopo {
+    return {
+      sha256: info.sha256,
+      filename,
+      nVertices: info.nVertices,
+      nFaces: info.nFaces,
+      sizeBytes: info.sizeBytes,
+      bounds: info.bounds,
+    };
+  }
+
+  /** Vuelve a pedir el archivo conservando el registro (`needs_reload`). */
+  function settleNeedsReload(target: ExpectedTopo, error: LocalTopoState['error'] = null): void {
+    holdRegistry(target);
+    store.getState().patch({
+      ...initialLocalTopoState,
+      status: 'needs_reload',
+      expected: target,
+      filename: target.filename,
+      error,
+    });
+  }
+
+  /**
+   * Cancelación del usuario: con registro (`expected` de la operación o el
+   * previo de un `loadFile`) vuelve a pedir el archivo (`needs_reload`); sin él
+   * vuelve a reposo y no deja un `topoMeshId` local colgante.
+   */
+  function settleAborted(run: Run): void {
+    const target = run.expected ?? previousRegistry();
+    if (target) {
+      settleNeedsReload(target);
       return;
     }
     store.getState().reset();
-    dropDanglingLocalMesh();
+    dropLocalMesh();
   }
 
   /**
@@ -253,29 +328,37 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     }
     if (run.signal.aborted) {
       await releaseOwn(owned);
-      settleAborted();
+      // Otra operación pudo tomar el control mientras se liberaba el motor.
+      if (!superseded(run)) settleAborted(run);
       return true;
     }
     return false;
   }
 
   async function fail(run: Run, owned: ActiveTopo | null, error: unknown): Promise<void> {
-    if (superseded(run)) {
-      await releaseOwn(owned);
-      return;
-    }
     await releaseOwn(owned);
+    if (superseded(run)) return;
     if (run.signal.aborted || (error instanceof EngineError && error.code === 'aborted')) {
-      settleAborted();
+      settleAborted(run);
       return;
     }
-    if (!store.getState().expected) dropDanglingLocalMesh();
+    const described = describeError(error);
+    if (run.expected) holdRegistry(run.expected);
+    else {
+      // `loadFile` fallido: se vuelve al registro previo (el motor viejo ya se liberó).
+      const previous = previousRegistry();
+      if (previous) {
+        settleNeedsReload(previous, described);
+        return;
+      }
+      dropLocalMesh();
+    }
     store.getState().patch({
       ...initialLocalTopoState,
       expected: store.getState().expected,
       filename: store.getState().filename,
       status: 'error',
-      error: describeError(error),
+      error: described,
     });
   }
 
@@ -310,12 +393,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
           // ignorado
         }
         if (await shouldStop(run, null)) return null;
-        store.getState().patch({
-          ...initialLocalTopoState,
-          status: 'needs_reload',
-          expected: catalogEntry,
-          filename: catalogEntry.filename,
-        });
+        settleNeedsReload(catalogEntry);
         return null;
       }
       await fail(run, null, error);
@@ -323,7 +401,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     }
     const owned: ActiveTopo = { engine, handle: info.handle };
     if (superseded(run)) {
-      await disposeSafely(engine, info.handle);
+      await releaseOwn(owned);
       return null;
     }
     active = owned;
@@ -360,7 +438,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
       info,
       expected,
     });
-    session.getState().setTopoMeshId(localMeshId(info.sha256));
+    holdRegistry(expected ?? expectedOf(file.name, info));
   }
 
   function markBeginning(file: string | null, expected: ExpectedTopo | null): void {
@@ -375,7 +453,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
   // -------------------------------------------------------------------------
 
   async function loadFile(file: File, options: LoadFileOptions = {}): Promise<void> {
-    const run = beginRun(options.signal);
+    const run = beginRun(options.signal, null);
     try {
       await runLoadFile(run, file, options);
     } finally {
@@ -385,7 +463,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
 
   async function runLoadFile(run: Run, file: File, options: LoadFileOptions): Promise<void> {
     await releaseActive();
-    if (superseded(run)) return;
+    if (await shouldStop(run, null)) return;
     markBeginning(file.name, null);
 
     const opened = await openInEngine(run, file);
@@ -407,6 +485,13 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
         engine: { kind: engineInfo.kind, version: engineInfo.version, fp_mode: engineInfo.fpMode },
       };
       await registerTopo(body, { replace: options.replaceServerMesh === true });
+      // El servidor ya tiene esta topografía: desde aquí es el registro vigente,
+      // aunque la operación se cancele o la reemplacen justo después.
+      if (!superseded(run)) {
+        // También reemplaza un id del servidor: `replace=true` ya lo invalidó allí.
+        registry = expectedOf(file.name, info);
+        session.getState().setTopoMeshId(localMeshId(info.sha256));
+      }
       if (await shouldStop(run, owned)) return;
     } catch (error) {
       await fail(run, owned, error);
@@ -416,7 +501,8 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
   }
 
   async function restore(expected: ExpectedTopo, options: CallOptions = {}): Promise<void> {
-    const run = beginRun(options.signal);
+    const run = beginRun(options.signal, expected);
+    holdRegistry(expected);
     try {
       await runRestore(run, expected);
     } finally {
@@ -426,7 +512,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
 
   async function runRestore(run: Run, expected: ExpectedTopo): Promise<void> {
     await releaseActive();
-    if (superseded(run)) return;
+    if (await shouldStop(run, null)) return;
     markBeginning(expected.filename, expected);
 
     let file: File | null = null;
@@ -437,7 +523,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     }
     if (await shouldStop(run, null)) return;
     if (!file) {
-      store.getState().patch({ ...initialLocalTopoState, status: 'needs_reload', expected, filename: expected.filename });
+      settleNeedsReload(expected);
       return;
     }
 
@@ -454,6 +540,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
       }
       await releaseOwn(owned);
       if (await shouldStop(run, null)) return;
+      holdRegistry(expected);
       store.getState().patch({
         ...initialLocalTopoState,
         status: 'mismatch',
@@ -482,7 +569,8 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
       });
       return;
     }
-    const run = beginRun(options.signal);
+    const run = beginRun(options.signal, expected);
+    holdRegistry(expected);
     try {
       await runVerifyAndAdopt(run, file, expected);
     } finally {
@@ -492,7 +580,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
 
   async function runVerifyAndAdopt(run: Run, file: File, expected: ExpectedTopo): Promise<void> {
     await releaseActive();
-    if (superseded(run)) return;
+    if (await shouldStop(run, null)) return;
     markBeginning(file.name, expected);
 
     const opened = await openInEngine(run, file);
@@ -502,6 +590,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     if (info.sha256 !== expected.sha256) {
       await releaseOwn(owned);
       if (await shouldStop(run, null)) return;
+      holdRegistry(expected);
       store.getState().patch({
         ...initialLocalTopoState,
         status: 'mismatch',
@@ -521,8 +610,9 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     controller?.abort();
     controller = null;
     generation += 1;
+    registry = null;
     store.getState().reset();
-    if (isLocalMeshId(session.getState().topoMeshId)) session.getState().setTopoMeshId(null);
+    dropLocalMesh();
     await releaseActive();
   }
 
