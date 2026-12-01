@@ -1285,6 +1285,7 @@ async def upload_mesh(
     try:
         limit = DEFAULTS.max_upload_mb * 1024 * 1024
         size = 0
+        digest = hashlib.sha256()
         with os.fdopen(fd, "wb") as target:
             while chunk := await file.read(_UPLOAD_CHUNK_BYTES):
                 size += len(chunk)
@@ -1294,6 +1295,7 @@ async def upload_mesh(
                         "The instance cannot hold a file this size in memory: "
                         "upload a lighter surface or use a larger instance.",
                     )
+                digest.update(chunk)
                 target.write(chunk)
             target.flush()
             os.fsync(target.fileno())
@@ -1325,6 +1327,7 @@ async def upload_mesh(
             n_vertices=n_vertices,
             n_faces=n_faces,
             bounds=clean_bounds,
+            replace_local_topo=True,
         )
     except HTTPException:
         raise
@@ -1339,6 +1342,7 @@ async def upload_mesh(
         "n_vertices": n_vertices,
         "n_faces": n_faces,
         "bounds": clean_bounds,
+        "sha256": digest.hexdigest(),
     }
 
 
@@ -1401,7 +1405,11 @@ async def confirm_dxf(request: Request, body: DxfImportConfirmation):
         raw_bounds = get_mesh_bounds(mesh)
         clean_bounds = {key: raw_bounds[key] for key in ("xmin", "xmax", "ymin", "ymax", "zmin", "zmax")}
         other_type = "topo" if pending["type"] == "design" else "design"
-        other_mesh = await run_db(db.get_mesh, session_id, other_type)
+        # ``get_mesh`` ignores a local registration: its bounds live in ``topo_local``.
+        other_mesh = next(
+            (row for row in await run_db(db.get_all_meshes_with_local, session_id) if row["type"] == other_type),
+            None,
+        )
         if other_mesh is not None:
             other_bounds = other_mesh["bounds"]
             overlaps_xy = not (
@@ -1425,6 +1433,7 @@ async def confirm_dxf(request: Request, body: DxfImportConfirmation):
             bounds=clean_bounds,
             import_options={"layers": body.layers, "units": body.units},
             import_report=report,
+            replace_local_topo=True,
         )
         consumed = dxf_uploads.take(body.upload_id, session_id)
         if consumed:

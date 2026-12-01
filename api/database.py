@@ -601,11 +601,19 @@ def save_mesh(
     import_options: Optional[Dict[str, Any]] = None,
     import_report: Optional[Dict[str, Any]] = None,
     data_path: Optional[str] = None,
+    replace_local_topo: bool = False,
 ) -> str:
     """Save a mesh file to the database. Returns mesh ID.
 
     Exactly one of ``data`` (bytes) or ``data_path`` (file streamed
     into SQLite via blobopen) must be provided.
+
+    With ``replace_local_topo`` and ``mesh_type == "topo"`` the session's local
+    topography record is deleted in the same transaction, together with
+    everything derived from it (profiles, plan grid, heatmaps, results and
+    extraction cache; C5 row "manual upload"): a session holds the server
+    topography mesh OR the local record, never both. If the insert fails nothing
+    is deleted. Without a record the session's analysis is left untouched.
     """
     if (data is None) == (data_path is None):
         raise ValueError("save_mesh requires exactly one of data or data_path")
@@ -616,6 +624,10 @@ def save_mesh(
         conn.execute(
             "DELETE FROM meshes WHERE session_id = ? AND type = ?", (session_id, mesh_type)
         )
+        if replace_local_topo and mesh_type == "topo":
+            cursor = conn.execute("DELETE FROM topo_local WHERE session_id = ?", (session_id,))
+            if cursor.rowcount > 0:
+                _clear_topo_derived_in(conn, session_id)
         if data_path is not None:
             blob_size = os.path.getsize(data_path)
             cur = conn.execute(
@@ -1274,6 +1286,41 @@ def delete_topo_local(session_id: str) -> bool:
         conn.close()
 
 
+def _profile_rows_change_existing(conn: sqlite3.Connection, rows: List[tuple]) -> bool:
+    """Whether an upsert batch alters the stored nodes/state of any row that already exists.
+
+    Compares what reaches a heatmap (``status``, ``warnings``, ``n_nodes``, ``nodes``,
+    ``cutter_version``); ``kind`` and ``section_name`` do not count, and neither do new keys.
+    ``rows`` are the parameter tuples of ``_PROFILE_UPSERT``.
+    """
+    by_key = {row[2]: row for row in rows}
+    if not by_key:
+        return False
+    session_id, topo_sha256 = rows[0][0], rows[0][1]
+    keys = list(by_key)
+    for start in range(0, len(keys), _SQL_KEY_CHUNK):
+        chunk = keys[start:start + _SQL_KEY_CHUNK]
+        stored = conn.execute(
+            "SELECT section_key, status, warnings, n_nodes, nodes, cutter_version FROM topo_profiles "
+            "WHERE session_id = ? AND topo_sha256 = ? AND section_key IN (%s)" % ",".join("?" * len(chunk)),
+            [session_id, topo_sha256, *chunk],
+        ).fetchall()
+        for old in stored:
+            new = by_key[old["section_key"]]
+            # new: (..., status, warnings, n_nodes, nodes, cutter_version) at indexes 5..9
+            incoming = (new[5], new[6], new[7], new[8], new[9])
+            current = (
+                old["status"],
+                old["warnings"],
+                old["n_nodes"],
+                None if old["nodes"] is None else bytes(old["nodes"]),
+                old["cutter_version"],
+            )
+            if incoming != current:
+                return True
+    return False
+
+
 def save_topo_profiles(
     session_id: str,
     topo_sha256: str,
@@ -1290,6 +1337,12 @@ def save_topo_profiles(
     name. ``nodes`` is ``distances ‖ elevations`` as float64 little-endian;
     ``failed`` items store ``n_nodes = 0`` and no blob. Raises ``ValueError``
     on a bad ``kind`` or malformed item before touching the database.
+
+    If the upsert really changes the nodes or state of an existing row, the
+    session's persisted heatmaps (``horizontal_deviation_results``) are deleted
+    in the same transaction (W5-C1): their key carries no profile signature, so
+    a stale payload would otherwise be served to an export. Re-saving identical
+    profiles, or adding new keys, keeps them.
     """
     if kind not in _TOPO_KINDS:
         raise ValueError(f"kind must be one of {_TOPO_KINDS}, got {kind!r}")
@@ -1327,6 +1380,9 @@ def save_topo_profiles(
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if _profile_rows_change_existing(conn, rows):
+            # W5-C1: persisted heatmaps carry no profile signature; stale ones must not be exported.
+            conn.execute("DELETE FROM horizontal_deviation_results WHERE session_id = ?", (session_id,))
         conn.executemany(_PROFILE_UPSERT, rows)
         conn.commit()
         return len(rows)

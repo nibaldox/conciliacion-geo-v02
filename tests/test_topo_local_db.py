@@ -415,6 +415,76 @@ def test_failed_then_ok_retry_replaces_nodes(conn):
     assert row["status"] == "ok" and row["n_nodes"] == 3 and len(row["distances"]) == 3
 
 
+# ----------------------------------------------- W5-C1: heatmaps vs. changed nodes
+
+
+def _seed_heatmap(conn, sid: str = "s1") -> None:
+    db.save_horizontal_deviation(sid, "sector", "k1", {"p": 1}, {"payload": 1})
+    assert _count(conn, "horizontal_deviation_results", sid) == 1
+
+
+def test_save_profiles_with_changed_nodes_drops_the_session_heatmaps(conn):
+    _session()
+    db.save_topo_profiles("s1", SHA_A, "section", [_item(KEY_1, 3), _item(KEY_2, 3)], CUTTER_VERSION)
+    _seed_heatmap(conn)
+    db.save_topo_profiles("s1", SHA_A, "station", [_item(KEY_1, 3, base=1.0)], CUTTER_VERSION)
+    assert _count(conn, "horizontal_deviation_results") == 0
+    assert db.get_topo_profiles("s1", SHA_A)[KEY_1]["distances"][0] == 1.0  # the upsert itself landed
+
+
+def test_save_profiles_with_changed_status_or_warnings_drops_the_heatmaps(conn):
+    _session()
+    db.save_topo_profiles("s1", SHA_A, "section", [_item(KEY_1, 3), _item(KEY_2, 3)], CUTTER_VERSION)
+    _seed_heatmap(conn)
+    db.save_topo_profiles("s1", SHA_A, "section", [_item(KEY_1, status="failed")], CUTTER_VERSION)
+    assert _count(conn, "horizontal_deviation_results") == 0
+    _seed_heatmap(conn)
+    db.save_topo_profiles("s1", SHA_A, "section", [_item(KEY_2, 3, warnings=["minor_profile_reversal_normalized"])], CUTTER_VERSION)
+    assert _count(conn, "horizontal_deviation_results") == 0
+
+
+def test_save_profiles_identical_keeps_the_heatmaps_even_with_another_kind(conn):
+    _session()
+    db.save_topo_profiles("s1", SHA_A, "station", [_item(KEY_1, 3), _item(KEY_2, status="failed")], CUTTER_VERSION)
+    _seed_heatmap(conn)
+    db.save_topo_profiles(
+        "s1", SHA_A, "section", [_item(KEY_1, 3), _item(KEY_2, status="failed")], CUTTER_VERSION,
+        section_names={KEY_1: "S-01"},
+    )
+    assert _count(conn, "horizontal_deviation_results") == 1
+
+
+def test_save_profiles_with_only_new_keys_keeps_the_heatmaps(conn):
+    _session()
+    db.save_topo_profiles("s1", SHA_A, "station", [_item(KEY_1, 3)], CUTTER_VERSION)
+    _seed_heatmap(conn)
+    db.save_topo_profiles("s1", SHA_A, "station", [_item(KEY_2, 3), _item(KEY_3, 4)], CUTTER_VERSION)
+    assert _count(conn, "horizontal_deviation_results") == 1
+
+
+def test_save_profiles_change_only_touches_the_heatmaps_of_its_session(conn):
+    _session("s1")
+    _session("s2")
+    db.save_topo_profiles("s1", SHA_A, "section", [_item(KEY_1, 3)], CUTTER_VERSION)
+    _seed_heatmap(conn, "s1")
+    _seed_heatmap(conn, "s2")
+    db.save_topo_profiles("s1", SHA_A, "section", [_item(KEY_1, 3, base=5.0)], CUTTER_VERSION)
+    assert _count(conn, "horizontal_deviation_results", "s1") == 0
+    assert _count(conn, "horizontal_deviation_results", "s2") == 1
+
+
+def test_save_profiles_failure_rolls_back_the_heatmap_drop(conn, monkeypatch):
+    _session()
+    db.save_topo_profiles("s1", SHA_A, "section", [_item(KEY_1, 3)], CUTTER_VERSION)
+    _seed_heatmap(conn)
+    real = db._PROFILE_UPSERT
+    monkeypatch.setattr(db, "_PROFILE_UPSERT", real.replace("INSERT INTO topo_profiles", "INSERT INTO no_such_table"))
+    with pytest.raises(sqlite3.OperationalError):
+        db.save_topo_profiles("s1", SHA_A, "section", [_item(KEY_1, 3, base=9.0)], CUTTER_VERSION)
+    assert _count(conn, "horizontal_deviation_results") == 1
+    assert db.get_topo_profiles("s1", SHA_A)[KEY_1]["distances"][0] == 0.0
+
+
 def test_save_profiles_rejects_bad_input_atomically(conn):
     _session()
     with pytest.raises(ValueError):
