@@ -34,7 +34,8 @@ from tests.test_ai_v2_agent_loop import (
 # sha256 of {tool name: parameters schema} for every tool, captured on the
 # base commit (e092175) BEFORE the tolerant validators were added. The
 # validators must not change what the model sees.
-_BASE_PARAMETERS_SHA256 = "b8f4ff3d85ad3434fbc2bcdd3e9253eae74066777cd394f53b59178b746d85e5"
+# maxLength 80 para ids local:<sha256>
+_BASE_PARAMETERS_SHA256 = "38ca0c187ccf29e86573d651799c1c643e699b23cca3441f847681b0199fb73a"
 _BASE_TOOL_COUNT = 21
 
 N_SECTIONS = 120

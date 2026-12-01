@@ -108,6 +108,11 @@ _MSG_SECTIONS_BUSY = (
 _MSG_NO_SECTIONS = (
     "No hay secciones definidas: genera secciones antes de procesar."
 )
+_MSG_TOPO_PROFILES_MISSING = (
+    "Faltan los perfiles de la topografía local para las secciones: "
+    "{sections}. Carga la topografía en el navegador para calcularlos y "
+    "vuelve a ejecutar la conciliación."
+)
 _MSG_NO_RESULTS = (
     "No hay resultados de conciliación: ejecuta el procesamiento "
     "antes de exportar."
@@ -521,6 +526,17 @@ async def run_reconciliation(
         )
     except HTTPException as exc:
         await run_db(db.update_process_status, session_id, "idle")
+        detail = exc.detail
+        if isinstance(detail, dict) and detail.get("code") == "topo_profiles_missing":
+            missing = [str(name) for name in detail.get("missing") or []]
+            return {
+                "ok": False,
+                "error": "topo_profiles_missing",
+                "missing": missing,
+                "message": _MSG_TOPO_PROFILES_MISSING.format(
+                    sections=_listing(missing, 10)
+                ),
+            }
         return {
             "ok": False,
             "error": "pipeline_rejected",

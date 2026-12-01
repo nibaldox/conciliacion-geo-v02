@@ -314,7 +314,8 @@ class ExportReportArgs(_StrictArgs):
 class MeshIdArgs(_StrictArgs):
     """Arguments for tools addressing one mesh by id."""
 
-    mesh_id: str = Field(min_length=1, max_length=64)
+    # Server mesh id, or local topography id ``local:<sha256>`` (70 characters).
+    mesh_id: str = Field(min_length=1, max_length=80)
 
 
 class SectionIdArgs(_StrictArgs):

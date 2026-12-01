@@ -458,6 +458,22 @@ class TestSectionCurveArgs:
         assert args.spacing == 1000.0
 
 
+class TestMeshIdArgs:
+    """``mesh_id`` admite el id local ``local:<sha256>`` (70 caracteres)."""
+
+    def test_local_topo_id_validates(self) -> None:
+        local_id = "local:" + "a" * 64
+        assert len(local_id) == 70
+        assert MeshIdArgs(mesh_id=local_id).mesh_id == local_id
+
+    def test_limit_is_80_characters(self) -> None:
+        assert MeshIdArgs(mesh_id="x" * 80).mesh_id == "x" * 80
+        with pytest.raises(ValidationError):
+            MeshIdArgs(mesh_id="x" * 81)
+        with pytest.raises(ValidationError):
+            MeshIdArgs(mesh_id="")
+
+
 class TestBlastArgs:
     @pytest.mark.parametrize("model", [BlastCorrelationArgs, BlastDamageArgs], ids=lambda m: m.__name__)
     @pytest.mark.parametrize("tolerance", [0.0, -1.0, 100.5, float("nan"), float("inf"), float("-inf")])

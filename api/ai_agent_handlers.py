@@ -213,7 +213,7 @@ async def _run_off_loop(func: Callable[..., ResultT], *args: Any) -> ResultT:
 
 
 def _mesh_summary(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Compact JSON-safe projection of one persisted mesh row."""
+    """Compact JSON-safe projection of one mesh row (persisted or the local topo row)."""
     return {
         "id": row["id"],
         "type": row["type"],
@@ -414,7 +414,7 @@ async def get_workflow_state(session_id: str, args: NoArgs) -> Dict[str, Any]:
     n_results = db.get_results_count(session_id)
     n_compared = _compared_count_sql(session_id) if n_results else 0
     sections = db.get_sections(session_id)
-    meshes = db.get_all_meshes(session_id)
+    meshes = db.get_all_meshes_with_local(session_id)
     design = next((m for m in meshes if m["type"] == "design"), None)
     topo = next((m for m in meshes if m["type"] == "topo"), None)
     return {
@@ -438,7 +438,7 @@ async def get_workflow_state(session_id: str, args: NoArgs) -> Dict[str, Any]:
 
 async def list_meshes(session_id: str, args: NoArgs) -> Dict[str, Any]:
     """List the session's persisted mesh rows without BLOB data."""
-    meshes = db.get_all_meshes(session_id)
+    meshes = db.get_all_meshes_with_local(session_id)
     return {
         "n_meshes": len(meshes),
         "meshes": [_mesh_summary(row) for row in meshes],
@@ -447,7 +447,7 @@ async def list_meshes(session_id: str, args: NoArgs) -> Dict[str, Any]:
 
 async def get_mesh_info(session_id: str, args: MeshIdArgs) -> Dict[str, Any]:
     """Compact info for one mesh; scoped to the session for isolation."""
-    meshes = db.get_all_meshes(session_id)
+    meshes = db.get_all_meshes_with_local(session_id)
     row = next((m for m in meshes if m["id"] == args.mesh_id), None)
     if row is None:
         return {"found": False, "mesh_id": args.mesh_id}
@@ -711,6 +711,14 @@ async def get_profile(session_id: str, args: SectionIdArgs) -> Dict[str, Any]:
     try:
         payload = await _run_off_loop(_build_profile_payload_sync, session_id, sections[index])
     except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict) and detail.get("code") == "topo_profiles_missing":
+            return {
+                "found": False,
+                "section_id": args.section_id,
+                "error": "topo_profiles_missing",
+                "missing": [str(name) for name in detail.get("missing") or []],
+            }
         return {
             "found": False,
             "section_id": args.section_id,
