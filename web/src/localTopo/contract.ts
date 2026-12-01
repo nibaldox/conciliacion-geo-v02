@@ -299,3 +299,12 @@ export interface TopoCatalog {
   /** `navigator.storage.persist()`; `false` si no está disponible o se deniega. */
   requestPersistence(): Promise<boolean>;
 }
+
+// ---------------------------------------------------------------------------
+// C10. Huella corta para mostrar (dashboard y barra lateral)
+// ---------------------------------------------------------------------------
+
+/** Caracteres de la huella SHA-256 que se muestran (`short = sha.slice(0, 12)`, C10). */
+export const SHORT_FINGERPRINT_LENGTH = 12;
+
+export const shortFingerprint = (sha: string): string => sha.slice(0, SHORT_FINGERPRINT_LENGTH);

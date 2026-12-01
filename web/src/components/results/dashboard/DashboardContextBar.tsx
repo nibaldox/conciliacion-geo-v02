@@ -1,13 +1,35 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Tolerances } from '../../../api/types';
+import {
+  LOCAL_MESH_PREFIX,
+  isLocalMeshId,
+  shortFingerprint,
+  type LocalTopoState,
+} from '../../../localTopo/contract';
 import { DEFAULT_TOLERANCES } from '../../../utils/constants';
 import { formatLocaleNumber } from '../../../utils/format';
+
+/**
+ * Id de la malla demo de la sesión. Es `DEMO_MESH_IDS.topo` de `stores/session`;
+ * se repite aquí para no importar el store en el componente (los tests de
+ * Dashboard mockean ese módulo). La prueba compara ambos valores.
+ */
+const DEMO_TOPO_MESH_ID = '__demo_topo__';
 
 export interface DashboardContextChip {
   readonly key: string;
   readonly label: string;
   readonly onRemove: () => void;
+}
+
+/** Dónde se procesó la topografía de la sesión (F5.5). */
+export type DashboardTopoSourceMode = 'local' | 'server' | 'needs_reload';
+
+export interface DashboardTopoSource {
+  readonly mode: DashboardTopoSourceMode;
+  /** `sha256.slice(0, 12)`; ausente en modo servidor si no se conoce. */
+  readonly shortFingerprint?: string;
 }
 
 export interface DashboardContextBarProps {
@@ -18,6 +40,74 @@ export interface DashboardContextBarProps {
   readonly activeChips: readonly DashboardContextChip[];
   readonly onClearAllFilters?: () => void;
   readonly filterTrigger?: ReactNode;
+  /** Sin esta prop no se muestra indicador y el render no cambia. */
+  readonly topoSource?: DashboardTopoSource;
+}
+
+/**
+ * Huella de la topografía local que el store tiene cargada y verificada en
+ * este navegador. Solo `ready` cuenta (igual que `LeftSidebar`): `loading` y
+ * `mismatch` mantienen un `sha256` que aún no está verificado.
+ */
+export function selectLoadedTopoSha(
+  state: Pick<LocalTopoState, 'status' | 'sha256'>,
+): string | null {
+  return state.status === 'ready' ? state.sha256 : null;
+}
+
+/**
+ * Deriva el indicador de la topografía de la sesión (F5.5, W5-02).
+ *
+ * - Modo demostración (`demoMode` o id `DEMO_MESH_IDS.topo`): sin indicador.
+ * - Id `local:<sha>`: `local` solo si `loadedSha === sha`; en el resto,
+ *   `needs_reload`. `loadedSha` lo calcula `selectLoadedTopoSha`.
+ * - Otro id: topo del servidor, sin huella; el store global no manda.
+ */
+export function topoSourceFromLocalState(
+  topoMeshId: string | null | undefined,
+  loadedSha: string | null,
+  demoMode = false,
+): DashboardTopoSource | undefined {
+  if (demoMode || !topoMeshId || topoMeshId === DEMO_TOPO_MESH_ID) return undefined;
+  if (!isLocalMeshId(topoMeshId)) return { mode: 'server' };
+
+  const sha = topoMeshId.slice(LOCAL_MESH_PREFIX.length);
+  const fingerprint = shortFingerprint(sha);
+  if (loadedSha === sha) return { mode: 'local', shortFingerprint: fingerprint };
+  return { mode: 'needs_reload', shortFingerprint: fingerprint };
+}
+
+function TopoSourceBadge({ source }: { readonly source: DashboardTopoSource }) {
+  const { t } = useTranslation();
+  const isLocal = source.mode === 'local';
+  const label =
+    source.mode === 'local'
+      ? t('localTopo.badge.local')
+      : source.mode === 'server'
+        ? t('localTopo.badge.server')
+        : t('localTopo.badge.needs_reload');
+  const tone = isLocal ? 'accent' : source.mode === 'needs_reload' ? 'warn' : undefined;
+
+  return (
+    <span
+      data-slot="dashboard-topo-source"
+      data-mode={source.mode}
+      className="inline-flex flex-wrap items-center gap-1.5"
+    >
+      <span
+        className="ui-chip"
+        data-tone={tone}
+        title={isLocal ? t('localTopo.badge.local_hint') : undefined}
+      >
+        {label}
+      </span>
+      {source.shortFingerprint ? (
+        <span className="font-mono tabular-nums text-text-muted">
+          {t('localTopo.badge.fingerprint', { short: source.shortFingerprint })}
+        </span>
+      ) : null}
+    </span>
+  );
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -63,6 +153,7 @@ export function DashboardContextBar({
   activeChips,
   onClearAllFilters,
   filterTrigger,
+  topoSource,
 }: DashboardContextBarProps) {
   const { t, i18n } = useTranslation();
   const language = i18n.resolvedLanguage ?? i18n.language;
@@ -95,6 +186,7 @@ export function DashboardContextBar({
             <span className="text-text-muted">{t('dashboard.context.topo')}:</span>
             <strong className="font-medium text-text-primary">{topoName || '—'}</strong>
           </span>
+          {topoSource ? <TopoSourceBadge source={topoSource} /> : null}
           {sectionLengthText ? (
             <span className="inline-flex items-center gap-1.5">
               <span className="text-text-muted">{t('dashboard.context.section_length')}:</span>

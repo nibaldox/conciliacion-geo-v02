@@ -11,7 +11,7 @@ import type { Data, Layout, Config, Shape } from 'plotly.js';
 import { useMeshInfo, useResults, useSections, useSettings } from '../../api/hooks';
 import type { PlanColorBy } from './planColors';
 import { SelectedSectionPanel } from './dashboard/DashboardRail';
-import { DashboardContextBar } from './dashboard/DashboardContextBar';
+import { DashboardContextBar, selectLoadedTopoSha, topoSourceFromLocalState } from './dashboard/DashboardContextBar';
 import { CoverageBanner } from './dashboard/CoverageBanner';
 import { DirectionalSummary } from './dashboard/DirectionalSummary';
 import { LevelComplianceTable } from './dashboard/LevelComplianceTable';
@@ -27,6 +27,7 @@ import { DEFAULT_TOLERANCES } from '../../utils/constants';
 import { formatLocaleNumber, formatLocalePercent } from '../../utils/format';
 import { useSession } from '../../stores/session';
 import { useBenchFocus } from '../../stores/benchFocus';
+import { useLocalTopo } from '../../stores/localTopo';
 import type { ComparisonResult } from '../../api/types';
 import {
   BENCH_SCORE_MAX,
@@ -575,6 +576,8 @@ export function Dashboard() {
   const { data: sections } = useSections();
   const designMeshId = useSession((s) => s.designMeshId);
   const topoMeshId = useSession((s) => s.topoMeshId);
+  const demoMode = useSession((s) => s.demoMode);
+  const loadedTopoSha = useLocalTopo(selectLoadedTopoSha);
   const { data: designMeshInfo } = useMeshInfo(designMeshId ?? null);
   const { data: topoMeshInfo } = useMeshInfo(topoMeshId ?? null);
   const setSelectedProfile = useSession((s) => s.setSelectedSection);
@@ -812,6 +815,7 @@ export function Dashboard() {
       <DashboardContextBar
         designName={designMeshInfo?.filename ?? null}
         topoName={topoMeshInfo?.filename ?? null}
+        topoSource={topoSourceFromLocalState(topoMeshId, loadedTopoSha, demoMode)}
         sectionLengthM={sectionLengthM}
         tolerances={tolerances}
         activeChips={activeFilterChips}
