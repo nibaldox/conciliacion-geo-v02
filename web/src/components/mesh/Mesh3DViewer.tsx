@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCanvasHidden } from '../ai-chat/canvasVisibility';
-import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
+import { useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
+import { ViewerCanvas } from './ViewerCanvas';
 import { Html, OrbitControls, GizmoHelper, GizmoViewport } from '@react-three/drei';
 import * as THREE from 'three';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
@@ -1184,7 +1185,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   );
 
   const canvasNode = (
-    <Canvas
+    <ViewerCanvas
       frameloop={canvasHidden ? 'never' : 'always'}
       camera={{ fov: 50, near: 1, far: 50000 }}
       dpr={[1, 1.75]}
@@ -1217,7 +1218,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
         />
         <Html position={[0, 0, -52]} center style={{ color: 'var(--color-text-primary)', fontWeight: 700, pointerEvents: 'none' }}>N</Html>
       </GizmoHelper>}
-    </Canvas>
+    </ViewerCanvas>
   );
 
   const loadingNode = (
