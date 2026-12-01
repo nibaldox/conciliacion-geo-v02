@@ -98,11 +98,19 @@ export function createSurfaceRaster(vertices: VerticesResponse, projection: Proj
       context.save(); context.beginPath();
       context.rect(projection.left, projection.top, (projection.xMax - projection.xMin) * projection.scale, (projection.yMax - projection.yMin) * projection.scale);
       context.clip();
-      if (vertices.faces?.length) {
-        for (const face of vertices.faces) {
-          if (face.length !== 3) continue;
-          const [a, b, c] = face as [number, number, number];
-          if (a < 0 || b < 0 || c < 0 || a >= vertices.x.length || b >= vertices.x.length || c >= vertices.x.length) continue;
+      const flat = vertices.flatFaces && vertices.flatFaces.length >= 3 ? vertices.flatFaces : null;
+      const nested = flat ? undefined : vertices.faces;
+      if (flat || nested?.length) {
+        const vertexCount = vertices.x.length;
+        const faceCount = flat ? Math.floor(flat.length / 3) : nested!.length;
+        for (let i = 0; i < faceCount; i++) {
+          let a: number | undefined, b: number | undefined, c: number | undefined;
+          if (flat) { a = flat[3 * i]; b = flat[3 * i + 1]; c = flat[3 * i + 2]; } else {
+            const face = nested![i]!;
+            if (face.length !== 3) continue;
+            a = face[0]; b = face[1]; c = face[2];
+          }
+          if (a === undefined || b === undefined || c === undefined || a < 0 || b < 0 || c < 0 || a >= vertexCount || b >= vertexCount || c >= vertexCount) continue;
           const color = surfaceFaceColor(vertices, a, b, c, zMin, zRange);
           if (color === null) continue;
           context.fillStyle = color; context.beginPath();

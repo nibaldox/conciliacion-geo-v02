@@ -479,10 +479,12 @@ export interface MessageResponse {
 }
 
 export interface VerticesResponse {
-  x: number[];
-  y: number[];
-  z: number[];
+  x: readonly number[] | Float64Array;
+  y: readonly number[] | Float64Array;
+  z: readonly number[] | Float64Array;
   faces?: number[][];
+  /** Caras planas: 3 índices de vértice por triángulo (malla local del visor). Tiene prioridad sobre `faces`. */
+  flatFaces?: Uint32Array;
 }
 
 export interface ContourLine {

@@ -53,3 +53,57 @@ it('reuses asynchronous raster work and evicts the oldest of four projections', 
     expect(revoke).toHaveBeenCalledWith('blob:1');
   } finally { create.mockRestore(); }
 });
+
+// --- F4.12: la planta dibuja triángulos desde flatFaces --------------------------------------
+
+describe('plan raster with flat faces', () => {
+  const projection = { width: 10, height: 10, xMin: 0, yMin: 0, xMax: 4, yMax: 4, scale: 1, left: 0, top: 0 };
+
+  async function rasterCalls(mesh: Parameters<typeof createSurfaceRaster>[0]) {
+    const calls: string[] = [];
+    const record = (name: string) => (...args: unknown[]) => { calls.push(`${name}(${args.join(',')})`); };
+    const context = {
+      save: record('save'), beginPath: record('beginPath'), rect: record('rect'), clip: record('clip'), restore: record('restore'),
+      moveTo: record('moveTo'), lineTo: record('lineTo'), closePath: record('closePath'), fill: record('fill'), fillRect: record('fillRect'),
+      fillStyle: '' as string,
+    };
+    const toBlob = vi.fn((callback: BlobCallback) => callback(new Blob(['png'])));
+    const element = document.createElement.bind(document);
+    const create = vi.spyOn(document, 'createElement').mockImplementation(((name: string) => name === 'canvas' ? { getContext: () => context, toBlob } : element(name)) as typeof document.createElement);
+    Object.defineProperty(URL, 'createObjectURL', { value: vi.fn(() => 'blob:flat'), configurable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), configurable: true });
+    try { await createSurfaceRaster(mesh, projection); } finally { create.mockRestore(); }
+    return calls;
+  }
+
+  const x = [0, 4, 0, 4], y = [0, 0, 4, 4], z = [0, 1, 2, 5];
+
+  it('draws shaded triangles from flatFaces, not 2x2 grey points', async () => {
+    const calls = await rasterCalls({ x, y, z, flatFaces: new Uint32Array([0, 1, 2, 1, 3, 2]) });
+    expect(calls.filter((call) => call.startsWith('fill('))).toHaveLength(2);
+    expect(calls.filter((call) => call.startsWith('moveTo('))).toHaveLength(2);
+    expect(calls.filter((call) => call.startsWith('lineTo('))).toHaveLength(4);
+    expect(calls.some((call) => call.startsWith('fillRect('))).toBe(false);
+  });
+
+  it('draws the same path from flatFaces and from faces, with Float64Array coordinates', async () => {
+    const fromFaces = await rasterCalls({ x, y, z, faces: [[0, 1, 2], [1, 3, 2]] });
+    const fromFlat = await rasterCalls({ x: Float64Array.from(x), y: Float64Array.from(y), z: Float64Array.from(z), flatFaces: new Uint32Array([0, 1, 2, 1, 3, 2]) });
+    expect(fromFlat).toEqual(fromFaces);
+    expect(fromFlat.filter((call) => call.startsWith('fill('))).toHaveLength(2);
+  });
+
+  it('skips out-of-range, degenerate and partial flat triangles', async () => {
+    const calls = await rasterCalls({ x, y, z: [0, 0, 0, 0], flatFaces: new Uint32Array([0, 1, 2, 0, 1, 99, 1, 3, 2, 3, 2]) });
+    // La cara 0 es plana en z pero no degenerada; la 1 tiene índice fuera de rango; la 2 es válida; el resto (2 índices) se ignora.
+    expect(calls.filter((call) => call.startsWith('fill('))).toHaveLength(2);
+    expect(calls.some((call) => call.startsWith('fillRect('))).toBe(false);
+  });
+
+  it('keeps grey points only when there are neither flatFaces nor faces', async () => {
+    const withNeither = await rasterCalls({ x, y, z });
+    expect(withNeither.filter((call) => call.startsWith('fillRect('))).toHaveLength(4);
+    const withEmpty = await rasterCalls({ x, y, z, flatFaces: new Uint32Array(0), faces: [] });
+    expect(withEmpty.filter((call) => call.startsWith('fillRect('))).toHaveLength(4);
+  });
+});
