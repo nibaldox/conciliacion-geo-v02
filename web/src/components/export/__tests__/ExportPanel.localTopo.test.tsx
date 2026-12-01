@@ -79,8 +79,8 @@ describe('ExportPanel — errores de topografía local', () => {
 
   it('un código sin texto en es.json conserva el aviso genérico', async () => {
     const sync = (es as { localTopo: { sync: { error: Record<string, string> } } }).localTopo.sync.error;
-    expect(sync.topo_server_mesh_exists).toBeUndefined();
-    const alert = await failWord(codeError('topo_server_mesh_exists'), localMeshId('a'.repeat(64)));
+    expect(sync.unlisted_server_code).toBeUndefined();
+    const alert = await failWord(codeError('unlisted_server_code'), localMeshId('a'.repeat(64)));
     expect(alert).toHaveTextContent('export.error_word');
   });
 

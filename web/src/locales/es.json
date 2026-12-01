@@ -2121,6 +2121,7 @@
       "error": {
         "topo_fingerprint_mismatch": "La topografía de este equipo no coincide con la registrada en el servidor (la huella es distinta).",
         "cutter_version_mismatch": "El servidor y este navegador usan versiones distintas del cortador de perfiles. Recargue la aplicación.",
+        "topo_server_mesh_exists": "Ya hay una topografía guardada en el servidor para esta sesión. Reemplácela desde la zona de carga para usar la de este equipo.",
         "profile_body_too_large": "Un lote de perfiles supera el tamaño máximo que acepta el servidor.",
         "profile_batch_invalid": "El servidor rechazó un lote de perfiles por no ser válido.",
         "topo_local_not_registered": "La sesión no tiene una topografía local registrada en el servidor.",

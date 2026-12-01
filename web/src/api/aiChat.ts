@@ -372,6 +372,7 @@ const DOWNLOAD_FAILED_NOTICE_KEY = 'aiChat.notice.download_failed';
 const TOPO_SYNC_ERROR_CODES: readonly string[] = [
   'topo_fingerprint_mismatch',
   'cutter_version_mismatch',
+  'topo_server_mesh_exists',
   'profile_body_too_large',
   'profile_batch_invalid',
   'topo_local_not_registered',

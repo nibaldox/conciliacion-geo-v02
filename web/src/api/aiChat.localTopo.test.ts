@@ -175,8 +175,14 @@ describe('exportDownloadNoticeKey', () => {
     expect(exportDownloadNoticeKey(new Error('export_download_failed_500'))).toBe(
       'aiChat.notice.download_failed',
     );
-    expect(exportDownloadNoticeKey(new ExportDownloadError('x', 'topo_server_mesh_exists'))).toBe(
+    expect(exportDownloadNoticeKey(new ExportDownloadError('x', 'unlisted_server_code'))).toBe(
       'aiChat.notice.download_failed',
+    );
+  });
+
+  it('topo_server_mesh_exists usa su clave propia (no el aviso genérico)', () => {
+    expect(exportDownloadNoticeKey(new ExportDownloadError('x', 'topo_server_mesh_exists'))).toBe(
+      'localTopo.sync.error.topo_server_mesh_exists',
     );
   });
 
@@ -212,7 +218,10 @@ describe('topoExportErrorKey', () => {
     expect(topoExportErrorKey('out_of_memory')).toBe('localTopo.error.out_of_memory');
     expect(topoExportErrorKey('engine_unavailable')).toBe('localTopo.error.engine_unavailable');
     expect(topoExportErrorKey('sync_failed')).toBe('localTopo.error.generic');
-    expect(topoExportErrorKey('topo_server_mesh_exists')).toBeNull();
+    expect(topoExportErrorKey('topo_server_mesh_exists')).toBe(
+      'localTopo.sync.error.topo_server_mesh_exists',
+    );
+    expect(topoExportErrorKey('unlisted_server_code')).toBeNull();
     expect(topoExportErrorKey('constructor')).toBeNull();
     expect(topoExportErrorKey(undefined)).toBeNull();
   });
@@ -228,6 +237,7 @@ describe('topoExportErrorKey', () => {
       'profile_rejected',
       'plan_grid_spec_mismatch',
       'plan_grid_invalid',
+      'topo_server_mesh_exists',
       'out_of_memory',
       'engine_unavailable',
       'sync_failed',

@@ -196,6 +196,11 @@ const LOCAL_TOPO_KEYS: Pair[] = [
     'The plan grid layout defined by the server is not valid.',
   ],
   [
+    'localTopo.sync.error.topo_server_mesh_exists',
+    'Ya hay una topografía guardada en el servidor para esta sesión. Reemplácela desde la zona de carga para usar la de este equipo.',
+    'There is already a topography stored on the server for this session. Replace it from the upload area to use the one on this computer.',
+  ],
+  [
     'localTopo.process.blocked',
     'Faltan perfiles de topografía. Cargue la topografía en este equipo para continuar.',
     'Topography profiles are missing. Load the topography on this computer to continue.',

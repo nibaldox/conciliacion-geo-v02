@@ -2121,6 +2121,7 @@
       "error": {
         "topo_fingerprint_mismatch": "The topography on this computer does not match the one registered on the server (the fingerprint is different).",
         "cutter_version_mismatch": "The server and this browser use different versions of the profile cutter. Reload the application.",
+        "topo_server_mesh_exists": "There is already a topography stored on the server for this session. Replace it from the upload area to use the one on this computer.",
         "profile_body_too_large": "A batch of profiles exceeds the maximum size the server accepts.",
         "profile_batch_invalid": "The server rejected a batch of profiles because it was not valid.",
         "topo_local_not_registered": "The session has no local topography registered on the server.",
