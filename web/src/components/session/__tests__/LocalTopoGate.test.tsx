@@ -310,6 +310,58 @@ describe('LocalTopoGate', () => {
     await waitFor(() => expect(gateNode()).toBeNull());
   });
 
+  describe('el reemplazo decide con el resultado de su corrida (W10C-01)', () => {
+    async function openMismatch() {
+      await needsReload(stlFile('a.stl', 1));
+      renderGate();
+      await userEvent.upload(gateNode()!.querySelector('input[type="file"]') as HTMLInputElement, stlFile('otro.stl', 7));
+      await waitFor(() => expect(gateNode()?.getAttribute('data-state')).toBe('mismatch'));
+      invalidate.mockClear();
+      return screen.getByRole('button', { name: es.localTopo.reload.replace });
+    }
+
+    it.each(['superseded', 'aborted'] as const)(
+      'con %s no invalida aunque el store quede en ready de otra topografía',
+      async (status) => {
+        const replace = await openMismatch();
+        const loadFile = vi.spyOn(holder.controller!, 'loadFile').mockImplementation(async () => {
+          useLocalTopo.setState({ status: 'ready' });
+          return { status };
+        });
+        await userEvent.click(replace);
+        await waitFor(() => expect(loadFile).toHaveBeenCalledTimes(1));
+        await waitFor(() => expect(screen.queryByRole('button', { name: es.localTopo.reload.replace })).toBeNull());
+        expect(invalidate).not.toHaveBeenCalled();
+      },
+    );
+
+    it('con error no invalida', async () => {
+      const replace = await openMismatch();
+      const loadFile = vi.spyOn(holder.controller!, 'loadFile').mockResolvedValue({
+        status: 'error',
+        error: { code: 'registration_failed', message: 'x' },
+      });
+      await userEvent.click(replace);
+      await waitFor(() => expect(loadFile).toHaveBeenCalledTimes(1));
+      expect(invalidate).not.toHaveBeenCalled();
+    });
+
+    it('con ready invalida usando el resultado, aunque el store ya no esté en ready', async () => {
+      const replace = await openMismatch();
+      const info = await fingerprintOf(stlFile('otro.stl', 7));
+      const loadFile = vi.spyOn(holder.controller!, 'loadFile').mockImplementation(async () => {
+        useLocalTopo.setState({ status: 'needs_reload' });
+        return { status: 'ready', info };
+      });
+      await userEvent.click(replace);
+      await waitFor(() => expect(loadFile).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(invalidate).toHaveBeenCalled());
+      const keys = invalidate.mock.calls.map((call: unknown[]) => JSON.stringify((call[0] as { queryKey: unknown }).queryKey));
+      expect(keys).toContain(JSON.stringify(['meshes']));
+      expect(keys).toContain(JSON.stringify(['process-status']));
+    });
+  });
+
   it('el reemplazo invalida también en modo demo (force) las consultas dependientes de secciones', async () => {
     await needsReload(stlFile('a.stl', 1));
     useSession.setState({ demoMode: true });

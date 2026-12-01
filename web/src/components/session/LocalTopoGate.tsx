@@ -15,7 +15,7 @@ import { useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
 import { getLocalTopoController } from '../../localTopo/controller';
-import { shortFingerprint, type LocalTopoState } from '../../localTopo/contract';
+import { shortFingerprint, type LoadFileResult, type LocalTopoState } from '../../localTopo/contract';
 import { invalidateSectionDependents } from '../../api/hooks';
 import { useLocalTopo } from '../../stores/localTopo';
 import { Button } from '../ui/Button';
@@ -95,13 +95,15 @@ export function LocalTopoGate({ className = '' }: { className?: string }) {
     if (!file || replacingRef.current) return;
     replacingRef.current = true;
     setReplacing(true);
+    let result: LoadFileResult;
     try {
-      await getLocalTopoController().loadFile(file);
+      result = await getLocalTopoController().loadFile(file);
     } finally {
       replacingRef.current = false;
       setReplacing(false);
     }
-    if (useLocalTopo.getState().status !== 'ready') return;
+    // Solo cuenta lo que esta corrida logró: el store puede ser ya de otra topografía.
+    if (result.status !== 'ready') return;
     invalidateSectionDependents(queryClient, { force: true });
     for (const key of REPLACE_EXTRA_INVALIDATED_KEYS) {
       void queryClient.invalidateQueries({ queryKey: [key] });

@@ -55,6 +55,20 @@ export interface LocalTopoSyncState {
   total: number;
 }
 
+/**
+ * Resultado de ESTA corrida de `loadFile` (no del estado global): quien llama decide con él,
+ * porque el store puede pertenecer ya a otra topografía.
+ *  - `ready`: la corrida llegó a `markReady`; `info` es la del archivo cargado.
+ *  - `error`: falló; `error` es el código y mensaje que dejó en el estado.
+ *  - `aborted`: cancelada por la señal o por `clear()`.
+ *  - `superseded`: otra operación (carga, `restore`, `verifyAndAdopt`) la desplazó.
+ */
+export type LoadFileResult =
+  | { status: 'ready'; info: LoadedTopo }
+  | { status: 'error'; error: { code: string; message: string } }
+  | { status: 'aborted' }
+  | { status: 'superseded' };
+
 export type HeatmapSyncState = 'idle' | 'preparing' | 'error';
 
 export interface LocalTopoState {

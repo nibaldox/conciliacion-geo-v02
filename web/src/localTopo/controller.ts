@@ -34,6 +34,7 @@ import {
   isTopoErrorCode,
   localMeshId,
   type ExpectedTopo,
+  type LoadFileResult,
   type LocalTopoState,
   type TopoCatalog,
   type TopoLocalRegister,
@@ -73,7 +74,7 @@ export interface CallOptions {
 
 export interface LocalTopoController {
   /** Carga un STL: motor → huella → catálogo → servidor → `topoMeshId`. */
-  loadFile(file: File, options?: LoadFileOptions): Promise<void>;
+  loadFile(file: File, options?: LoadFileOptions): Promise<LoadFileResult>;
   /**
    * Recupera la topografía de una sesión: busca los bytes en el catálogo por
    * huella (`ready`) o queda en `needs_reload` pidiendo el archivo de nuevo.
@@ -155,6 +156,10 @@ interface Run {
   expected: ExpectedTopo | null;
   /** Quita el listener de la señal externa; se llama al terminar la corrida. */
   end: () => void;
+  /** Otra operación empezó mientras esta seguía vigente (distingue «desplazada» de «cancelada»). */
+  displaced: boolean;
+  /** Error que `fail` dejó en el estado por culpa de ESTA corrida. */
+  failure: { code: string; message: string } | null;
 }
 
 /** Códigos del motor que culpan al archivo (no al navegador): bytes inservibles. */
@@ -174,6 +179,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
 
   let generation = 0;
   let controller: AbortController | null = null;
+  let currentRun: Run | null = null;
   let active: ActiveTopo | null = null;
   /**
    * Último registro conocido de la topografía local en el servidor (`expected`
@@ -189,6 +195,8 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
   const superseded = (run: Run): boolean => run.id !== generation;
 
   function beginRun(external: AbortSignal | undefined, expected: ExpectedTopo | null): Run {
+    // La corrida anterior queda desplazada, salvo que ya estuviera cancelada (señal o `clear`).
+    if (currentRun && !currentRun.signal.aborted) currentRun.displaced = true;
     controller?.abort();
     const own = new AbortController();
     controller = own;
@@ -202,7 +210,15 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
         end = () => external.removeEventListener('abort', onAbort);
       }
     }
-    return { id: generation, signal: own.signal, expected, end };
+    const run: Run = { id: generation, signal: own.signal, expected, end, displaced: false, failure: null };
+    currentRun = run;
+    return run;
+  }
+
+  /** Resultado de una corrida que se detuvo sin llegar a `markReady` ni fallar. */
+  function stoppedResult(run: Run): LoadFileResult {
+    if (run.failure) return { status: 'error', error: run.failure };
+    return run.displaced ? { status: 'superseded' } : { status: 'aborted' };
   }
 
   async function disposeSafely(engine: TopoEngine, handle: number): Promise<void> {
@@ -348,11 +364,13 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
       // `loadFile` fallido: se vuelve al registro previo (el motor viejo ya se liberó).
       const previous = previousRegistry();
       if (previous) {
+        run.failure = described;
         settleNeedsReload(previous, described);
         return;
       }
       dropLocalMesh();
     }
+    run.failure = described;
     store.getState().patch({
       ...initialLocalTopoState,
       expected: store.getState().expected,
@@ -452,27 +470,31 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
 
   // -------------------------------------------------------------------------
 
-  async function loadFile(file: File, options: LoadFileOptions = {}): Promise<void> {
+  async function loadFile(file: File, options: LoadFileOptions = {}): Promise<LoadFileResult> {
     const run = beginRun(options.signal, null);
     try {
-      await runLoadFile(run, file, options);
+      return await runLoadFile(run, file, options);
     } finally {
       run.end();
     }
   }
 
-  async function runLoadFile(run: Run, file: File, options: LoadFileOptions): Promise<void> {
+  async function runLoadFile(
+    run: Run,
+    file: File,
+    options: LoadFileOptions,
+  ): Promise<LoadFileResult> {
     await releaseActive();
-    if (await shouldStop(run, null)) return;
+    if (await shouldStop(run, null)) return stoppedResult(run);
     markBeginning(file.name, null);
 
     const opened = await openInEngine(run, file);
-    if (!opened) return;
+    if (!opened) return stoppedResult(run);
     const { owned, info } = opened;
 
     try {
       await saveToCatalog(file, info);
-      if (await shouldStop(run, owned)) return;
+      if (await shouldStop(run, owned)) return stoppedResult(run);
 
       const engineInfo = await owned.engine.info();
       const body: TopoLocalRegister = {
@@ -492,12 +514,13 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
         registry = expectedOf(file.name, info);
         session.getState().setTopoMeshId(localMeshId(info.sha256));
       }
-      if (await shouldStop(run, owned)) return;
+      if (await shouldStop(run, owned)) return stoppedResult(run);
     } catch (error) {
       await fail(run, owned, error);
-      return;
+      return stoppedResult(run);
     }
     markReady(file, info, null);
+    return { status: 'ready', info };
   }
 
   async function restore(expected: ExpectedTopo, options: CallOptions = {}): Promise<void> {

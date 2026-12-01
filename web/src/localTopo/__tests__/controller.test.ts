@@ -374,6 +374,189 @@ describe('loadFile', () => {
 });
 
 // ---------------------------------------------------------------------------
+// loadFile: resultado propio de la corrida (W10C-01)
+// ---------------------------------------------------------------------------
+
+describe('loadFile: resultado de la corrida', () => {
+  /** Frena `catalog.save` del archivo indicado hasta llamar a `release()`. */
+  function holdSave(name: string): { release: () => void; reached: Promise<void> } {
+    let release!: () => void;
+    let reached!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const reachedPromise = new Promise<void>((resolve) => (reached = resolve));
+    const original = catalog.save.bind(catalog);
+    catalog.save = async (file, meta, pin) => {
+      if (file.name === name) {
+        reached();
+        await gate;
+      }
+      return original(file, meta, pin);
+    };
+    return { release, reached: reachedPromise };
+  }
+
+  it('ready: devuelve la info de ESTA corrida (la misma que queda en el store)', async () => {
+    const file = stlFile('topo.stl', 1);
+    const expected = await fingerprintOf(file);
+
+    const result = await controller.loadFile(file);
+
+    expect(result.status).toBe('ready');
+    if (result.status !== 'ready') return;
+    expect(result.info.sha256).toBe(expected.sha256);
+    expect(result.info.nFaces).toBe(expected.nFaces);
+    expect(result.info).toBe(useLocalTopo.getState().info);
+  });
+
+  it('error: devuelve el código y el mensaje que fail deja en el estado', async () => {
+    engine.failWith = new EngineError('out_of_memory');
+    const result = await controller.loadFile(stlFile('topo.stl', 1));
+
+    const stored = useLocalTopo.getState().error;
+    expect(result).toEqual({ status: 'error', error: { code: 'out_of_memory', message: stored?.message } });
+    expect(stored?.code).toBe('out_of_memory');
+  });
+
+  it('error: unsupported_format y topo_server_mesh_exists conservan su código', async () => {
+    const unsupported = await controller.loadFile(new File([new Uint8Array(200)], 'malla.txt'));
+    expect(unsupported).toMatchObject({ status: 'error', error: { code: 'unsupported_format' } });
+
+    register.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 409, data: { detail: { code: 'topo_server_mesh_exists' } } },
+    });
+    const exists = await controller.loadFile(stlFile('topo.stl', 1));
+    expect(exists).toMatchObject({ status: 'error', error: { code: 'topo_server_mesh_exists' } });
+    expect(useLocalTopo.getState().error?.code).toBe('topo_server_mesh_exists');
+  });
+
+  it('error: un fallo que vuelve a needs_reload (registro previo) sigue siendo error de esta corrida', async () => {
+    await controller.loadFile(stlFile('a.stl', 1));
+    engine.failWith = new EngineError('out_of_memory');
+    const result = await controller.loadFile(stlFile('b.stl', 2));
+
+    expect(useLocalTopo.getState().status).toBe('needs_reload');
+    expect(result).toMatchObject({ status: 'error', error: { code: 'out_of_memory' } });
+  });
+
+  it('aborted: por señal antes de terminar', async () => {
+    const ac = new AbortController();
+    const p = controller.loadFile(stlFile('topo.stl', 1), { signal: ac.signal });
+    ac.abort();
+    expect(await p).toEqual({ status: 'aborted' });
+  });
+
+  it('aborted: por señal durante el catálogo (antes del PUT)', async () => {
+    const ac = new AbortController();
+    catalog.save = async (_file, meta) => {
+      ac.abort();
+      return { ...meta, saved_at: 'x', last_used_at: 'x', backend: 'memory' } satisfies TopoStoreEntry;
+    };
+    expect(await controller.loadFile(stlFile('topo.stl', 1), { signal: ac.signal })).toEqual({
+      status: 'aborted',
+    });
+  });
+
+  it('aborted: por clear() mientras espera el catálogo', async () => {
+    const held = holdSave('topo.stl');
+    const p = controller.loadFile(stlFile('topo.stl', 1));
+    await held.reached;
+    const cleared = controller.clear();
+    held.release();
+    await cleared;
+    expect(await p).toEqual({ status: 'aborted' });
+    expect(useLocalTopo.getState().status).toBe('idle');
+  });
+
+  it('aborted: por clear() mientras espera el registro en el servidor', async () => {
+    let release!: () => void;
+    let reached!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const reachedPromise = new Promise<void>((resolve) => (reached = resolve));
+    register.mockImplementationOnce(async () => {
+      reached();
+      await gate;
+      return { registered: true, changed: true, invalidated: false };
+    });
+    const p = controller.loadFile(stlFile('topo.stl', 1));
+    await reachedPromise;
+    const cleared = controller.clear();
+    release();
+    await cleared;
+    expect(await p).toEqual({ status: 'aborted' });
+  });
+
+  it('superseded: otra carga la desplaza mientras espera el catálogo', async () => {
+    const held = holdSave('a.stl');
+    const a = controller.loadFile(stlFile('a.stl', 1));
+    await held.reached;
+    const b = await controller.loadFile(stlFile('b.stl', 2));
+    held.release();
+
+    expect(b.status).toBe('ready');
+    expect(await a).toEqual({ status: 'superseded' });
+    // El store pertenece a la segunda carga.
+    expect(useLocalTopo.getState().filename).toBe('b.stl');
+    expect(useLocalTopo.getState().status).toBe('ready');
+  });
+
+  it('superseded: otra carga la desplaza mientras espera el registro en el servidor', async () => {
+    let release!: () => void;
+    let reached!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const reachedPromise = new Promise<void>((resolve) => (reached = resolve));
+    register.mockImplementationOnce(async () => {
+      reached();
+      await gate;
+      return { registered: true, changed: true, invalidated: false };
+    });
+    const a = controller.loadFile(stlFile('a.stl', 1));
+    await reachedPromise;
+    const b = await controller.loadFile(stlFile('b.stl', 2));
+    release();
+
+    expect(b.status).toBe('ready');
+    expect(await a).toEqual({ status: 'superseded' });
+    expect(useLocalTopo.getState().filename).toBe('b.stl');
+  });
+
+  it('superseded: un fallo de la corrida desplazada no se informa como error', async () => {
+    let rejectPut!: (reason: unknown) => void;
+    let reached!: () => void;
+    const reachedPromise = new Promise<void>((resolve) => (reached = resolve));
+    register.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPut = reject;
+          reached();
+        }),
+    );
+    const a = controller.loadFile(stlFile('a.stl', 1));
+    await reachedPromise;
+    const b = await controller.loadFile(stlFile('b.stl', 2));
+    rejectPut(new Error('boom'));
+
+    expect(b.status).toBe('ready');
+    expect(await a).toEqual({ status: 'superseded' });
+    expect(useLocalTopo.getState().status).toBe('ready');
+  });
+
+  it('superseded: restore() desplaza a una carga en curso', async () => {
+    const held = holdSave('a.stl');
+    const a = controller.loadFile(stlFile('a.stl', 1));
+    await held.reached;
+    const other = stlFile('b.stl', 2);
+    const known = await fingerprintOf(other);
+    catalog.files.set(known.sha256, other);
+    await controller.restore(expectedFrom(known, 'b.stl'));
+    held.release();
+
+    expect(await a).toEqual({ status: 'superseded' });
+    expect(useLocalTopo.getState().filename).toBe('b.stl');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // clear
 // ---------------------------------------------------------------------------
 
