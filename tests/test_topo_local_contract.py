@@ -602,6 +602,23 @@ def test_plan_grid_key_rejects_non_finite(slot, bad):
         c.plan_grid_key(*args)
 
 
+@pytest.mark.parametrize("slot", [4, 5])
+@pytest.mark.parametrize(
+    "bad",
+    [True, False, float("inf"), -float("inf"), float("nan"), 3.0, 3.5, "3", None, np.bool_(True)],
+)
+def test_plan_grid_key_requires_real_integer_nx_ny(slot, bad):
+    """W0C-02: ``bool``, ``float`` e ``inf`` en nx/ny dan ValueError (nunca OverflowError)."""
+    args = [SHA, 1.0, 2.0, 5.0, 3, 3]
+    args[slot] = bad
+    with pytest.raises(ValueError):
+        c.plan_grid_key(*args)
+
+
+def test_plan_grid_key_still_accepts_numpy_integers():
+    assert c.plan_grid_key(SHA, 0.0, 0.0, 5.0, np.int32(3), np.int64(4)) == c.plan_grid_key(SHA, 0.0, 0.0, 5.0, 3, 4)
+
+
 def test_plan_grid_key_rejects_bad_inputs():
     for args in (
         (SHA.upper(), 0.0, 0.0, 5.0, 3, 3),
@@ -696,6 +713,24 @@ def test_unknown_fields_are_rejected():
     z = np.zeros((2, 2), dtype=np.float32)
     with pytest.raises(c.TopoLocalError):
         c.parse_tpg1(_tpg(z, extra=1))
+
+
+@pytest.mark.parametrize("bad", ["26", True, False, 26.0, None])
+def test_engine_info_fp_mode_is_strict_int(bad):
+    """``fp_mode`` solo acepta enteros reales: ni texto ``"26"`` ni ``True``."""
+    with pytest.raises(Exception):
+        c.EngineInfo(kind="wasm", version="0.1.0", fp_mode=bad)
+    with pytest.raises(Exception):
+        c.EngineInfo.model_validate({"kind": "wasm", "version": "0.1.0", "fp_mode": bad})
+    with pytest.raises(Exception):
+        c.TopoLocalRegister.model_validate(
+            dict(
+                sha256=SHA, filename="t.stl", size_bytes=1, n_vertices=3, n_faces=1,
+                bounds=dict(xmin=0, xmax=1, ymin=0, ymax=1, zmin=0, zmax=1),
+                engine={"kind": "wasm", "version": "0.1.0", "fp_mode": bad},
+            )
+        )
+    assert c.EngineInfo(kind="wasm", version="0.1.0", fp_mode=26).fp_mode == 26
 
 
 def test_engine_info_rejects_unknown_fields_and_empty_version():

@@ -16,7 +16,7 @@ import numpy as np
 import trimesh
 from core import load_mesh
 
-from api.topo_local_contract import PlanGrid, TopoLocalRegister, TpfItem
+from api.topo_local_contract import PlanGrid, TopoLocalError, TopoLocalRegister, TpfItem
 
 _DATA_DIR = Path(
     os.environ.get(
@@ -1096,11 +1096,21 @@ def invalidate_analysis(session_id: str) -> None:
     list changes. Both tables are cleared and the pipeline status returns to
     ``idle`` in a single transaction. Tables guarded by a source/version
     fingerprint (blast uploads, simulations, settings) are left untouched.
+
+    For a session with local topography (``topo_local``) the same transaction
+    also prunes ``topo_profiles`` to the keys of the current sections
+    (promoting them to ``section``) and drops ``topo_plan_grid`` unless its
+    ``grid_key`` is still the expected one (C5 invalidation matrix, row
+    "sections change"). Heatmaps and the registration are kept.
     """
     conn = get_connection()
     try:
         _invalidate_analysis_in(conn, session_id)
+        _prune_topo_in(conn, session_id)
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -1149,12 +1159,25 @@ def _clear_topo_derived_in(conn: sqlite3.Connection, session_id: str) -> None:
     _invalidate_analysis_in(conn, session_id)
 
 
-def register_topo_local(session_id: str, record: TopoLocalRegister | Dict[str, Any]) -> Dict[str, bool]:
+def register_topo_local(
+    session_id: str,
+    record: TopoLocalRegister | Dict[str, Any],
+    replace_server_mesh: bool = False,
+) -> Dict[str, bool]:
     """Register (or replace) the local topography fingerprint of a session.
 
     Same ``sha256`` as the stored one: nothing changes (``changed=False``).
     Otherwise, in one transaction, profiles, plan grid, heatmaps, results and
     extraction cache of the session are dropped and the record is replaced.
+
+    A session has the server topography mesh OR the local record, never both
+    (C5). The check runs inside the same ``BEGIN IMMEDIATE`` transaction as the
+    write: with a server mesh and ``replace_server_mesh=False`` it raises
+    ``TopoLocalError("topo_server_mesh_exists")`` and nothing changes; with
+    ``replace_server_mesh=True`` the ``meshes(type='topo')`` rows are deleted,
+    every derived artifact is cleared and the record is inserted atomically
+    (``changed`` and ``invalidated`` are then always ``True``).
+
     The session must exist (use :func:`get_or_create_session` first);
     ``ValueError`` is raised for an invalid record.
     """
@@ -1162,10 +1185,17 @@ def register_topo_local(session_id: str, record: TopoLocalRegister | Dict[str, A
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        server_mesh = conn.execute(
+            "SELECT id FROM meshes WHERE session_id = ? AND type = 'topo' ORDER BY rowid LIMIT 1", (session_id,)
+        ).fetchone()
+        if server_mesh is not None and not replace_server_mesh:
+            raise TopoLocalError("topo_server_mesh_exists", mesh_id=server_mesh["id"])
         row = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
-        if row is not None and row["sha256"] == reg.sha256:
+        if server_mesh is None and row is not None and row["sha256"] == reg.sha256:
             conn.commit()
             return {"registered": True, "changed": False, "invalidated": False}
+        if server_mesh is not None:
+            conn.execute("DELETE FROM meshes WHERE session_id = ? AND type = 'topo'", (session_id,))
         _clear_topo_derived_in(conn, session_id)
         conn.execute(
             "INSERT INTO topo_local (session_id, sha256, filename, size_bytes, n_vertices, n_faces, bounds, engine) "
@@ -1325,6 +1355,114 @@ def _profile_filter(
         clause += " AND section_key IN (%s)" % ",".join("?" * len(chunk))
         params.extend(chunk)
     return clause, params
+
+
+def _configured_section_keys(lines: List[Any]) -> Dict[str, Optional[str]]:
+    """``section_key -> name`` of the configured ``SectionLine`` (first one wins on duplicates).
+
+    A section that cannot be turned into a wire has no key: it simply keeps
+    no profile.
+    """
+    from core.section_cutter import section_wire
+
+    keys: Dict[str, Optional[str]] = {}
+    for line in lines:
+        try:
+            wire = section_wire(line)
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+            continue
+        keys.setdefault(wire["section_key"], wire["name"])
+    return keys
+
+
+def _prune_profiles_in(
+    conn: sqlite3.Connection, session_id: str, keep: Dict[str, Optional[str]]
+) -> None:
+    """Keep and promote to ``section`` the profiles whose key is in ``keep``; delete the rest."""
+    rows = conn.execute(
+        "SELECT id, section_key, kind, section_name FROM topo_profiles WHERE session_id = ?",
+        (session_id,),
+    ).fetchall()
+    drop: List[int] = []
+    promote: List[int] = []
+    rename: List[Tuple[Optional[str], int]] = []
+    for row in rows:
+        key = row["section_key"]
+        if key not in keep:
+            drop.append(row["id"])
+            continue
+        if row["kind"] != "section":
+            promote.append(row["id"])
+        name = keep[key]
+        if name is not None and row["section_name"] != name:
+            rename.append((name, row["id"]))
+    for i in range(0, len(drop), _SQL_KEY_CHUNK):
+        chunk = drop[i:i + _SQL_KEY_CHUNK]
+        conn.execute(f"DELETE FROM topo_profiles WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+    for i in range(0, len(promote), _SQL_KEY_CHUNK):
+        chunk = promote[i:i + _SQL_KEY_CHUNK]
+        conn.execute(
+            f"UPDATE topo_profiles SET kind = 'section' WHERE id IN ({','.join('?' * len(chunk))})", chunk
+        )
+    conn.executemany("UPDATE topo_profiles SET section_name = ? WHERE id = ?", rename)
+
+
+def prune_topo_profiles(session_id: str, keep_keys: Any) -> None:
+    """Prune the session's profiles to ``keep_keys`` (C5, "sections change" row).
+
+    Rows whose ``section_key`` is kept are promoted to ``kind = 'section'``
+    (a station colliding with a configured section becomes that section);
+    every other row, section or station, is deleted. ``keep_keys`` is an
+    iterable of keys or a mapping ``key -> display name`` (the name then
+    refreshes ``section_name``). Pruning is by key, never by ``kind``.
+    """
+    keep = dict(keep_keys) if isinstance(keep_keys, dict) else {k: None for k in keep_keys}
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _prune_profiles_in(conn, session_id, keep)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _prune_topo_in(conn: sqlite3.Connection, session_id: str) -> None:
+    """Sections changed: prune profiles and plan grid of a local-topography session.
+
+    No-op without a ``topo_local`` record (legacy server-mesh sessions).
+    Runs on the caller's transaction.
+    """
+    local = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
+    if local is None:
+        return
+    from api.topo_local_contract import plan_grid_key
+    from core.report_surface import plan_grid_spec, sections_bounds
+    from core.section_cutter import configured_section_lines
+
+    row = conn.execute("SELECT sections FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    try:
+        sections = json.loads(row["sections"]) if row and row["sections"] else []
+    except ValueError:
+        sections = []
+    if not isinstance(sections, list):
+        sections = []
+    # One construction for keys and bounds: the SectionLine the pipeline cuts
+    # (``length = length_up + length_down`` when both are present).
+    lines = configured_section_lines(sections)
+
+    _prune_profiles_in(conn, session_id, _configured_section_keys(lines))
+
+    spec = plan_grid_spec(sections_bounds(lines))
+    if spec is None:
+        conn.execute("DELETE FROM topo_plan_grid WHERE session_id = ?", (session_id,))
+        return
+    expected = plan_grid_key(local["sha256"], spec.x0, spec.y0, spec.cell_m, spec.nx, spec.ny)
+    conn.execute(
+        "DELETE FROM topo_plan_grid WHERE session_id = ? AND grid_key <> ?", (session_id, expected)
+    )
 
 
 def get_topo_profiles(

@@ -179,9 +179,9 @@ def plan_grid_key(topo_sha256: str, x0: float, y0: float, cell_m: float, nx: int
         raise ValueError("plan_grid_key requires finite x0, y0 and cell_m")
     if vals[2] <= 0:
         raise ValueError("plan_grid_key requires a positive cell_m")
-    nx_i, ny_i = int(nx), int(ny)
-    if nx_i != nx or ny_i != ny or nx_i < 1 or ny_i < 1:
+    if not _is_int(nx) or not _is_int(ny) or nx < 1 or ny < 1:
         raise ValueError("plan_grid_key requires positive integer nx and ny")
+    nx_i, ny_i = int(nx), int(ny)
     x0, y0, cell = (v + 0.0 for v in vals)  # -0.0 + 0.0 == 0.0
     raw = f"{topo_sha256}|{x0:.6f}|{y0:.6f}|{cell:.6f}|{nx_i}|{ny_i}"
     return hashlib.sha256(raw.encode()).hexdigest()[:32]
@@ -223,7 +223,8 @@ class TpfBatch:
 
 
 def _is_int(v: Any) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool)
+    """Entero real: ``int`` o ``numpy.integer``; nunca ``bool``, ``float`` ni ``str``."""
+    return isinstance(v, (int, np.integer)) and not isinstance(v, bool)
 
 
 def _is_number(v: Any) -> bool:

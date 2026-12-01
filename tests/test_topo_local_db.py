@@ -194,6 +194,71 @@ def test_register_other_sha_invalidates_everything(conn):
     assert _count(conn, "topo_profiles", other) == 1
 
 
+def _topo_mesh_ids(conn, sid: str = "s1") -> list[str]:
+    return [r["id"] for r in conn.execute("SELECT id FROM meshes WHERE session_id = ? AND type = 'topo'", (sid,))]
+
+
+def test_register_with_server_mesh_without_replace_conflicts_and_changes_nothing(conn):
+    from api.topo_local_contract import TopoLocalError
+
+    _session()
+    _server_topo()
+    _seed_derived()
+    with pytest.raises(TopoLocalError) as exc:
+        db.register_topo_local("s1", _register())
+    assert exc.value.code == "topo_server_mesh_exists"
+    assert exc.value.detail["mesh_id"] == "m-topo"
+    assert db.get_topo_local("s1") is None
+    assert _topo_mesh_ids(conn) == ["m-topo"]
+    assert _count(conn, "results") == 1 and _count(conn, "topo_profiles") == 1
+
+
+def test_register_replace_server_mesh_is_one_transaction(conn):
+    _session()
+    _server_topo()
+    conn.execute("INSERT INTO meshes(id, session_id, type, filename, data, n_vertices, n_faces, bounds) "
+                 "VALUES ('m-design', 's1', 'design', 'd.stl', x'00', 3, 1, '{}')")
+    conn.commit()
+    _seed_derived()
+    out = db.register_topo_local("s1", _register(), replace_server_mesh=True)
+    assert out == {"registered": True, "changed": True, "invalidated": True}
+    assert _topo_mesh_ids(conn) == []
+    assert conn.execute("SELECT id FROM meshes WHERE id = 'm-design'").fetchone() is not None
+    assert db.get_topo_local("s1")["sha256"] == SHA_A
+    for table in ("topo_profiles", "topo_plan_grid", "horizontal_deviation_results", "results", "extraction_cache"):
+        assert _count(conn, table) == 0, table
+    assert db.get_process_status("s1")["status"] == "idle"
+
+
+def test_register_replace_server_mesh_rolls_back_everything_on_failure(conn, monkeypatch):
+    _session()
+    _server_topo()
+    _seed_derived()
+
+    real = db._invalidate_analysis_in
+
+    def boom(*_a, **_k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(db, "_invalidate_analysis_in", boom)
+    with pytest.raises(RuntimeError):
+        db.register_topo_local("s1", _register(), replace_server_mesh=True)
+    monkeypatch.setattr(db, "_invalidate_analysis_in", real)
+    assert _topo_mesh_ids(conn) == ["m-topo"]
+    assert db.get_topo_local("s1") is None
+    for table in ("topo_profiles", "topo_plan_grid", "horizontal_deviation_results", "results", "extraction_cache"):
+        assert _count(conn, table) == 1, table
+    assert db.get_process_status("s1")["status"] == "completed"
+
+
+def test_register_replace_without_server_mesh_behaves_as_before(conn):
+    _session()
+    out = db.register_topo_local("s1", _register(), replace_server_mesh=True)
+    assert out == {"registered": True, "changed": True, "invalidated": True}
+    again = db.register_topo_local("s1", _register(), replace_server_mesh=True)
+    assert again == {"registered": True, "changed": False, "invalidated": False}
+
+
 def test_delete_topo_local_clears_everything(conn):
     _session()
     db.register_topo_local("s1", _register())
