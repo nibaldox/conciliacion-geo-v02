@@ -21,16 +21,18 @@ import {
   type LoadedTopo,
   type SectionWire,
 } from '../../engine/contract';
+import { setEngine } from '../../engine';
 import { FakeEngine } from '../../engine/fake';
 import { decodeTpf1 } from '../../engine/tpf1';
 import { useSession } from '../../stores/session';
 import { initialLocalTopoState, useLocalTopo } from '../../stores/localTopo';
-import { TPF1_CONTENT_TYPE, type TopoLocalPendingResponse } from '../contract';
+import { TPF1_CONTENT_TYPE, localMeshId, type TopoLocalPendingResponse } from '../contract';
 import {
   PROFILE_BATCH_SIZE,
   SYNC_INVALIDATED_QUERY_KEYS,
   createTopoSync,
   type SyncHttp,
+  type SyncRequestConfig,
   type TopoSyncResult,
 } from '../sync';
 import { useTopoSync, type EnsureProfilesFn } from '../useTopoSync';
@@ -546,6 +548,37 @@ describe('ensureProfiles', () => {
     const viaHook = await sync.ensureProfiles();
     expect(viaHook).toMatchObject({ state: 'skipped', reason: 'pipeline_running' });
     expect(server.pendingCalls).toBe(0);
+  });
+
+  it('integración: useProcess real + ensureProfiles real con local:<sha> no se autobloquea (W9-04)', async () => {
+    const engine = new SpyEngine();
+    const info = await openTopo(engine);
+    setEngine(engine);
+    try {
+      const server = new FakeServer(3, info.sha256);
+      useSession.getState().setTopoMeshId(localMeshId(info.sha256));
+      const get = vi.spyOn(client, 'get').mockImplementation(((url: string, config?: SyncRequestConfig) =>
+        server.http.get(url, config)) as never);
+      const put = vi.spyOn(client, 'put').mockImplementation(((url: string, body: unknown, config?: SyncRequestConfig) =>
+        server.http.put(url, body, config)) as never);
+      const post = vi.spyOn(client, 'post').mockResolvedValue({ data: { status: 'processing' } });
+      const qc = newQueryClient();
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: qc }, children);
+      const { result } = renderHook(() => useProcess(), { wrapper });
+
+      await act(async () => {
+        await result.current.mutateAsync({ resolution: 0.1, face_threshold: 70, berm_threshold: 20 });
+      });
+
+      expect(get).toHaveBeenCalledWith('/topo/local/pending', expect.anything());
+      expect(put).toHaveBeenCalled();
+      expect(server.sectionsReady).toBe(3);
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(post.mock.invocationCallOrder[0]).toBeGreaterThan(put.mock.invocationCallOrder[0]);
+    } finally {
+      setEngine(null);
+    }
   });
 
   it('otras mutaciones pendientes no bloquean la sincronización', async () => {
