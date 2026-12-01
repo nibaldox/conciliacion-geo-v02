@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useQueryClient } from '@tanstack/react-query';
 import {
+  invalidateSectionDependents,
   useCancelDxf,
   useConfirmDxf,
   useInspectDxf,
@@ -12,7 +14,12 @@ import type {
   MeshType,
   UploadResponse,
 } from '../../api/types';
+import { getTopoMode } from '../../localTopo/mode';
+import { localMeshId, type LoadFileResult } from '../../localTopo/contract';
+import { getLocalTopoController } from '../../localTopo/controller';
+import { decideTopoRoute, needsManualUploadConfirmation } from '../../localTopo/routing';
 import { useAIChat } from '../../stores/aiChat';
+import { useLocalTopo } from '../../stores/localTopo';
 import { DEMO_MESH_IDS, useSession } from '../../stores/session';
 import { DxfImportDialog } from '../mesh/DxfImportDialog';
 import { IconMesh } from '../ui/Icons';
@@ -26,6 +33,34 @@ function formatBounds(bounds: Record<string, number>): string {
     `${Number(bounds[min] ?? 0).toFixed(1)}–${Number(bounds[max] ?? 0).toFixed(1)}`;
   return `X ${span('xmin', 'xmax')} · Y ${span('ymin', 'ymax')} · Z ${span('zmin', 'zmax')} m`;
 }
+
+/**
+ * Errores locales que ofrecen la subida manual (botón `upload_action` + confirmación
+ * `localTopo.upload.confirm`); el archivo queda en `fileRef` para la subida.
+ */
+function manualOfferKey(code: string): string | null {
+  switch (code) {
+    case 'unsupported_format':
+      return 'localTopo.error.unsupported_format';
+    case 'out_of_memory':
+      return 'localTopo.error.out_of_memory';
+    case 'engine_unavailable':
+      return 'localTopo.error.engine_unavailable';
+    default:
+      return null;
+  }
+}
+
+/** Mensaje `localTopo.error.*` de un fallo local sin subida manual; el resto cae en `generic`. */
+function localErrorKey(code: string): string {
+  return code === 'invalid_stl' ? 'localTopo.error.invalid_stl' : 'localTopo.error.generic';
+}
+
+const PROGRESS_KEYS: Readonly<Record<string, string>> = {
+  read: 'localTopo.progress.reading',
+  parse: 'localTopo.progress.parsing',
+  hash: 'localTopo.progress.hashing',
+};
 
 function extractDetail(error: unknown): string | null {
   if (typeof error !== 'object' || error === null || !('response' in error)) {
@@ -45,9 +80,17 @@ function extractDetail(error: unknown): string | null {
  * confirmation click. The File object lives in a ref for the duration
  * of the in-flight request only — never in React state and never in
  * localStorage — and the file content is never sent to the model.
+ *
+ * F5.3: a topography file follows the same routing as step 1
+ * (`decideTopoRoute`). A binary STL is read in the browser through the local
+ * controller; ASCII STL and .obj/.ply/.dxf are manual uploads that need an
+ * explicit confirmation, after which the controller is cleared. A local
+ * out-of-memory or engine failure offers the same manual upload. Design meshes
+ * and server mode keep the legacy upload.
  */
 export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<{ role: MeshType }> | null }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const designMeshId = useSession((s) => s.designMeshId);
   const topoMeshId = useSession((s) => s.topoMeshId);
   const setDesignMeshId = useSession((s) => s.setDesignMeshId);
@@ -58,6 +101,12 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
   const [pendingFileName, setPendingFileName] = useState<string | null>(null);
   const [replaceWarn, setReplaceWarn] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** `offer`: el STL local falló y ofrece la subida manual; `confirm`: falta confirmar el envío manual. */
+  const [manualStage, setManualStage] = useState<'offer' | 'confirm' | null>(null);
+  /** Mensaje (clave i18n) de la oferta de subida manual. */
+  const [offerKey, setOfferKey] = useState('localTopo.error.unsupported_format');
+  const [localLoading, setLocalLoading] = useState(false);
+  const localProgress = useLocalTopo((s) => s.progress);
   const [dxfReport, setDxfReport] = useState<DxfInspectResponse | null>(null);
   const [dxfError, setDxfError] = useState<string | null>(null);
   const fileRef = useRef<File | null>(null);
@@ -74,7 +123,7 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
   useEffect(() => {
     if (!roleRequest || requestedRoleRef.current === roleRequest) return;
     requestedRoleRef.current = roleRequest;
-    const blocked = upload.isPending || inspectDxf.isPending || confirmDxf.isPending || fileRef.current !== null || dxfReport !== null || replaceWarn;
+    const blocked = upload.isPending || inspectDxf.isPending || confirmDxf.isPending || localLoading || fileRef.current !== null || dxfReport !== null || replaceWarn || manualStage !== null;
     if (blockedRoleRequestRef.current === roleRequest && !blocked) {
       blockedRoleRequestRef.current = null;
       return;
@@ -86,7 +135,7 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
     blockedRoleRequestRef.current = null;
     setMeshType(roleRequest.role);
     requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(`[data-testid="ai-chat-upload-type-${roleRequest.role}"]`)?.focus());
-  }, [roleRequest, upload.isPending, inspectDxf.isPending, confirmDxf.isPending, dxfReport, replaceWarn]);
+  }, [roleRequest, upload.isPending, inspectDxf.isPending, confirmDxf.isPending, localLoading, dxfReport, replaceWarn, manualStage]);
 
   const currentMeshId = meshType === 'design' ? designMeshId : topoMeshId;
   const hasRealMesh =
@@ -106,7 +155,19 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
     fileRef.current = null;
     setPendingFileName(null);
     setReplaceWarn(false);
+    setManualStage(null);
   }, []);
+
+  /**
+   * Tras subir una topografía al servidor (subida manual o DXF confirmado) se
+   * libera el controlador local: sin Worker vivo ni insignia errónea (M-07.5).
+   * Se llama DESPUÉS de fijar el id del servidor para que `clear()` no lo toque.
+   */
+  const releaseLocalTopo = useCallback(() => {
+    if (meshType !== 'topo') return;
+    if (getTopoMode() !== 'local' && useLocalTopo.getState().status === 'idle') return;
+    void getLocalTopoController().clear().catch(() => undefined);
+  }, [meshType]);
 
   const injectObservation = useCallback(
     (result: UploadResponse) => {
@@ -149,7 +210,10 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
           onSuccess: (result) => {
             clearPendingFile();
             if (meshType === 'design') setDesignMeshId(result.mesh_id);
-            else setTopoMeshId(result.mesh_id);
+            else {
+              setTopoMeshId(result.mesh_id);
+              releaseLocalTopo();
+            }
             injectObservation(result);
           },
           onError: (err) => {
@@ -164,11 +228,93 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
       injectObservation,
       inspectDxf,
       meshType,
+      releaseLocalTopo,
       setDesignMeshId,
       setTopoMeshId,
       t,
       upload,
     ],
+  );
+
+  const loadLocally = useCallback(
+    async (file: File, replaceServerMesh: boolean) => {
+      setLocalLoading(true);
+      let result: LoadFileResult;
+      try {
+        result = await getLocalTopoController().loadFile(file, { replaceServerMesh });
+      } catch {
+        // `loadFile` informa los fallos por el store; una excepción es inesperada y
+        // el store puede conservar una topografía previa: no se reutiliza (W10-05a).
+        setLocalLoading(false);
+        clearPendingFile();
+        setError(t('localTopo.error.generic'));
+        return;
+      }
+      setLocalLoading(false);
+      // Se decide con el resultado de ESTA corrida: el store puede ser ya de otra topografía.
+      if (result.status === 'ready') {
+        const { info } = result;
+        clearPendingFile();
+        // La malla local pasó a ser la vigente: refresca lo que depende de ella (W10-03).
+        invalidateSectionDependents(queryClient, { force: true });
+        void queryClient.invalidateQueries({ queryKey: ['meshes'] });
+        void queryClient.invalidateQueries({ queryKey: ['recent-sessions'] });
+        injectObservation({
+          mesh_id: localMeshId(info.sha256),
+          n_vertices: info.nVertices,
+          n_faces: info.nFaces,
+          bounds: info.bounds,
+        });
+        return;
+      }
+      // `aborted` / `superseded`: otra operación es dueña del estado; no se muestra ni invalida nada.
+      if (result.status !== 'error') {
+        // Solo se suelta el archivo propio: el usuario pudo elegir otro mientras tanto.
+        if (fileRef.current === file) clearPendingFile();
+        return;
+      }
+      const code = result.error.code;
+      const offer = manualOfferKey(code);
+      if (offer) {
+        // Se conserva el archivo en `fileRef`: la subida manual lo reutiliza.
+        setOfferKey(offer);
+        setManualStage('offer');
+        return;
+      }
+      if (code === 'topo_server_mesh_exists') {
+        // El servidor ya tiene una malla que la zona no conocía: pide el reemplazo.
+        setReplaceWarn(true);
+        return;
+      }
+      clearPendingFile();
+      setError(t(localErrorKey(code)));
+    },
+    [clearPendingFile, injectObservation, queryClient, t],
+  );
+
+  /** Ruteo de la topografía (mismo `decideTopoRoute` que el paso 1); el diseño siempre va al servidor. */
+  const routeFile = useCallback(
+    (file: File, replaceConfirmed: boolean) => {
+      if (meshType === 'topo') {
+        const options = { mode: getTopoMode(), uploadToServer: useLocalTopo.getState().uploadToServer };
+        const route = decideTopoRoute(file, options);
+        if (route === 'local') {
+          void loadLocally(file, replaceConfirmed);
+          return;
+        }
+        if (route === 'unsupported') {
+          clearPendingFile();
+          setError(t('aiChat.upload.unsupported', { formats: ACCEPTED_EXTENSIONS.join(', ') }));
+          return;
+        }
+        if (needsManualUploadConfirmation(file, options)) {
+          setManualStage('confirm');
+          return;
+        }
+      }
+      proceedUpload(file);
+    },
+    [clearPendingFile, loadLocally, meshType, proceedUpload, t],
   );
 
   const handleFileSelected = useCallback(
@@ -190,9 +336,9 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
         setReplaceWarn(true);
         return;
       }
-      proceedUpload(file);
+      routeFile(file, false);
     },
-    [hasRealMesh, proceedUpload, t],
+    [hasRealMesh, routeFile, t],
   );
 
   const handleReplaceConfirmed = useCallback(() => {
@@ -201,8 +347,32 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
       clearPendingFile();
       return;
     }
+    setReplaceWarn(false);
+    routeFile(file, true);
+  }, [clearPendingFile, routeFile]);
+
+  const handleManualConfirmed = useCallback(() => {
+    const file = fileRef.current;
+    setManualStage(null);
+    if (!file) {
+      clearPendingFile();
+      return;
+    }
     proceedUpload(file);
   }, [clearPendingFile, proceedUpload]);
+
+  const busy =
+    upload.isPending || inspectDxf.isPending || confirmDxf.isPending || localLoading;
+
+  /** Cambiar de rol descarta el archivo pendiente y cualquier confirmación abierta (W10-05b). */
+  const selectMeshType = useCallback(
+    (next: MeshType) => {
+      if (next === meshType || busy || dxfReport) return;
+      clearPendingFile();
+      setMeshType(next);
+    },
+    [busy, clearPendingFile, dxfReport, meshType],
+  );
 
   const handleReplaceCancelled = useCallback(() => {
     clearPendingFile();
@@ -220,7 +390,10 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
             setDxfReport(null);
             clearPendingFile();
             if (meshType === 'design') setDesignMeshId(result.mesh_id);
-            else setTopoMeshId(result.mesh_id);
+            else {
+              setTopoMeshId(result.mesh_id);
+              releaseLocalTopo();
+            }
             injectObservation(result);
           },
           onError: (err) => {
@@ -235,6 +408,7 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
       dxfReport,
       injectObservation,
       meshType,
+      releaseLocalTopo,
       setDesignMeshId,
       setTopoMeshId,
       t,
@@ -250,8 +424,14 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
     clearPendingFile();
   }, [cancelDxf, clearPendingFile]);
 
-  const busy =
-    upload.isPending || inspectDxf.isPending || confirmDxf.isPending;
+  const progressText = (() => {
+    if (!localProgress) return null;
+    if (localProgress.phase === 'cut') {
+      return t('localTopo.progress.cutting', { done: localProgress.done, total: localProgress.total });
+    }
+    const key = PROGRESS_KEYS[localProgress.phase];
+    return key ? t(key) : null;
+  })();
 
   return (
     <div data-slot="ai-chat-upload-zone" className="shrink-0 border-t border-border pt-2">
@@ -260,7 +440,8 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
           type="button"
           data-testid="ai-chat-upload-type-design"
           aria-pressed={meshType === 'design'}
-          onClick={() => setMeshType('design')}
+          disabled={busy || dxfReport !== null}
+          onClick={() => selectMeshType('design')}
           className="rounded px-2 py-0.5 text-xs text-text-secondary aria-[pressed=true]:bg-surface-raised aria-[pressed=true]:text-text-primary"
         >
           {t('aiChat.upload.type_design')}
@@ -269,7 +450,8 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
           type="button"
           data-testid="ai-chat-upload-type-topo"
           aria-pressed={meshType === 'topo'}
-          onClick={() => setMeshType('topo')}
+          disabled={busy || dxfReport !== null}
+          onClick={() => selectMeshType('topo')}
           className="rounded px-2 py-0.5 text-xs text-text-secondary aria-[pressed=true]:bg-surface-raised aria-[pressed=true]:text-text-primary"
         >
           {t('aiChat.upload.type_topo')}
@@ -288,8 +470,63 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
           <span className="truncate text-text-secondary">
             {inspectDxf.isPending
               ? t('aiChat.upload.inspecting')
-              : t('aiChat.upload.uploading', { role: roleLabel })}
+              : localLoading
+                ? (progressText ?? t('localTopo.progress.reading'))
+                : t('aiChat.upload.uploading', { role: roleLabel })}
           </span>
+        </div>
+      ) : manualStage === 'offer' ? (
+        <div
+          role="alert"
+          data-testid="ai-chat-local-unsupported"
+          className="mt-2 rounded-lg border border-[var(--status-warn-border)] bg-surface px-3 py-2 text-xs"
+        >
+          <p className="text-text-primary">{t(offerKey)}</p>
+          <div className="mt-2 flex gap-2">
+            <button
+              type="button"
+              data-testid="ai-chat-local-upload-action"
+              onClick={() => setManualStage('confirm')}
+              className="rounded-md bg-accent px-3 py-1 font-medium text-accent-fg"
+            >
+              {t('localTopo.error.upload_action')}
+            </button>
+            <button
+              type="button"
+              data-testid="ai-chat-manual-upload-cancel"
+              onClick={clearPendingFile}
+              className="rounded-md border border-border px-3 py-1 text-text-secondary hover:bg-surface-muted"
+            >
+              {t('aiChat.upload.replace_cancel')}
+            </button>
+          </div>
+        </div>
+      ) : manualStage === 'confirm' ? (
+        <div
+          role="alert"
+          data-testid="ai-chat-manual-upload-confirm"
+          className="mt-2 rounded-lg border border-[var(--status-warn-border)] bg-surface px-3 py-2 text-xs"
+        >
+          <p className="text-text-primary">{t('localTopo.upload.confirm')}</p>
+          {pendingFileName && <p className="mt-1 truncate text-text-secondary">{pendingFileName}</p>}
+          <div className="mt-2 flex gap-2">
+            <button
+              type="button"
+              data-testid="ai-chat-manual-upload-accept"
+              onClick={handleManualConfirmed}
+              className="rounded-md bg-accent px-3 py-1 font-medium text-accent-fg"
+            >
+              {t('localTopo.error.upload_action')}
+            </button>
+            <button
+              type="button"
+              data-testid="ai-chat-manual-upload-cancel"
+              onClick={clearPendingFile}
+              className="rounded-md border border-border px-3 py-1 text-text-secondary hover:bg-surface-muted"
+            >
+              {t('aiChat.upload.replace_cancel')}
+            </button>
+          </div>
         </div>
       ) : replaceWarn ? (
         <div
