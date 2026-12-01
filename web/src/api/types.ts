@@ -300,6 +300,14 @@ export interface HorizontalDeviationMeshResponse {
   assumptions?: string[];
   sector: string;
   bench_num: number | null;
+  /**
+   * Quién apoya el parche sobre la topografía. Su ausencia equivale a `'mesh'` (payload heredado:
+   * `vertices.z` ya viene apoyado en el servidor). Con `'client'` (topografía local) `vertices.z = 0`
+   * es un marcador y el visor lo sustituye por la cota de su malla más `drape_lift_m`.
+   */
+  drape_source?: 'mesh' | 'plan_grid' | 'client';
+  /** Elevación del parche sobre la superficie (m); solo con `drape_source: 'client'`. */
+  drape_lift_m?: number;
 }
 
 export type MatchType = 'MATCH' | 'MISSING' | 'EXTRA';

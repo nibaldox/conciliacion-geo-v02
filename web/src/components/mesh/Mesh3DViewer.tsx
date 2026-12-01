@@ -34,12 +34,15 @@ import { BlastHolesLayer } from './BlastHolesLayer';
 import { BlastHoleFilters, type BlastHole3DRecord } from './BlastHoleFilters';
 import { useBlastHoles3D } from './useBlastHoles3D';
 import { getSectionExtent } from './sectionExtent';
-import { buildTopoHeightIndex, heightAt } from './topoSurfaceHeight';
+import { buildTopoHeightIndex, heightAt, triangleHeightAt, type TopoHeightIndex } from './topoSurfaceHeight';
 import { BlastHoleColorControls } from './BlastHoleColorControls';
 import { Spinner } from '../ui/Spinner';
 import { BlastHoleColorLegendView } from './BlastHoleColorLegend';
 import type { BlastHoleColorLegend, BlastHoleColorMapping } from './blastHoleColors';
 import { createBlastViewContextKey, useBlastView, type BlastColorTarget } from '../../stores/blastView';
+import { useLocalTopo } from '../../stores/localTopo';
+import { isLocalMeshId } from '../../localTopo/contract';
+import { LOCAL_VIEWER_MAX_FACES } from '../../localTopo/hooks';
 
 const DESIGN_HEX = '#7693b7'; // steel blue
 const TOPO_HEX = '#cccccc';   // grey
@@ -58,6 +61,36 @@ interface Bounds3D {
   centerY: number;
   centerZ: number;
   maxDim: number;
+}
+
+/**
+ * Parche del mapa de calor con `drape_source: 'client'` (C9, F4.9): el servidor manda `vertices.z = 0` como
+ * marcador y el navegador lo apoya en la malla del visor con `triangleHeightAt(x, y) + drape_lift_m`.
+ * Las caras con algún vértice sin cobertura se descartan (junto con su `cell_index_by_face`). Es solo apoyo
+ * visual: las celdas y los informes no dependen de él. Cualquier otro payload se devuelve tal cual.
+ */
+function drapeHorizontalDeviation(
+  map: HorizontalDeviationMeshResponse | undefined,
+  index: TopoHeightIndex | null,
+): HorizontalDeviationMeshResponse | undefined {
+  if (!map || map.drape_source !== 'client') return map;
+  if (!index) return undefined;
+  const lift = Number.isFinite(map.drape_lift_m) ? map.drape_lift_m! : 0;
+  const { x, y } = map.vertices;
+  const z: number[] = new Array(x.length);
+  for (let i = 0; i < x.length; i++) {
+    const height = triangleHeightAt(index, x[i]!, y[i]!);
+    z[i] = height === null ? Number.NaN : height + lift;
+  }
+  const faces: number[][] = [];
+  const cellIndexByFace: number[] = [];
+  for (let faceIndex = 0; faceIndex < map.faces.length; faceIndex++) {
+    const face = map.faces[faceIndex]!;
+    if (face.length !== 3 || !face.every((vertex) => Number.isFinite(z[vertex]))) continue;
+    faces.push(face);
+    cellIndexByFace.push(map.cell_index_by_face[faceIndex]!);
+  }
+  return { ...map, vertices: { x, y, z }, faces, cell_index_by_face: cellIndexByFace };
 }
 
 function calculateBounds(topo: VerticesResponse | undefined, design: VerticesResponse | undefined): Bounds3D {
@@ -242,18 +275,29 @@ function Scene({
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
 
-    if (topoVerts.faces && topoVerts.faces.length > 0) {
-      const indices = new Uint32Array(topoVerts.faces.flat());
-      geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    // La malla local trae `flatFaces` (3 índices por cara); `faces.flat()` queda como respaldo.
+    const indices = topoVerts.flatFaces && topoVerts.flatFaces.length >= 3
+      ? topoVerts.flatFaces
+      : topoVerts.faces && topoVerts.faces.length > 0 ? new Uint32Array(topoVerts.faces.flat()) : null;
+    if (indices) {
+      geo.setIndex(new THREE.BufferAttribute(indices.subarray(0, indices.length - (indices.length % 3)), 1));
       geo.computeVertexNormals();
     }
 
     return geo;
   }, [topoVerts, bounds]);
 
+  // Índice de alturas de la malla del visor: lo usan las líneas de sección y el parche `drape_source: 'client'`.
+  const topoHeightIndex = useMemo(() => topoVerts ? buildTopoHeightIndex(topoVerts) : null, [topoVerts]);
+  // Con `drape_source` ausente o distinto de 'client' (servidor, demo) devuelve el mismo objeto.
+  const drapedDeviation = useMemo(
+    () => (showHorizontalDeviation ? drapeHorizontalDeviation(horizontalDeviation, topoHeightIndex) : undefined),
+    [showHorizontalDeviation, horizontalDeviation, topoHeightIndex],
+  );
+
   const horizontalDeviationGeometry = useMemo(() => {
-    if (!showHorizontalDeviation || !horizontalDeviation) return null;
-    const triangles = expandHorizontalDeviationFaces(horizontalDeviation);
+    if (!showHorizontalDeviation || !drapedDeviation) return null;
+    const triangles = expandHorizontalDeviationFaces(drapedDeviation);
     if (triangles.length === 0) return null;
     const positions: number[] = [];
     const vertexColors: number[] = [];
@@ -269,7 +313,7 @@ function Scene({
     geometry.setAttribute('color', new THREE.Float32BufferAttribute(vertexColors, 3));
     geometry.computeVertexNormals();
     return geometry;
-  }, [showHorizontalDeviation, horizontalDeviation, bounds, colors]);
+  }, [showHorizontalDeviation, drapedDeviation, bounds, colors]);
 
   // Clean up geometries to prevent WebGL Context Loss (Memory Leak)
   useEffect(() => {
@@ -494,7 +538,6 @@ function Scene({
   }, [designLinesGeometries]);
 
   // 3. Section Lines Geometries — sampled at topo elevation
-  const topoHeightIndex = useMemo(() => topoVerts ? buildTopoHeightIndex(topoVerts) : null, [topoVerts]);
   const sectionsData = useMemo(() => {
     if (!sections || sections.length === 0) return [];
 
@@ -774,6 +817,15 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   const hasDemoMeshes = designMeshId === DEMO_MESH_IDS.design || topoMeshId === DEMO_MESH_IDS.topo;
   const { data: designVerts, isLoading: loadingDesign } = useMeshVertices(designMeshId);
   const { data: topoVerts, isLoading: loadingTopo } = useMeshVertices(topoMeshId);
+  // Topografía local: el visor solo lee el store (sin hooks de red) para las leyendas (F4.9).
+  const isLocalTopo = isLocalMeshId(topoMeshId);
+  // Tras `loadFile` el número de caras está en `info` y `expected` es null; en `needs_reload` es al revés (W4C-01).
+  const localTopoFaces = useLocalTopo((s) => s.info?.nFaces ?? s.expected?.nFaces ?? 0);
+  const localHeatmapSync = useLocalTopo((s) => s.heatmapSync);
+  const showSimplifiedLegend = isLocalTopo && localTopoFaces > LOCAL_VIEWER_MAX_FACES;
+  // La leyenda cuenta las caras que se dibujan (la malla simplificada), no las del archivo original.
+  const topoFlatFaces = (topoVerts as VerticesResponse | undefined)?.flatFaces;
+  const shownFaces = topoFlatFaces ? Math.floor(topoFlatFaces.length / 3) : LOCAL_VIEWER_MAX_FACES;
   const { data: designContours, isLoading: loadingContours } = useMeshBreaklines(designMeshId);
   const { data: sections } = useSections();
   const { data: comparisonRows } = useResults();
@@ -942,6 +994,11 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
           aria-label={t('viewer.layer_topo_opacity')} onChange={(event) => setTopoOpacity(Number(event.target.value) / 100)} />
         <span>{Math.round(topoOpacity * 100)}%</span>
       </label>
+      {showSimplifiedLegend && (
+        <p role="status" className="text-xs leading-snug" style={{ color: 'var(--color-text-muted)' }}>
+          {t('localTopo.viewer.simplified', { faces: shownFaces })}
+        </p>
+      )}
       <LayerToggle checked={layers.designContours} onChange={(checked) => setLayers(prev => ({ ...prev, designContours: checked }))} color={DESIGN_HEX} label={t('viewer.layer_design', { defaultValue: 'Curvas de diseño' })} />
       <LayerToggle checked={layers.sections} onChange={(checked) => setLayers(prev => ({ ...prev, sections: checked }))} color={SECTION_HEX} label={t('viewer.layer_sections', { defaultValue: 'Líneas de sección' })} />
     </>
@@ -1026,6 +1083,9 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
               ? t('viewer.horizontal_no_meshes')
               : t('viewer.horizontal_no_sections')}
         </p>
+      )}
+      {showHorizontalDeviation && isLocalTopo && localHeatmapSync === 'preparing' && (
+        <p role="status" className="mt-1 text-xs leading-snug" style={mutedStyle}>{t('localTopo.heatmap.preparing')}</p>
       )}
       {showHorizontalDeviation && canRequestMap && (
         <div className="mt-2 flex flex-col gap-2">
