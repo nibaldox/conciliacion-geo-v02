@@ -1357,24 +1357,6 @@ def _profile_filter(
     return clause, params
 
 
-def _configured_section_keys(lines: List[Any]) -> Dict[str, Optional[str]]:
-    """``section_key -> name`` of the configured ``SectionLine`` (first one wins on duplicates).
-
-    A section that cannot be turned into a wire has no key: it simply keeps
-    no profile.
-    """
-    from core.section_cutter import section_wire
-
-    keys: Dict[str, Optional[str]] = {}
-    for line in lines:
-        try:
-            wire = section_wire(line)
-        except (KeyError, TypeError, ValueError, IndexError, AttributeError):
-            continue
-        keys.setdefault(wire["section_key"], wire["name"])
-    return keys
-
-
 def _prune_profiles_in(
     conn: sqlite3.Connection, session_id: str, keep: Dict[str, Optional[str]]
 ) -> None:
@@ -1438,9 +1420,8 @@ def _prune_topo_in(conn: sqlite3.Connection, session_id: str) -> None:
     local = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
     if local is None:
         return
-    from api.topo_local_contract import plan_grid_key
-    from core.report_surface import plan_grid_spec, sections_bounds
-    from core.section_cutter import configured_section_lines
+    # Lazy: the service imports this module at load time (see its docstring).
+    from api import topo_local_service as service
 
     row = conn.execute("SELECT sections FROM sessions WHERE id = ?", (session_id,)).fetchone()
     try:
@@ -1449,19 +1430,20 @@ def _prune_topo_in(conn: sqlite3.Connection, session_id: str) -> None:
         sections = []
     if not isinstance(sections, list):
         sections = []
-    # One construction for keys and bounds: the SectionLine the pipeline cuts
-    # (``length = length_up + length_down`` when both are present).
-    lines = configured_section_lines(sections)
 
-    _prune_profiles_in(conn, session_id, _configured_section_keys(lines))
+    # Keys and grid come from the shared pure helpers (one construction).
+    keys: Dict[str, Optional[str]] = {}
+    for wire in service.configured_section_wires(sections):
+        keys.setdefault(wire["section_key"], wire["name"])
+    _prune_profiles_in(conn, session_id, keys)
 
-    spec = plan_grid_spec(sections_bounds(lines))
-    if spec is None:
+    expected = service.expected_plan_grid(local["sha256"], sections)
+    if expected is None:
         conn.execute("DELETE FROM topo_plan_grid WHERE session_id = ?", (session_id,))
         return
-    expected = plan_grid_key(local["sha256"], spec.x0, spec.y0, spec.cell_m, spec.nx, spec.ny)
     conn.execute(
-        "DELETE FROM topo_plan_grid WHERE session_id = ? AND grid_key <> ?", (session_id, expected)
+        "DELETE FROM topo_plan_grid WHERE session_id = ? AND grid_key <> ?",
+        (session_id, expected["grid_key"]),
     )
 
 

@@ -6,7 +6,7 @@ need a profile and reports the readiness of the session.
 
 * ``PUT/GET/DELETE /topo/local``: registration of the local fingerprint.
 * ``GET /topo/local/status``: readiness and the plan-grid spec. ``grid_key`` is
-  computed ONLY here (``plan_grid_key``); the browser forwards it verbatim.
+  computed ONLY by ``api.topo_local_service.expected_plan_grid``; the browser forwards it verbatim.
 * ``GET /topo/local/pending``: ``SectionWire`` of the sections still without a
   profile, deduplicated by ``section_key`` (duplicate sections are allowed and
   ``parse_tpf1`` rejects repeated keys in a batch).
@@ -25,14 +25,8 @@ from pydantic import BaseModel
 
 import api.database as db
 from api._async_db import run_db
-from api.topo_local_contract import (
-    CUTTER_VERSION,
-    TopoLocalError,
-    TopoLocalRegister,
-    plan_grid_key,
-)
-from core.report_surface import plan_grid_spec, sections_bounds
-from core.section_cutter import configured_section_lines, section_wire
+from api.topo_local_contract import CUTTER_VERSION, TopoLocalError, TopoLocalRegister
+from api.topo_local_service import expected_plan_grid, require_topo_local, section_readiness
 
 router = APIRouter(prefix="/topo/local", tags=["topo-local"])
 logger = logging.getLogger(__name__)
@@ -109,56 +103,16 @@ def _http(exc: TopoLocalError) -> HTTPException:
     return HTTPException(status_code=exc.status_code, detail=exc.detail)
 
 
-def _configured_wires(sections: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """``SectionWire`` of every configured section, in order and with duplicates."""
-    wires: List[Dict[str, Any]] = []
-    for line in configured_section_lines(sections):
-        try:
-            wires.append(section_wire(line))
-        except (KeyError, TypeError, ValueError, IndexError, AttributeError):
-            logger.warning("Section %r cannot be described for the browser cutter; skipped", line.name)
-    return wires
-
-
-def _require_record(session_id: str) -> Dict[str, Any]:
-    record = db.get_topo_local(session_id)
-    if record is None:
-        raise TopoLocalError("topo_local_not_registered")
-    return record
-
-
-def _present_keys(session_id: str, sha256: str, wires: List[Dict[str, Any]]) -> set[str]:
-    """Keys with a stored profile of the current cutter (any ``kind``, C5 rule)."""
-    keys = sorted({w["section_key"] for w in wires})
-    if not keys:
-        return set()
-    return set(db.get_topo_profiles(session_id, sha256, keys, cutter_version=CUTTER_VERSION))
-
-
 def _plan_grid_status(session_id: str, sha256: str, sections: List[Dict[str, Any]]) -> Dict[str, Any]:
-    # Same SectionLines the wires and the pipeline use (length = up + down), as export.py.
-    spec = plan_grid_spec(sections_bounds(configured_section_lines(sections)))
+    spec = expected_plan_grid(sha256, sections)
     if spec is None:
         return {"ready": False, "spec": None}
-    key = plan_grid_key(sha256, spec.x0, spec.y0, spec.cell_m, spec.nx, spec.ny)
     try:
         stored = db.get_plan_grid(session_id, sha256)
     except ValueError:  # corrupt blob: behave as if there was no grid
         logger.warning("Corrupt plan grid of session %s ignored", session_id)
         stored = None
-    return {
-        "ready": stored is not None and stored.grid_key == key,
-        "spec": {
-            "x0": spec.x0,
-            "y0": spec.y0,
-            "cell_m": spec.cell_m,
-            "nx": spec.nx,
-            "ny": spec.ny,
-            "bounds": list(spec.bounds),
-            "max_nodes": spec.max_nodes,
-            "grid_key": key,
-        },
-    }
+    return {"ready": stored is not None and stored.grid_key == spec["grid_key"], "spec": spec}
 
 
 def _register_sync(session_id: str, reg: TopoLocalRegister, replace: bool) -> Dict[str, bool]:
@@ -170,38 +124,34 @@ def _register_sync(session_id: str, reg: TopoLocalRegister, replace: bool) -> Di
 
 
 def _status_sync(session_id: str) -> Dict[str, Any]:
-    record = _require_record(session_id)
+    record = require_topo_local(session_id)
     sha256 = record["sha256"]
     sections = db.get_sections(session_id)
-    wires = _configured_wires(sections)
-    present = _present_keys(session_id, sha256, wires)
+    readiness = section_readiness(session_id, record, sections)
     # Duplicate sections are allowed: count configured sections, not unique keys.
-    ready = sum(1 for w in wires if w["section_key"] in present)
     return {
         "sha256": sha256,
         "filename": record["filename"],
-        "sections_total": len(wires),
-        "sections_ready": ready,
-        "missing": [w["name"] for w in wires if w["section_key"] not in present],
+        "sections_total": readiness.sections_total,
+        "sections_ready": readiness.sections_ready,
+        "missing": readiness.missing,
         "cutter_version": CUTTER_VERSION,
         "plan_grid": _plan_grid_status(session_id, sha256, sections),
     }
 
 
 def _pending_sync(session_id: str) -> Dict[str, Any]:
-    record = _require_record(session_id)
-    sha256 = record["sha256"]
-    wires = _configured_wires(db.get_sections(session_id))
-    present = _present_keys(session_id, sha256, wires)
+    record = require_topo_local(session_id)
+    readiness = section_readiness(session_id, record, db.get_sections(session_id))
     pending: List[Dict[str, Any]] = []
     seen: set[str] = set()
-    for wire in wires:
+    for wire in readiness.wires:
         key = wire["section_key"]
-        if key in present or key in seen:
+        if key in readiness.present or key in seen:
             continue
         seen.add(key)
         pending.append(wire)
-    return {"topo_sha256": sha256, "cutter_version": CUTTER_VERSION, "sections": pending}
+    return {"topo_sha256": record["sha256"], "cutter_version": CUTTER_VERSION, "sections": pending}
 
 
 async def _call(fn, *args):
@@ -244,7 +194,7 @@ async def topo_local_pending(
 @router.get("")
 async def get_topo_local(request: Request) -> Dict[str, Any]:
     """The registered local topography of the session."""
-    return await _call(_require_record, _session_id(request))
+    return await _call(require_topo_local, _session_id(request))
 
 
 @router.delete("", response_model=TopoLocalDeleteResponse)
