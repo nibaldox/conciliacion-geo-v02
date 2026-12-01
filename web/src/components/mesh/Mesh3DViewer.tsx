@@ -12,6 +12,7 @@ import { DEMO_MESH_IDS, useSession } from '../../stores/session';
 import type { SectionResponse, VerticesResponse, ContourData, HorizontalDeviationMeshResponse } from '../../api/types';
 import { useTheme } from '../../stores/theme';
 import { readThemeColor } from '../../utils/theme';
+import { formatLocaleNumber } from '../../utils/format';
 import { expandHorizontalDeviationFaces, getHorizontalDeviationColor } from '../../utils/horizontalDeviation';
 import { horizontalDeviationError, horizontalDeviationWarning } from '../../utils/horizontalDeviationMessages';
 import { HorizontalDeviationLegend } from '../results/HorizontalDeviationLegend';
@@ -829,7 +830,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   const { data: designContours, isLoading: loadingContours } = useMeshBreaklines(designMeshId);
   const { data: sections } = useSections();
   const { data: comparisonRows } = useResults();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
 
   const isLoading = loadingDesign || loadingTopo || loadingContours;
   const hasNoData = !designVerts && !topoVerts;
@@ -996,7 +997,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
       </label>
       {showSimplifiedLegend && (
         <p role="status" className="text-xs leading-snug" style={{ color: 'var(--color-text-muted)' }}>
-          {t('localTopo.viewer.simplified', { faces: shownFaces })}
+          {t('localTopo.viewer.simplified', { faces: formatLocaleNumber(shownFaces, i18n.language, 0) })}
         </p>
       )}
       <LayerToggle checked={layers.designContours} onChange={(checked) => setLayers(prev => ({ ...prev, designContours: checked }))} color={DESIGN_HEX} label={t('viewer.layer_design', { defaultValue: 'Curvas de diseño' })} />

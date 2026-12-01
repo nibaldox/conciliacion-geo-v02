@@ -22,7 +22,8 @@ const requestedMeshIds: Array<string | null> = [];
 
 vi.mock('@react-three/fiber', () => ({ Canvas: ({ children }: { children: ReactNode }) => <div>{children}</div>, useFrame: () => undefined, useThree: () => view }));
 vi.mock('@react-three/drei', () => ({ Html: ({ children }: { children: ReactNode }) => <div>{children}</div>, OrbitControls: () => null, GizmoHelper: ({ children }: { children: ReactNode }) => <>{children}</>, GizmoViewport: () => null }));
-vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, options?: Record<string, unknown>) => (options?.faces !== undefined ? `${key}:${String(options.faces)}` : key) }) }));
+const i18nState = vi.hoisted(() => ({ language: 'es' }));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, options?: Record<string, unknown>) => (options?.faces !== undefined ? `${key}:${String(options.faces)}` : key), i18n: { language: i18nState.language } }) }));
 vi.mock('../../../stores/theme', () => ({ useTheme: (selector: (state: { isDark: boolean }) => unknown) => selector({ isDark: false }) }));
 vi.mock('../../../api/hooks', () => ({
   useMeshVertices: (id: string | null) => {
@@ -53,6 +54,13 @@ function localTopoVertices(): VerticesResponse {
     z: new Float64Array([100, 110, 100, 110]),
     flatFaces: new Uint32Array([0, 1, 2, 1, 3, 2]),
   };
+}
+
+/** Malla local con `n` caras, todas sobre el triángulo de prueba: la leyenda solo cuenta caras dibujadas. */
+function localTopoWithFaces(n: number): VerticesResponse {
+  const flatFaces = new Uint32Array(n * 3);
+  for (let i = 0; i < n; i++) flatFaces.set([0, 1, 2], i * 3);
+  return { ...localTopoVertices(), flatFaces };
 }
 
 function loaded(nFaces: number): LoadedTopo {
@@ -141,6 +149,7 @@ function syntheticGrid(): { positions: Float64Array; indices: Uint32Array } {
 }
 
 beforeEach(() => {
+  i18nState.language = 'es';
   topoData = localTopoVertices();
   mapData = undefined;
   designData = undefined;
@@ -193,6 +202,21 @@ describe('Mesh3DViewer con topografía local', () => {
       useLocalTopo.setState({ status: 'needs_reload', info: null, expected: expected(700_000) });
       render(<Mesh3DViewer />);
       expect(screen.getByText('localTopo.viewer.simplified:2')).toBeTruthy();
+    });
+
+    it('formatea las caras con separador de miles en español', () => {
+      topoData = localTopoWithFaces(599_994);
+      useLocalTopo.setState({ status: 'ready', info: loaded(900_000), expected: null });
+      render(<Mesh3DViewer />);
+      expect(screen.getByText('localTopo.viewer.simplified:599.994')).toBeTruthy();
+    });
+
+    it('formatea las caras con separador de miles en inglés', () => {
+      i18nState.language = 'en';
+      topoData = localTopoWithFaces(599_994);
+      useLocalTopo.setState({ status: 'ready', info: loaded(900_000), expected: null });
+      render(<Mesh3DViewer />);
+      expect(screen.getByText('localTopo.viewer.simplified:599,994')).toBeTruthy();
     });
 
     it('no aparece con exactamente el presupuesto (malla completa)', () => {
