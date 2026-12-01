@@ -13,6 +13,7 @@ import {
   useLocalMeshVertices,
   useLocalMeshVerticesRoi,
 } from '../localTopo/hooks';
+import { withHeatmapStations } from '../localTopo/heatmapStations';
 import { ensurePlanGrid, ensureProfiles } from '../localTopo/sync';
 import type {
   MeshInfo,
@@ -262,19 +263,35 @@ export function useHorizontalDeviationMesh(
 ) {
   return useQuery({
     queryKey: ['horizontal-deviation-mesh', topoMeshId, designMeshId, request],
-    queryFn: () => client
-      .get<HorizontalDeviationMeshResponse>(`/meshes/${topoMeshId}/horizontal-deviation`, {
-        params: {
-          design_mesh_id: designMeshId,
-          sector: request.sector,
-          bench_num: request.bench_num ?? undefined,
-          longitudinal_step: request.longitudinal_step,
-          vertical_step: request.vertical_step,
-        },
-      })
-      .then((response) => response.data),
+    queryFn: ({ signal }) => {
+      const fetchMap = (config?: { signal?: AbortSignal }) => client
+        .get<HorizontalDeviationMeshResponse>(`/meshes/${topoMeshId}/horizontal-deviation`, {
+          params: {
+            design_mesh_id: designMeshId,
+            sector: request.sector,
+            bench_num: request.bench_num ?? undefined,
+            longitudinal_step: request.longitudinal_step,
+            vertical_step: request.vertical_step,
+          },
+          ...config,
+        })
+        .then((response) => response.data);
+      // Topo local: las estaciones intermedias se cortan en el navegador y se suben antes de
+      // pedir el mapa (un reintento ante 409 `topo_profiles_missing`, F4.11).
+      if (isLocalMeshId(topoMeshId)) {
+        return withHeatmapStations(
+          { sector: request.sector, longitudinalStep: request.longitudinal_step, signal },
+          () => fetchMap({ signal }),
+        );
+      }
+      return fetchMap();
+    },
     enabled: enabled && !!topoMeshId && !!designMeshId && !isDemoMeshId(topoMeshId) && !isDemoMeshId(designMeshId) && request.sector !== null,
     staleTime: 60 * 1000,
+    // Topo local: `withHeatmapStations` ya hace su único reintento; el `retry` del QueryClient
+    // repetiría el ciclo completo de estaciones (W10-01). Se omite la clave para servidor y demo
+    // (un `retry: undefined` explícito pisaría el valor por defecto del QueryClient).
+    ...(isLocalMeshId(topoMeshId) ? { retry: false as const } : {}),
   });
 }
 

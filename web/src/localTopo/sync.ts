@@ -202,7 +202,7 @@ function messageFor(code: string): string {
   return MESSAGES[code] ?? MESSAGES.sync_failed;
 }
 
-class SyncFailure extends Error {
+export class SyncFailure extends Error {
   readonly code: string;
   constructor(code: string) {
     super(code);
@@ -226,7 +226,7 @@ interface HttpLikeError {
 }
 
 /** Normaliza cualquier excepción a `{code, message}` (códigos C13 + `sync_failed`). */
-function describeSyncError(error: unknown): TopoSyncError {
+export function describeSyncError(error: unknown): TopoSyncError {
   if (error instanceof SyncFailure) return { code: error.code, message: messageFor(error.code) };
   if (error instanceof EngineError) return { code: error.code, message: messageFor(error.code) };
   const response = (error as HttpLikeError | null)?.response;
@@ -246,7 +246,7 @@ function describeSyncError(error: unknown): TopoSyncError {
 // Utilidades
 // ---------------------------------------------------------------------------
 
-function chunk<T>(items: readonly T[], size: number): T[][] {
+export function chunk<T>(items: readonly T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
   return out;
@@ -266,7 +266,7 @@ function estimateBodyBytes(items: readonly CutItem[]): number {
  * grande se parte por la mitad; una sola sección que no cabe es un error (no ocurre con
  * `MAX_NODES_PER_ITEM`, pero el servidor lo rechazaría con 413).
  */
-function* encodeWithinLimit(meta: Tpf1BatchMeta, items: readonly CutItem[]): Generator<Blob> {
+export function* encodeWithinLimit(meta: Tpf1BatchMeta, items: readonly CutItem[]): Generator<Blob> {
   if (items.length > 1 && estimateBodyBytes(items) > MAX_BODY_BYTES) {
     const half = Math.ceil(items.length / 2);
     yield* encodeWithinLimit(meta, items.slice(0, half));
