@@ -451,6 +451,14 @@ describe('restore', () => {
     const s = useLocalTopo.getState();
     expect(s.status).toBe('mismatch');
     expect(s.handle).toBeNull();
+    // La huella del archivo (alterado) del catálogo queda como candidata; `sha256` sigue vacío.
+    expect(s.sha256).toBeNull();
+    // Sin archivo del usuario: los bytes alterados vienen del catálogo, no hay `File` que ofrecer.
+    expect(s.candidate).toEqual({
+      sha256: (await fingerprintOf(other)).sha256,
+      filename: other.name,
+      file: null,
+    });
     // El registro del servidor sigue vigente: topoMeshId refleja `expected`, no el motor.
     expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
     const opened = log.filter((l) => l.startsWith('loaded:')).map((l) => l.split(':')[1]);
@@ -501,11 +509,20 @@ describe('verifyAndAdopt', () => {
     const known = await fingerprintOf(stlFile('topo.stl', 1));
     await controller.restore(expectedFrom(known));
 
-    await controller.verifyAndAdopt(stlFile('otra.stl', 7));
+    const otherFile = stlFile('otra.stl', 7);
+    await controller.verifyAndAdopt(otherFile);
 
     const s = useLocalTopo.getState();
     expect(s.status).toBe('mismatch');
     expect(s.handle).toBeNull();
+    expect(s.sha256).toBeNull();
+    expect(s.candidate).toEqual({
+      sha256: (await fingerprintOf(otherFile)).sha256,
+      filename: 'otra.stl',
+      file: otherFile,
+    });
+    expect(s.candidate?.file).toBe(otherFile);
+    expect(s.candidate?.sha256).not.toBe(known.sha256);
     expect(s.expected?.sha256).toBe(known.sha256);
     expect(s.error?.code).toBe('topo_fingerprint_mismatch');
     expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
@@ -532,6 +549,107 @@ describe('verifyAndAdopt', () => {
     await controller.verifyAndAdopt(good);
     expect(useLocalTopo.getState().status).toBe('ready');
     expect(useLocalTopo.getState().error).toBeNull();
+    expect(useLocalTopo.getState().candidate).toBeNull();
+  });
+
+  it('candidate se limpia al salir de mismatch (loading, error, needs_reload, clear)', async () => {
+    const known = await fingerprintOf(stlFile('topo.stl', 1));
+    await controller.restore(expectedFrom(known));
+    expect(useLocalTopo.getState().candidate).toBeNull();
+
+    // mismatch → loading
+    await controller.verifyAndAdopt(stlFile('otra.stl', 7));
+    expect(useLocalTopo.getState().candidate).not.toBeNull();
+    const seen: Array<[string, unknown]> = [];
+    const unsubscribe = useLocalTopo.subscribe((st) => seen.push([st.status, st.candidate]));
+    engine.failWith = new EngineError('invalid_stl');
+    await controller.verifyAndAdopt(stlFile('mala.stl', 3));
+    unsubscribe();
+    expect(seen.find(([status]) => status === 'loading')?.[1]).toBeNull();
+    // mismatch → error (conservando expected)
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('error');
+    expect(s.expected?.sha256).toBe(known.sha256);
+    expect(s.candidate).toBeNull();
+
+    // mismatch → clear
+    engine.failWith = null;
+    await controller.verifyAndAdopt(stlFile('otra.stl', 7));
+    expect(useLocalTopo.getState().candidate).not.toBeNull();
+    await controller.clear();
+    expect(useLocalTopo.getState().candidate).toBeNull();
+
+    // mismatch → needs_reload (cancelación)
+    await controller.restore(expectedFrom(known));
+    await controller.verifyAndAdopt(stlFile('otra.stl', 7));
+    expect(useLocalTopo.getState().candidate).not.toBeNull();
+    const ac = new AbortController();
+    ac.abort();
+    await controller.verifyAndAdopt(stlFile('otra.stl', 7), { signal: ac.signal });
+    expect(useLocalTopo.getState().status).toBe('needs_reload');
+    expect(useLocalTopo.getState().candidate).toBeNull();
+  });
+
+  it('candidate.file se fija en mismatch con el archivo de verifyAndAdopt y se limpia en loading, ready, error, idle y clear', async () => {
+    const good = stlFile('topo.stl', 1);
+    const known = await fingerprintOf(good);
+    await controller.restore(expectedFrom(known));
+    const filesSeen = (fn: () => Promise<void>) => {
+      const seen: Array<[string, File | null | undefined]> = [];
+      const unsubscribe = useLocalTopo.subscribe((st) => seen.push([st.status, st.candidate?.file]));
+      return fn().finally(unsubscribe).then(() => seen);
+    };
+    const wrong = stlFile('otra.stl', 7);
+
+    // → mismatch: el File candidato es el elegido; durante loading ya no está.
+    const seen = await filesSeen(() => controller.verifyAndAdopt(wrong));
+    expect(useLocalTopo.getState().status).toBe('mismatch');
+    expect(useLocalTopo.getState().candidate?.file).toBe(wrong);
+    expect(seen.find(([status]) => status === 'loading')?.[1] ?? null).toBeNull();
+
+    // mismatch → loading (reintento) → error
+    const seenError = await filesSeen(async () => {
+      engine.failWith = new EngineError('invalid_stl');
+      await controller.verifyAndAdopt(stlFile('mala.stl', 3));
+    });
+    expect(seenError.find(([status]) => status === 'loading')?.[1] ?? null).toBeNull();
+    expect(useLocalTopo.getState().status).toBe('error');
+    expect(useLocalTopo.getState().candidate ?? null).toBeNull();
+    engine.failWith = null;
+
+    // mismatch → loading → ready
+    await controller.verifyAndAdopt(wrong);
+    expect(useLocalTopo.getState().candidate?.file).toBe(wrong);
+    await controller.verifyAndAdopt(good);
+    expect(useLocalTopo.getState().status).toBe('ready');
+    expect(useLocalTopo.getState().candidate ?? null).toBeNull();
+
+    // mismatch → clear (idle)
+    await controller.clear();
+    await controller.restore(expectedFrom(known));
+    await controller.verifyAndAdopt(wrong);
+    expect(useLocalTopo.getState().candidate?.file).toBe(wrong);
+    await controller.clear();
+    expect(useLocalTopo.getState().status).toBe('idle');
+    expect(useLocalTopo.getState().candidate ?? null).toBeNull();
+  });
+
+  it('un error de verifyAndAdopt (STL inválido) conserva expected para poder reintentar', async () => {
+    const good = stlFile('topo.stl', 1);
+    const known = await fingerprintOf(good);
+    await controller.restore(expectedFrom(known));
+    engine.failWith = new EngineError('invalid_stl');
+
+    await controller.verifyAndAdopt(stlFile('mala.stl', 3));
+
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('error');
+    expect(s.expected?.sha256).toBe(known.sha256);
+    expect(s.candidate).toBeNull();
+
+    engine.failWith = null;
+    await controller.verifyAndAdopt(good);
+    expect(useLocalTopo.getState().status).toBe('ready');
   });
 });
 

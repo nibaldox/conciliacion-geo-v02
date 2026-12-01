@@ -545,6 +545,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
         ...initialLocalTopoState,
         status: 'mismatch',
         expected,
+        candidate: { sha256: info.sha256, filename: file.name, file: null },
         filename: expected.filename,
         error: { code: 'topo_fingerprint_mismatch', message: messageFor('topo_fingerprint_mismatch') },
       });
@@ -565,6 +566,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     if (!expected) {
       store.getState().patch({
         status: 'error',
+        candidate: null,
         error: { code: 'internal', message: messageFor('internal') },
       });
       return;
@@ -595,6 +597,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
         ...initialLocalTopoState,
         status: 'mismatch',
         expected,
+        candidate: { sha256: info.sha256, filename: file.name, file },
         filename: file.name,
         error: { code: 'topo_fingerprint_mismatch', message: messageFor('topo_fingerprint_mismatch') },
       });

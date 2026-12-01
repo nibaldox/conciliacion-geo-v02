@@ -2117,7 +2117,17 @@
       "pending_one": "Falta el perfil de {{count}} sección. Se calculará en este equipo.",
       "pending_other": "Faltan perfiles de {{count}} secciones. Se calcularán en este equipo.",
       "failed_one": "No se pudo calcular {{count}} sección.",
-      "failed_other": "No se pudieron calcular {{count}} secciones."
+      "failed_other": "No se pudieron calcular {{count}} secciones.",
+      "error": {
+        "topo_fingerprint_mismatch": "La topografía de este equipo no coincide con la registrada en el servidor (la huella es distinta).",
+        "cutter_version_mismatch": "El servidor y este navegador usan versiones distintas del cortador de perfiles. Recargue la aplicación.",
+        "profile_body_too_large": "Un lote de perfiles supera el tamaño máximo que acepta el servidor.",
+        "profile_batch_invalid": "El servidor rechazó un lote de perfiles por no ser válido.",
+        "topo_local_not_registered": "La sesión no tiene una topografía local registrada en el servidor.",
+        "profile_rejected": "El servidor rechazó perfiles calculados en este equipo.",
+        "plan_grid_spec_mismatch": "El servidor cambió la rejilla de la grilla de planta mientras se subía. Intente de nuevo.",
+        "plan_grid_invalid": "La rejilla de la grilla de planta que definió el servidor no es válida."
+      }
     },
     "process": {
       "blocked": "Faltan perfiles de topografía. Cargue la topografía en este equipo para continuar."

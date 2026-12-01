@@ -38,6 +38,7 @@ export const initialLocalTopoState: Omit<LocalTopoState, 'uploadToServer'> = {
   handle: null,
   info: null,
   expected: null,
+  candidate: null,
   progress: null,
   error: null,
   sync: { state: 'idle', done: 0, total: 0 },

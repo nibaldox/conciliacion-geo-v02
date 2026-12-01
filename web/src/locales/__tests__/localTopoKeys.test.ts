@@ -156,6 +156,46 @@ const LOCAL_TOPO_KEYS: Pair[] = [
     '{{count}} sections could not be computed.',
   ],
   [
+    'localTopo.sync.error.topo_fingerprint_mismatch',
+    'La topografía de este equipo no coincide con la registrada en el servidor (la huella es distinta).',
+    'The topography on this computer does not match the one registered on the server (the fingerprint is different).',
+  ],
+  [
+    'localTopo.sync.error.cutter_version_mismatch',
+    'El servidor y este navegador usan versiones distintas del cortador de perfiles. Recargue la aplicación.',
+    'The server and this browser use different versions of the profile cutter. Reload the application.',
+  ],
+  [
+    'localTopo.sync.error.profile_body_too_large',
+    'Un lote de perfiles supera el tamaño máximo que acepta el servidor.',
+    'A batch of profiles exceeds the maximum size the server accepts.',
+  ],
+  [
+    'localTopo.sync.error.profile_batch_invalid',
+    'El servidor rechazó un lote de perfiles por no ser válido.',
+    'The server rejected a batch of profiles because it was not valid.',
+  ],
+  [
+    'localTopo.sync.error.topo_local_not_registered',
+    'La sesión no tiene una topografía local registrada en el servidor.',
+    'The session has no local topography registered on the server.',
+  ],
+  [
+    'localTopo.sync.error.profile_rejected',
+    'El servidor rechazó perfiles calculados en este equipo.',
+    'The server rejected profiles computed on this computer.',
+  ],
+  [
+    'localTopo.sync.error.plan_grid_spec_mismatch',
+    'El servidor cambió la rejilla de la grilla de planta mientras se subía. Intente de nuevo.',
+    'The server changed the plan grid layout while it was being uploaded. Try again.',
+  ],
+  [
+    'localTopo.sync.error.plan_grid_invalid',
+    'La rejilla de la grilla de planta que definió el servidor no es válida.',
+    'The plan grid layout defined by the server is not valid.',
+  ],
+  [
     'localTopo.process.blocked',
     'Faltan perfiles de topografía. Cargue la topografía en este equipo para continuar.',
     'Topography profiles are missing. Load the topography on this computer to continue.',

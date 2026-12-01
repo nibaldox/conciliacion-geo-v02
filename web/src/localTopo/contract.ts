@@ -64,6 +64,14 @@ export interface LocalTopoState {
   handle: number | null;
   info: LoadedTopo | null;
   expected: ExpectedTopo | null;
+  /**
+   * Archivo elegido que no coincide con `expected`: huella, nombre y el propio `File`
+   * (para ofrecer «usar este archivo» sin depender del estado de la interfaz). `file` es
+   * `null` cuando el `mismatch` viene de bytes alterados del catálogo: no hay archivo del
+   * usuario. Solo lo fija el controlador en `mismatch` (lo limpia cualquier otra
+   * transición); no cambia el significado de `sha256` (topografía cargada).
+   */
+  candidate?: { sha256: string; filename: string; file: File | null } | null;
   progress: Progress | null;
   error: { code: string; message: string } | null;
   sync: LocalTopoSyncState;

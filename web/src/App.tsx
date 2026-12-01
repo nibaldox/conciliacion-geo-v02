@@ -30,10 +30,29 @@ import { ExportBlastGate } from './components/export/ExportBlastGate';
 import { FloatingChatButton, isChatUiEnabled } from './components/ai-chat/FloatingChatButton';
 import { useWorkspaceModeCoordinator } from './components/ai-chat/useWorkspaceModeCoordinator';
 import { useWorkspaceMode } from './stores/workspaceMode';
+import { LocalTopoGate, isLocalTopoGateOpen } from './components/session/LocalTopoGate';
+import { useTopoSync } from './localTopo/useTopoSync';
+import { LocalMeshCachePurge } from './localTopo/hooks';
+import { useLocalTopo } from './stores/localTopo';
 
 function WorkspaceModeCoordinator() {
   useWorkspaceModeCoordinator();
   return null;
+}
+
+/**
+ * Sincroniza los perfiles de la topografía local con el servidor (F4.8a).
+ * Solo se monta con la topografía lista: el hook ya es inerte en cualquier otro
+ * estado y así las sesiones sin topografía local no abren consultas de más.
+ */
+function TopoSync() {
+  useTopoSync();
+  return null;
+}
+
+function TopoSyncMount() {
+  const ready = useLocalTopo((s) => s.status === 'ready');
+  return ready ? <TopoSync /> : null;
 }
 
 function WorkspaceEmptyState(props: EmptyStateProps) {
@@ -277,6 +296,7 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
   const setActiveWorkspaceView = useSession((s) => s.setActiveWorkspaceView);
   const aiFirst = isChatUiEnabled(import.meta.env.VITE_AI_CHAT) && import.meta.env.VITE_AI_FIRST === 'true';
   const [restoreNoticeDismissed, setRestoreNoticeDismissed] = useState(false);
+  const topoGateOpen = useLocalTopo(isLocalTopoGateOpen);
 
   // Workspace view hotkeys
   useHotkeys(['1', '2', '3', '4', '5'], (e) => {
@@ -312,8 +332,17 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
   ) : null;
 
   const workspace = (
-    <AppLayout assistant={aiFirst} banner={aiFirst ? restoreNotice : undefined}>
+    <AppLayout
+      assistant={aiFirst}
+      banner={aiFirst && (restoreNotice || topoGateOpen) ? (
+        <div className="flex flex-col gap-2">
+          {restoreNotice}
+          <LocalTopoGate />
+        </div>
+      ) : undefined}
+    >
       {!aiFirst && restoreNotice}
+      {!aiFirst && <LocalTopoGate className="mx-4 mt-3" />}
       <ErrorBoundary>
         <WorkspaceFrame aiFirst={aiFirst} />
       </ErrorBoundary>
@@ -321,6 +350,8 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
   );
   return (
     <QueryClientProvider client={queryClient}>
+      <TopoSyncMount />
+      <LocalMeshCachePurge />
       {aiFirst ? (
         <>
           <WorkspaceModeCoordinator />
