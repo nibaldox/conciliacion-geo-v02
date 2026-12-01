@@ -450,6 +450,54 @@ describe('ensureProfiles', () => {
     expect(processing).toMatchObject({ state: 'skipped', reason: 'pipeline_running' });
   });
 
+  /** Vuelo viejo (topo A) retenido + vuelo B en cola con un llamador normal; mutación de useProcess pendiente. */
+  async function queuedFlightBehindPendingMutation(count: number) {
+    const ctx = await setup(count);
+    const { release, entered } = gatePending(ctx.server);
+    const first = ctx.sync.ensureProfiles(); // topo A: retenido en `pending`
+    await entered;
+    const infoB = await openTopo(ctx.engine, 9);
+    ctx.server.topoSha = infoB.sha256;
+    const normal = ctx.sync.ensureProfiles(); // vuelo B en cola, sin fromProcess
+    const mutation = ctx.qc
+      .getMutationCache()
+      .build(ctx.qc, { mutationKey: PROCESS_MUTATION_KEY, mutationFn: () => new Promise<never>(() => {}) });
+    void mutation.execute({ resolution: 0.1, berm_threshold: 20 });
+    await waitFor(() => expect(mutation.state.status).toBe('pending'));
+    return { ...ctx, release, first, normal };
+  }
+
+  it('fromProcess se revierte si su único llamador aborta antes de que arranque el vuelo en cola (W7C-02)', async () => {
+    const { server, sync, release, first, normal } = await queuedFlightBehindPendingMutation(4);
+    const aborter = new AbortController();
+    const viaProcess = sync.ensureProfiles({ fromProcess: true, signal: aborter.signal });
+    aborter.abort();
+    await expect(viaProcess).resolves.toMatchObject({ state: 'skipped', reason: 'aborted' });
+
+    release();
+    await first;
+    // Solo queda el llamador normal: el vuelo B debe volver a comprobar la mutación pendiente.
+    await expect(normal).resolves.toMatchObject({ state: 'skipped', reason: 'pipeline_running' });
+    expect(server.pendingCalls).toBe(1); // solo el del vuelo viejo
+    expect(server.puts).toEqual([]);
+  });
+
+  it('fromProcess se mantiene mientras quede algún llamador fromProcess en el vuelo en cola (W7C-02)', async () => {
+    const { server, sync, release, first, normal } = await queuedFlightBehindPendingMutation(4);
+    const aborter = new AbortController();
+    const keeper = sync.ensureProfiles({ fromProcess: true });
+    const leaver = sync.ensureProfiles({ fromProcess: true, signal: aborter.signal });
+    aborter.abort();
+    await expect(leaver).resolves.toMatchObject({ state: 'skipped', reason: 'aborted' });
+
+    release();
+    await first;
+    const [a, b] = await Promise.all([normal, keeper]);
+    expect(a).toMatchObject({ state: 'done', stored: 4 });
+    expect(b).toBe(a);
+    expect(server.sectionsReady).toBe(4);
+  });
+
   it('una mutationFn con PROCESS_MUTATION_KEY puede sincronizar con fromProcess antes del POST', async () => {
     const { server, sync, qc } = await setup(3);
     const order: string[] = [];

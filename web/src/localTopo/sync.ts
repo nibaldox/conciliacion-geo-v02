@@ -1,5 +1,6 @@
 /**
- * Sincronización de perfiles de sección con el servidor (F4.8a; C3, C6, C11, C13).
+ * Sincronización de perfiles de sección y de la grilla de planta con el servidor
+ * (F4.8a y F4.8b; C3, C6, C8, C11, C13).
  *
  * `ensureProfiles()`:
  *   `GET /topo/local/pending` → `engine.cutSections` por lotes de 16 → `encodeTpf1`
@@ -25,6 +26,31 @@
  *  - Si la topografía cambia mientras se sincroniza (otro archivo, recarga) se detiene sin
  *    escribir en el store, que ya pertenece a la operación nueva.
  *  - Al guardar algo invalida `['profile']`, `['export-levels']`, `['process-status']` y `['results']`.
+ *
+ * `ensurePlanGrid()` (F4.8b, C8):
+ *   `GET /topo/local/status` → `engine.planGrid(handle, spec)` → `encodeTpg1` (binario) →
+ *   `PUT /topo/local/plan-grid` con `Content-Type: application/vnd.conciliacion.tpg1`.
+ *  - Comparte el vuelo único (misma clave, mismas reglas de cancelación y de pipeline) con
+ *    `ensureProfiles`. Un vuelo ejecuta primero los perfiles y luego la grilla si algún
+ *    llamador la pidió. Un llamador solo se une a un vuelo cuya fase aún no terminó; si no,
+ *    arranca uno nuevo que espera al anterior.
+ *  - `plan_grid.spec === null` (el servidor no tiene secciones con límites): ni rasteriza ni
+ *    hace ninguna petición más (`no_spec`). `plan_grid.ready` (ya guarda la vigente): nada (`ready`).
+ *  - Grilla TODA NaN (ninguna cara cubre la rejilla): NO se sube. Es la regla de Python
+ *    (`plan_surface_from_mesh` y `plan_surface_from_grid` devuelven `None` si ningún nodo es
+ *    finito). El servidor no tiene un mensaje para «grilla vacía»: `PUT /plan-grid` aceptaría el
+ *    TPG1 con NaN (`parse_tpg1`), pero sin grilla guardada `load_current_plan_surface` devuelve
+ *    `None` y el informe sale sin relieve, que es el mismo resultado; `status.plan_grid.ready`
+ *    queda en `false` y el `spec` no es `null` (se deriva de las secciones). Por eso el resultado
+ *    vacío se recuerda por `sha256:grid_key` y no se vuelve a rasterizar mientras las secciones
+ *    no cambien (`empty`).
+ *  - `409 plan_grid_spec_mismatch` (las secciones cambiaron entre `status` y el `PUT`): se pide
+ *    `status` de nuevo y se reintenta UNA vez con el `spec` nuevo; un segundo 409 es error.
+ *  - No escribe en `sync` del store (ese estado es el avance de perfiles) ni invalida consultas:
+ *    la grilla solo la lee el servidor al generar informes.
+ *
+ * `fromProcess` es por llamador (W7C-02): el vuelo guarda qué pidió cada llamador vivo y evalúa
+ * «¿queda alguno con `fromProcess`?» al arrancar, de modo que abortar ese llamador lo revierte.
  */
 
 import type { QueryClient } from '@tanstack/react-query';
@@ -34,19 +60,23 @@ import { getEngine as getDefaultEngine } from '../engine';
 import {
   EngineError,
   MAX_PROFILE_BODY_MB,
+  PLAN_GRID_MAX_NODES,
   type CutItem,
   type SectionWire,
   type TopoEngine,
 } from '../engine/contract';
-import { encodeTpf1, type Tpf1BatchMeta } from '../engine/tpf1';
+import { encodeTpf1, encodeTpg1, type Tpf1BatchMeta } from '../engine/tpf1';
 import { useLocalTopo } from '../stores/localTopo';
 import {
   TPF1_CONTENT_TYPE,
+  TPG1_CONTENT_TYPE,
   isTopoErrorCode,
   type LocalTopoSyncState,
+  type PlanGridSpecWire,
   type TopoLocalPendingResponse,
   type TopoLocalProfileRejection,
   type TopoLocalProfilesResponse,
+  type TopoLocalStatusResponse,
 } from './contract';
 
 // ---------------------------------------------------------------------------
@@ -66,6 +96,9 @@ export const SYNC_INVALIDATED_QUERY_KEYS = [
 
 export const PENDING_URL = '/topo/local/pending';
 export const PROFILES_URL = '/topo/local/profiles';
+export const STATUS_URL = '/topo/local/status';
+export const PLAN_GRID_URL = '/topo/local/plan-grid';
+const PLAN_GRID_SPEC_MISMATCH = 'plan_grid_spec_mismatch';
 
 const MAX_BODY_BYTES = MAX_PROFILE_BODY_MB * 1024 * 1024;
 /** Una pasada inicial y, solo si hubo `unknown_section_key`, una segunda con `pending` nuevo. */
@@ -105,6 +138,17 @@ export interface TopoSyncResult {
   error?: TopoSyncError;
 }
 
+export interface TopoPlanGridResult {
+  /**
+   * `uploaded`: se subió una grilla. `ready`: el servidor ya tenía la vigente. `no_spec`: el
+   * servidor no define rejilla (`spec: null`). `empty`: la grilla salió toda NaN y no se sube.
+   * `skipped`: no corrió o se detuvo sin error (`reason`). `error`: ver `error`.
+   */
+  state: 'uploaded' | 'ready' | 'no_spec' | 'empty' | 'skipped' | 'error';
+  reason?: SyncSkipReason;
+  error?: TopoSyncError;
+}
+
 export interface EnsureProfilesOptions {
   /** Cancela solo a este llamador (ver "Cancelación por llamador" arriba). */
   signal?: AbortSignal;
@@ -118,8 +162,12 @@ export interface EnsureProfilesOptions {
   queryClient?: QueryClient;
 }
 
+/** Mismas opciones que `ensureProfiles` (señal por llamador, `fromProcess`, `queryClient`). */
+export type EnsurePlanGridOptions = EnsureProfilesOptions;
+
 export interface TopoSync {
   ensureProfiles(options?: EnsureProfilesOptions): Promise<TopoSyncResult>;
+  ensurePlanGrid(options?: EnsurePlanGridOptions): Promise<TopoPlanGridResult>;
 }
 
 export interface TopoSyncDeps {
@@ -144,6 +192,9 @@ const MESSAGES: Record<string, string> = {
   profile_rejected: 'El servidor rechazó perfiles calculados en este equipo.',
   engine_unavailable: 'El motor local de topografía no está disponible en este navegador.',
   out_of_memory: 'El navegador se quedó sin memoria al calcular los perfiles.',
+  plan_grid_spec_mismatch:
+    'El servidor cambió la rejilla de la grilla de planta mientras se subía. Intente de nuevo.',
+  plan_grid_invalid: 'La rejilla de la grilla de planta que definió el servidor no es válida.',
   sync_failed: 'No se pudieron sincronizar los perfiles con el servidor.',
 };
 
@@ -266,6 +317,39 @@ function asProfilesResponse(data: unknown): TopoLocalProfilesResponse {
   };
 }
 
+function asStatus(data: unknown): TopoLocalStatusResponse {
+  const status = data as Partial<TopoLocalStatusResponse> | null;
+  const grid = status?.plan_grid;
+  if (
+    !status ||
+    typeof status.sha256 !== 'string' ||
+    !grid ||
+    typeof grid.ready !== 'boolean' ||
+    (grid.spec !== null && (typeof grid.spec !== 'object' || typeof grid.spec.grid_key !== 'string'))
+  ) {
+    throw new SyncFailure('sync_failed');
+  }
+  return status as TopoLocalStatusResponse;
+}
+
+function isSpecMismatch(error: unknown): boolean {
+  const detail = (error as HttpLikeError | null)?.response?.data?.detail as { code?: unknown } | undefined;
+  return detail?.code === PLAN_GRID_SPEC_MISMATCH;
+}
+
+/** Lanza `plan_grid_invalid` si la rejilla del servidor no se puede rasterizar. */
+function checkGridSpec(spec: PlanGridSpecWire): void {
+  const { nx, ny } = spec;
+  if (![spec.x0, spec.y0, spec.cell_m].every(Number.isFinite) || spec.cell_m <= 0) {
+    throw new SyncFailure('plan_grid_invalid');
+  }
+  if (!Number.isInteger(nx) || !Number.isInteger(ny) || nx < 1 || ny < 1) {
+    throw new SyncFailure('plan_grid_invalid');
+  }
+  const cap = Math.min(PLAN_GRID_MAX_NODES, Number.isFinite(spec.max_nodes) ? spec.max_nodes : Infinity);
+  if (nx * ny > cap) throw new SyncFailure('plan_grid_invalid');
+}
+
 // ---------------------------------------------------------------------------
 // Sincronizador
 // ---------------------------------------------------------------------------
@@ -274,20 +358,40 @@ export function createTopoSync(deps: TopoSyncDeps = {}): TopoSync {
   const http = deps.http ?? (client as SyncHttp);
   const resolveEngine = deps.getEngine ?? getDefaultEngine;
   const store = deps.store ?? useLocalTopo;
+
+  /** Qué pide un llamador al vuelo (`fromProcess` es por llamador: ver W7C-02). */
+  interface Needs {
+    profiles: boolean;
+    grid: boolean;
+    fromProcess: boolean;
+  }
+  /** `pending`: aún se pueden sumar llamadores; `running`/`finished`/`skipped`: ya se decidió. */
+  type Phase = 'pending' | 'running' | 'finished' | 'skipped';
+  interface FlightOutcome {
+    profiles?: TopoSyncResult;
+    grid?: TopoPlanGridResult;
+  }
   /** Vuelo compartido por los llamadores de una misma topografía (`${handle}:${sha256}`). */
   interface Flight {
     key: string;
     handle: number;
     sha256: string;
     qc: QueryClient;
-    /** Algún llamador viene de `useProcess` (no se vuelve a comprobar su mutación al arrancar). */
-    fromProcess: boolean;
     controller: AbortController;
-    callers: Set<object>;
-    promise: Promise<TopoSyncResult>;
+    /**
+     * Llamadores vivos y lo que pidió cada uno. Qué fases corren y si se omite la comprobación de
+     * la mutación de `useProcess` se calcula de aquí AL ARRANCAR cada fase, de modo que un
+     * llamador que abortó deja de contar (W7C-02: `fromProcess` no es una marca irreversible).
+     */
+    callers: Map<object, Needs>;
+    profilesPhase: Phase;
+    gridPhase: Phase;
+    promise: Promise<FlightOutcome>;
   }
   /** El vuelo más reciente (en curso o en espera de que termine el anterior). */
   let latest: Flight | null = null;
+  /** `${sha256}:${grid_key}` de las grillas que salieron toda NaN (no se vuelven a rasterizar). */
+  const emptyGrids = new Set<string>();
 
   const skipped = (reason: SyncSkipReason): TopoSyncResult => ({
     state: 'skipped',
@@ -295,21 +399,26 @@ export function createTopoSync(deps: TopoSyncDeps = {}): TopoSync {
     stored: 0,
     rejected: [],
   });
+  const gridSkipped = (reason: SyncSkipReason): TopoPlanGridResult => ({ state: 'skipped', reason });
+  const skippedOutcome = (reason: SyncSkipReason): FlightOutcome => ({
+    profiles: skipped(reason),
+    grid: gridSkipped(reason),
+  });
 
-  async function run(flight: Flight): Promise<TopoSyncResult> {
-    const { qc, handle, sha256 } = flight;
+  const anyCaller = (flight: Flight, pick: (needs: Needs) => boolean): boolean => {
+    for (const needs of flight.callers.values()) if (pick(needs)) return true;
+    return false;
+  };
+
+  interface Guards {
+    current: () => boolean;
+    checkpoint: () => void;
+    setSync: (next: LocalTopoSyncState) => void;
+  }
+
+  function guardsOf(flight: Flight): Guards {
+    const { handle, sha256 } = flight;
     const { signal } = flight.controller;
-
-    if (signal.aborted) return skipped('aborted');
-    const start = store.getState();
-    if (start.status !== 'ready' || start.handle === null || !start.sha256) {
-      return skipped('not_ready');
-    }
-    if (start.handle !== handle || start.sha256 !== sha256) return skipped('topo_changed');
-    if (isPipelineRunning(qc, { fromProcess: flight.fromProcess })) {
-      return skipped('pipeline_running');
-    }
-
     /** `true` mientras el store siga describiendo la misma topografía lista. */
     const current = (): boolean => {
       const s = store.getState();
@@ -323,6 +432,62 @@ export function createTopoSync(deps: TopoSyncDeps = {}): TopoSync {
     const setSync = (next: LocalTopoSyncState): void => {
       if (current()) store.getState().patch({ sync: next });
     };
+    return { current, checkpoint, setSync };
+  }
+
+  /** Motivo por el que el vuelo ni siquiera arranca (`null` si puede correr). */
+  function startSkipReason(flight: Flight): SyncSkipReason | null {
+    const { qc, handle, sha256 } = flight;
+    if (flight.controller.signal.aborted) return 'aborted';
+    const start = store.getState();
+    if (start.status !== 'ready' || start.handle === null || !start.sha256) return 'not_ready';
+    if (start.handle !== handle || start.sha256 !== sha256) return 'topo_changed';
+    // W7C-02: `size > 0` sobre los llamadores `fromProcess` que SIGUEN en el vuelo.
+    const fromProcess = anyCaller(flight, (needs) => needs.fromProcess);
+    if (isPipelineRunning(qc, { fromProcess })) return 'pipeline_running';
+    return null;
+  }
+
+  async function run(flight: Flight): Promise<FlightOutcome> {
+    const reason = startSkipReason(flight);
+    if (reason) {
+      flight.profilesPhase = 'skipped';
+      flight.gridPhase = 'skipped';
+      return skippedOutcome(reason);
+    }
+    const guards = guardsOf(flight);
+    const outcome: FlightOutcome = {};
+
+    if (anyCaller(flight, (needs) => needs.profiles)) {
+      flight.profilesPhase = 'running';
+      outcome.profiles = await syncProfiles(flight, guards);
+      flight.profilesPhase = 'finished';
+    } else {
+      flight.profilesPhase = 'skipped';
+    }
+
+    if (anyCaller(flight, (needs) => needs.grid)) {
+      flight.gridPhase = 'running';
+      const profiles = outcome.profiles;
+      outcome.grid =
+        profiles?.state === 'skipped'
+          ? gridSkipped(profiles.reason ?? 'aborted')
+          : await syncGrid(flight, guards);
+      flight.gridPhase = 'finished';
+    } else {
+      flight.gridPhase = 'skipped';
+    }
+    return outcome;
+  }
+
+  // -------------------------------------------------------------------------
+  // Fase de perfiles (F4.8a)
+  // -------------------------------------------------------------------------
+
+  async function syncProfiles(flight: Flight, guards: Guards): Promise<TopoSyncResult> {
+    const { qc, handle, sha256 } = flight;
+    const { signal } = flight.controller;
+    const { current, checkpoint, setSync } = guards;
 
     let stored = 0;
     let processed = 0;
@@ -425,63 +590,170 @@ export function createTopoSync(deps: TopoSyncDeps = {}): TopoSync {
     }
   }
 
-  /** Crea un vuelo nuevo que espera a que termine el anterior (otra topografía). */
+  // -------------------------------------------------------------------------
+  // Fase de la grilla de planta (F4.8b)
+  // -------------------------------------------------------------------------
+
+  async function fetchStatus(signal: AbortSignal, sha256: string): Promise<TopoLocalStatusResponse> {
+    const response = await http.get(STATUS_URL, { signal });
+    const status = asStatus(response.data);
+    if (status.sha256 !== sha256) throw new SyncFailure('topo_fingerprint_mismatch');
+    return status;
+  }
+
+  async function syncGrid(flight: Flight, guards: Guards): Promise<TopoPlanGridResult> {
+    const { handle, sha256 } = flight;
+    const { signal } = flight.controller;
+    const { checkpoint } = guards;
+
+    try {
+      checkpoint();
+      const engine = resolveEngine();
+      let status = await fetchStatus(signal, sha256);
+      checkpoint();
+
+      // Un solo reintento ante `409 plan_grid_spec_mismatch`, con el `spec` nuevo del servidor.
+      for (let attempt = 0; ; attempt++) {
+        const { ready, spec } = status.plan_grid;
+        if (spec === null) return { state: 'no_spec' }; // nada que rasterizar ni subir
+        if (ready) return { state: 'ready' };
+        const emptyKey = `${sha256}:${spec.grid_key}`;
+        if (emptyGrids.has(emptyKey)) return { state: 'empty' };
+        checkGridSpec(spec);
+
+        const z = await engine.planGrid(handle, {
+          x0: spec.x0,
+          y0: spec.y0,
+          cell_m: spec.cell_m,
+          nx: spec.nx,
+          ny: spec.ny,
+        });
+        checkpoint();
+        // Toda NaN = ningún nodo cubierto: regla de Python (`plan_surface_from_*` → `None`).
+        // Solo NaN cuenta como «sin cobertura»: una grilla con ±Inf (sin finitos) NO es vacía y
+        // `encodeTpg1` la rechaza según C8 (error sin código de contrato → `sync_failed`).
+        if (z.every(Number.isNaN)) {
+          emptyGrids.add(emptyKey);
+          return { state: 'empty' };
+        }
+
+        const body = encodeTpg1(
+          {
+            topo_sha256: sha256,
+            grid_key: spec.grid_key, // literal: lo calcula SOLO el servidor (C5)
+            x0: spec.x0,
+            y0: spec.y0,
+            cell_m: spec.cell_m,
+            nx: spec.nx,
+            ny: spec.ny,
+          },
+          z,
+        );
+        try {
+          const response = await http.put(PLAN_GRID_URL, body, {
+            headers: { 'Content-Type': TPG1_CONTENT_TYPE },
+            signal,
+          });
+          if ((response.data as { stored?: unknown } | null)?.stored !== true) {
+            throw new SyncFailure('sync_failed');
+          }
+          return { state: 'uploaded' };
+        } catch (error) {
+          if (attempt > 0 || !isSpecMismatch(error)) throw error;
+        }
+        checkpoint();
+        status = await fetchStatus(signal, sha256);
+        checkpoint();
+      }
+    } catch (error) {
+      if (error instanceof SyncStopped) return gridSkipped(error.reason);
+      if (
+        signal.aborted ||
+        (error instanceof EngineError && error.code === 'aborted') ||
+        (error as HttpLikeError | null)?.code === 'ERR_CANCELED'
+      ) {
+        return gridSkipped('aborted');
+      }
+      return { state: 'error', error: describeSyncError(error) };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Vuelo único
+  // -------------------------------------------------------------------------
+
+  /** Crea un vuelo nuevo que espera a que termine el anterior (otra topografía u otra fase). */
   function startFlight(
     previous: Flight | null,
     key: string,
     handle: number,
     sha256: string,
     qc: QueryClient,
-    fromProcess: boolean,
   ): Flight {
     const flight: Flight = {
       key,
       handle,
       sha256,
       qc,
-      fromProcess,
       controller: new AbortController(),
-      callers: new Set(),
-      // Se asigna abajo; `run` lee `flight` solo después de esperar al vuelo anterior.
-      promise: undefined as unknown as Promise<TopoSyncResult>,
+      callers: new Map(),
+      profilesPhase: 'pending',
+      gridPhase: 'pending',
+      // Se asigna abajo; `run` lee `flight` solo después de esperar (al menos un microtask, para
+      // que el llamador que lo creó y los de su mismo turno ya estén en `callers`).
+      promise: undefined as unknown as Promise<FlightOutcome>,
     };
-    const begin = previous ? previous.promise.then(() => undefined, () => undefined) : null;
-    flight.promise = (begin ? begin.then(() => run(flight)) : run(flight)).finally(() => {
-      if (latest === flight) latest = null;
-    });
+    const begin = previous ? previous.promise.then(() => undefined, () => undefined) : Promise.resolve();
+    flight.promise = begin
+      .then(() => run(flight))
+      .finally(() => {
+        if (latest === flight) latest = null;
+      });
     return flight;
   }
 
-  async function ensureProfiles(options: EnsureProfilesOptions = {}): Promise<TopoSyncResult> {
+  /** Una fase admite más llamadores mientras no haya terminado ni se haya descartado. */
+  const joinable = (phase: Phase): boolean => phase === 'pending' || phase === 'running';
+
+  async function participate(
+    what: 'profiles' | 'grid',
+    options: EnsureProfilesOptions,
+  ): Promise<FlightOutcome> {
     const qc = options.queryClient ?? deps.queryClient;
-    if (!qc) throw new Error('ensureProfiles requires a QueryClient');
+    if (!qc) {
+      throw new Error(`${what === 'profiles' ? 'ensureProfiles' : 'ensurePlanGrid'} requires a QueryClient`);
+    }
     const { signal, fromProcess = false } = options;
 
-    if (signal?.aborted) return skipped('aborted');
+    if (signal?.aborted) return skippedOutcome('aborted');
     const state = store.getState();
     if (state.status !== 'ready' || state.handle === null || !state.sha256) {
-      return skipped('not_ready');
+      return skippedOutcome('not_ready');
     }
     // La comprobación del pipeline es por llamador: no depende del vuelo al que se una.
-    if (isPipelineRunning(qc, { fromProcess })) return skipped('pipeline_running');
+    if (isPipelineRunning(qc, { fromProcess })) return skippedOutcome('pipeline_running');
 
     const key = `${state.handle}:${state.sha256}`;
     let flight = latest;
-    if (!flight || flight.key !== key || flight.controller.signal.aborted) {
-      flight = startFlight(flight, key, state.handle, state.sha256, qc, fromProcess);
+    if (
+      !flight ||
+      flight.key !== key ||
+      flight.controller.signal.aborted ||
+      !joinable(what === 'profiles' ? flight.profilesPhase : flight.gridPhase)
+    ) {
+      flight = startFlight(flight, key, state.handle, state.sha256, qc);
       latest = flight;
     }
-    if (fromProcess) flight.fromProcess = true;
 
     const joined = flight;
     const caller = {};
-    joined.callers.add(caller);
-    return new Promise<TopoSyncResult>((resolve, reject) => {
+    joined.callers.set(caller, { profiles: what === 'profiles', grid: what === 'grid', fromProcess });
+    return new Promise<FlightOutcome>((resolve, reject) => {
       const onAbort = (): void => {
         if (!joined.callers.delete(caller)) return;
         // El vuelo compartido solo se aborta si ya no queda ningún llamador.
         if (joined.callers.size === 0) joined.controller.abort();
-        resolve(skipped('aborted'));
+        resolve(skippedOutcome('aborted'));
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       joined.promise.then(
@@ -497,7 +769,17 @@ export function createTopoSync(deps: TopoSyncDeps = {}): TopoSync {
     });
   }
 
-  return { ensureProfiles };
+  async function ensureProfiles(options: EnsureProfilesOptions = {}): Promise<TopoSyncResult> {
+    const outcome = await participate('profiles', options);
+    return outcome.profiles ?? skipped('aborted');
+  }
+
+  async function ensurePlanGrid(options: EnsurePlanGridOptions = {}): Promise<TopoPlanGridResult> {
+    const outcome = await participate('grid', options);
+    return outcome.grid ?? gridSkipped('aborted');
+  }
+
+  return { ensureProfiles, ensurePlanGrid };
 }
 
 // ---------------------------------------------------------------------------
@@ -509,6 +791,14 @@ let appSync: TopoSync | null = null;
 /** Sincronizador único de la aplicación (un solo vuelo para todos los consumidores). */
 export function getTopoSync(): TopoSync {
   return (appSync ??= createTopoSync());
+}
+
+/** `ensurePlanGrid` de la aplicación: misma instancia (y vuelo único) que `ensureProfiles`. */
+export function ensurePlanGrid(
+  queryClient: QueryClient,
+  options: Omit<EnsurePlanGridOptions, 'queryClient'> = {},
+): Promise<TopoPlanGridResult> {
+  return getTopoSync().ensurePlanGrid({ ...options, queryClient });
 }
 
 /** `ensureProfiles` de la aplicación: usa el motor, el store y el cliente HTTP reales. */
