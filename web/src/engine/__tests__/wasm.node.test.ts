@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import { CUTTER_VERSION, ENGINE_INFO, MAX_PROFILE_ITEMS, type SectionWire } from '../contract';
@@ -32,7 +33,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = resolve(HERE, '../wasm/topo_wasm_bg.wasm');
 const FIXTURES = resolve(HERE, '../../../../tests/fixtures/topo_local');
 const MIB = 1 << 20;
-const WASM_MAX_BYTES = 150 * 1024;
+// tope crudo 256 KiB; comprimido 100 KiB; 2026-12-01: 198 340 B / 82 473 B tras F4.5
+const WASM_MAX_BYTES = 256 * 1024;
+const WASM_MAX_GZIP_BYTES = 100 * 1024;
 /** Tope del JSON de secciones en el wasm (`MAX_SECTIONS_JSON_BYTES` de `topo-wasm`). */
 const MAX_SECTIONS_JSON_BYTES = 4 << 20;
 
@@ -86,8 +89,11 @@ beforeAll(() => {
 });
 
 describe('artefacto wasm', () => {
-  it('pesa ≤ 150 KB', () => {
+  it('pesa ≤ 256 KiB crudo y ≤ 100 KiB comprimido (gzip -9)', () => {
     expect(statSync(WASM_PATH).size).toBeLessThanOrEqual(WASM_MAX_BYTES);
+    expect(gzipSync(readFileSync(WASM_PATH), { level: 9 }).length).toBeLessThanOrEqual(
+      WASM_MAX_GZIP_BYTES,
+    );
   });
 
   it('info() coincide con ENGINE_INFO (modo 26 fijo, sin set_mode)', () => {

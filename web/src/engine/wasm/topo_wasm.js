@@ -1,6 +1,70 @@
 /* @ts-self-types="./topo_wasm.d.ts" */
 
 /**
+ * Resultado de [`contours`]: `meta` (JSON `{bounds, elevation_min, elevation_max, interval,
+ * levels: [{elevation, lengths: [n_puntos por polilínea]}]}`) y `data` (`Float64Array` con los
+ * puntos `x, y` de todas las polilíneas, en el orden de `levels`/`lengths`).
+ */
+export class ContourBatch {
+    static __wrap(ptr) {
+        const obj = Object.create(ContourBatch.prototype);
+        obj.__wbg_ptr = ptr;
+        ContourBatchFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        ContourBatchFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_contourbatch_free(ptr, 0);
+    }
+    /**
+     * Copia de `data` (el lote conserva la suya). Preferir [`take_data`](Self::take_data).
+     * @returns {Float64Array}
+     */
+    get data() {
+        const ret = wasm.contourbatch_data(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
+    }
+    /**
+     * @returns {string}
+     */
+    get meta() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.contourbatch_meta(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Entrega `data` sin duplicarla en memoria lineal (`std::mem::take`): el lote queda con
+     * `data` vacío, de modo que una segunda llamada devuelve `Float64Array(0)`.
+     * @returns {Float64Array}
+     */
+    take_data() {
+        const ret = wasm.contourbatch_take_data(this.__wbg_ptr);
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
+    }
+}
+if (Symbol.dispose) ContourBatch.prototype[Symbol.dispose] = ContourBatch.prototype.free;
+
+/**
  * Resultado de [`cut_sections`]: `meta` (JSON, lista de ítems `{section_key, status, warnings,
  * n, offset}`) y `data` (`Float64Array` plano: por ítem `ok`, `n` distancias y luego `n` cotas).
  */
@@ -22,10 +86,14 @@ export class CutBatch {
         wasm.__wbg_cutbatch_free(ptr, 0);
     }
     /**
+     * Copia de `data` (el lote conserva la suya). Preferir [`take_data`](Self::take_data).
      * @returns {Float64Array}
      */
     get data() {
         const ret = wasm.cutbatch_data(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
         var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
         return v1;
@@ -44,6 +112,17 @@ export class CutBatch {
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
         }
+    }
+    /**
+     * Entrega `data` sin duplicarla en memoria lineal (`std::mem::take`): el lote queda con
+     * `data` vacío, de modo que una segunda llamada devuelve `Float64Array(0)`.
+     * @returns {Float64Array}
+     */
+    take_data() {
+        const ret = wasm.cutbatch_take_data(this.__wbg_ptr);
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
     }
 }
 if (Symbol.dispose) CutBatch.prototype[Symbol.dispose] = CutBatch.prototype.free;
@@ -150,6 +229,20 @@ export class StlSession {
 if (Symbol.dispose) StlSession.prototype[Symbol.dispose] = StlSession.prototype.free;
 
 /**
+ * Curvas de nivel cada `interval` m de la malla `handle` (modo 26; núcleo 2, sin curvas abiertas).
+ * @param {number} handle
+ * @param {number} interval
+ * @returns {ContourBatch}
+ */
+export function contours(handle, interval) {
+    const ret = wasm.contours(handle, interval);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ContourBatch.__wrap(ret[0]);
+}
+
+/**
  * Corta `json_sections` (lista JSON de `SectionWire`) con la malla `handle` (etapa A, modo 26).
  * @param {number} handle
  * @param {string} json_sections
@@ -192,6 +285,36 @@ export function info() {
 }
 
 /**
+ * Índices de las caras de la malla completa: 3 por cara (copia fuera de la memoria wasm).
+ * @param {number} handle
+ * @returns {Uint32Array}
+ */
+export function mesh_indices(handle) {
+    const ret = wasm.mesh_indices(handle);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+    return v1;
+}
+
+/**
+ * Vértices de la malla completa: `x, y, z` intercalados (copia fuera de la memoria wasm).
+ * @param {number} handle
+ * @returns {Float64Array}
+ */
+export function mesh_positions(handle) {
+    const ret = wasm.mesh_positions(handle);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+    return v1;
+}
+
+/**
  * `[n_vertices, n_faces, size_bytes, xmin, xmax, ymin, ymax, zmin, zmax]` de la malla.
  * @param {number} handle
  * @returns {Float64Array}
@@ -203,6 +326,27 @@ export function mesh_stats(handle) {
     }
     var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+    return v1;
+}
+
+/**
+ * Grilla de planta `ny × nx` (fila = `y` creciente, `NaN` sin cobertura; toda `NaN` se devuelve
+ * tal cual). `bounds` se deriva de la rejilla con margen de una celda.
+ * @param {number} handle
+ * @param {number} x0
+ * @param {number} y0
+ * @param {number} cell_m
+ * @param {number} nx
+ * @param {number} ny
+ * @returns {Float32Array}
+ */
+export function plan_grid(handle, x0, y0, cell_m, nx, ny) {
+    const ret = wasm.plan_grid(handle, x0, y0, cell_m, nx, ny);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
     return v1;
 }
 function __wbg_get_imports() {
@@ -230,6 +374,9 @@ function __wbg_get_imports() {
     };
 }
 
+const ContourBatchFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_contourbatch_free(ptr, 1));
 const CutBatchFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_cutbatch_free(ptr, 1));
@@ -240,9 +387,27 @@ const StlSessionFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_stlsession_free(ptr, 1));
 
+function getArrayF32FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getFloat32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
+}
+
 function getArrayF64FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getFloat64ArrayMemory0().subarray(ptr / 8, ptr / 8 + len);
+}
+
+function getArrayU32FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
+}
+
+let cachedFloat32ArrayMemory0 = null;
+function getFloat32ArrayMemory0() {
+    if (cachedFloat32ArrayMemory0 === null || cachedFloat32ArrayMemory0.byteLength === 0) {
+        cachedFloat32ArrayMemory0 = new Float32Array(wasm.memory.buffer);
+    }
+    return cachedFloat32ArrayMemory0;
 }
 
 let cachedFloat64ArrayMemory0 = null;
@@ -256,6 +421,14 @@ function getFloat64ArrayMemory0() {
 function getStringFromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return decodeText(getUint8ArrayMemory0().subarray(ptr, ptr + len));
+}
+
+let cachedUint32ArrayMemory0 = null;
+function getUint32ArrayMemory0() {
+    if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {
+        cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);
+    }
+    return cachedUint32ArrayMemory0;
 }
 
 let cachedUint8ArrayMemory0 = null;
@@ -350,7 +523,9 @@ function __wbg_finalize_init(instance, module) {
     wasmInstance = instance;
     wasm = instance.exports;
     wasmModule = module;
+    cachedFloat32ArrayMemory0 = null;
     cachedFloat64ArrayMemory0 = null;
+    cachedUint32ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     wasm.__wbindgen_start();
     return wasm;

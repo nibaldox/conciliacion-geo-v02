@@ -5,6 +5,9 @@
 //! * [`StlSession`]: `new(total_size)`, `push(&[u8])`, `finish() -> handle` (STL binario en streaming).
 //! * [`Sha256Stream`]: `new`, `update(&[u8])`, `finalize_hex()` (camino sin `crypto.subtle`).
 //! * [`cut_sections`]`(handle, json) -> CutBatch { meta, data }` (corte de la etapa A).
+//! * [`contours`]`(handle, interval) -> ContourBatch { meta, data }` (curvas de nivel, F4.2).
+//! * [`plan_grid`]`(handle, x0, y0, cell_m, nx, ny) -> Float32Array` (grilla de planta, F4.3).
+//! * [`mesh_positions`] y [`mesh_indices`]: buffers de la malla completa (para el decimado en TS).
 //! * [`mesh_stats`], [`dispose`], [`info`].
 //!
 //! Errores: toda excepción es un `Error` de JS cuyo mensaje empieza por el código de
@@ -20,6 +23,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use mini_json::Value;
+use topo_core::contours::{contours as core_contours, ContourError, ContourSet};
+use topo_core::grid::{plan_grid as core_plan_grid, GridError, GridSpec, MAX_GRID_NODES};
 use topo_core::hash::Sha256Stream as CoreSha256;
 use topo_core::plane::FpMode;
 use topo_core::section::{cut_nodes, CutStatus, SectionError};
@@ -67,6 +72,23 @@ impl EngineError {
     }
 }
 
+/// Copia falible de `src`: con `panic = "abort"` un `clone()` que no puede reservar mata el módulo
+/// (`unreachable`); aquí el fallo de reserva es `out_of_memory` (C7).
+fn try_copy<T: Copy>(src: &[T]) -> Result<Vec<T>, EngineError> {
+    let mut out = try_with_capacity::<T>(src.len())?;
+    out.extend_from_slice(src);
+    Ok(out)
+}
+
+/// `Vec` vacío con capacidad exacta `len`, o `out_of_memory` si no se puede reservar.
+fn try_with_capacity<T>(len: usize) -> Result<Vec<T>, EngineError> {
+    let mut out: Vec<T> = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        EngineError::new("out_of_memory", format!("no hay memoria para reservar {len} elementos"))
+    })?;
+    Ok(out)
+}
+
 impl From<StlError> for EngineError {
     fn from(e: StlError) -> Self {
         let code = match e {
@@ -75,6 +97,26 @@ impl From<StlError> for EngineError {
             StlError::NonFinite { .. } | StlError::OutOfRange { .. } => "non_finite_coordinates",
             StlError::TooManyVertices => "too_large",
             StlError::OutOfMemory => "out_of_memory",
+        };
+        Self::new(code, e.to_string())
+    }
+}
+
+impl From<ContourError> for EngineError {
+    fn from(e: ContourError) -> Self {
+        let code = match e {
+            ContourError::TooManyLevels { .. } => "too_large",
+            _ => "internal",
+        };
+        Self::new(code, e.to_string())
+    }
+}
+
+impl From<GridError> for EngineError {
+    fn from(e: GridError) -> Self {
+        let code = match e {
+            GridError::OutOfMemory => "out_of_memory",
+            GridError::InvalidSpec | GridError::InvalidMesh => "internal",
         };
         Self::new(code, e.to_string())
     }
@@ -264,6 +306,107 @@ fn cut_batch(mesh: &Mesh, json_sections: &str) -> Result<Batch, EngineError> {
 }
 
 // ---------------------------------------------------------------------------
+// Curvas de nivel y grilla de planta (lógica pura)
+// ---------------------------------------------------------------------------
+
+/// Curvas aplanadas: `meta` (JSON) describe cada nivel y `data` lleva los puntos `x, y` de todas
+/// las polilíneas, en orden, sin separadores.
+struct ContourData {
+    meta: String,
+    data: Vec<f64>,
+}
+
+fn push_number(out: &mut String, v: f64) {
+    // Los valores salen de la malla validada (finitos); `{}` da la forma más corta que reconstruye el `f64`.
+    out.push_str(&format!("{v}"));
+}
+
+fn flatten_contours(set: &ContourSet) -> ContourData {
+    let n_points: usize = set.lines.iter().flat_map(|l| &l.segments).map(Vec::len).sum();
+    let mut data: Vec<f64> = Vec::with_capacity(n_points * 2);
+    let b = &set.bounds;
+    let mut meta = String::from("{\"bounds\":{");
+    for (i, (name, v)) in
+        [("xmin", b.xmin), ("xmax", b.xmax), ("ymin", b.ymin), ("ymax", b.ymax), ("zmin", b.zmin), ("zmax", b.zmax)]
+            .into_iter()
+            .enumerate()
+    {
+        if i > 0 {
+            meta.push(',');
+        }
+        meta.push_str(&format!("\"{name}\":"));
+        push_number(&mut meta, v);
+    }
+    meta.push_str("},\"elevation_min\":");
+    push_number(&mut meta, set.elevation_min);
+    meta.push_str(",\"elevation_max\":");
+    push_number(&mut meta, set.elevation_max);
+    meta.push_str(",\"interval\":");
+    push_number(&mut meta, set.interval);
+    meta.push_str(",\"levels\":[");
+    for (i, level) in set.lines.iter().enumerate() {
+        if i > 0 {
+            meta.push(',');
+        }
+        meta.push_str("{\"elevation\":");
+        push_number(&mut meta, level.elevation);
+        meta.push_str(",\"lengths\":[");
+        for (j, line) in level.segments.iter().enumerate() {
+            if j > 0 {
+                meta.push(',');
+            }
+            meta.push_str(&line.len().to_string());
+            for p in line {
+                data.push(p[0]);
+                data.push(p[1]);
+            }
+        }
+        meta.push_str("]}");
+    }
+    meta.push_str("]}");
+    ContourData { meta, data }
+}
+
+/// Curvas de nivel con las opciones por defecto (núcleo 2, sin curvas abiertas) y modo 26.
+fn contour_batch(mesh: &Mesh, interval: f64) -> Result<ContourData, EngineError> {
+    let set = core_contours(mesh, interval, FpMode::DEFAULT)?;
+    Ok(flatten_contours(&set))
+}
+
+fn grid_integer(v: f64, name: &str) -> Result<usize, EngineError> {
+    if !(v.is_finite() && v >= 1.0 && v.fract() == 0.0) {
+        return Err(EngineError::internal(format!("«{name}» debe ser un entero ≥ 1")));
+    }
+    if v > MAX_GRID_NODES as f64 {
+        return Err(EngineError::new("too_large", format!("«{name}» = {v} excede el máximo de {MAX_GRID_NODES} nodos")));
+    }
+    Ok(v as usize)
+}
+
+/// Rejilla de `plan_grid`. `PlanGridSpec` (C7) no lleva `bounds`: se derivan con un margen de una
+/// celda, de modo que ningún triángulo que cubra un nodo borde se recorta por la caja.
+fn grid_spec(x0: f64, y0: f64, cell_m: f64, nx: f64, ny: f64) -> Result<GridSpec, EngineError> {
+    if !(x0.is_finite() && y0.is_finite() && cell_m.is_finite() && cell_m > 0.0) {
+        return Err(EngineError::internal("origen y celda de la grilla deben ser números finitos (celda > 0)"));
+    }
+    let (nx, ny) = (grid_integer(nx, "nx")?, grid_integer(ny, "ny")?);
+    let nodes = nx
+        .checked_mul(ny)
+        .filter(|n| *n <= MAX_GRID_NODES)
+        .ok_or_else(|| EngineError::new("too_large", format!("la grilla de {nx}×{ny} nodos excede el máximo de {MAX_GRID_NODES}")))?;
+    let bounds = [x0 - cell_m, y0 - cell_m, x0 + nx as f64 * cell_m, y0 + ny as f64 * cell_m];
+    if !bounds.iter().all(|v| v.is_finite()) {
+        return Err(EngineError::internal("la extensión de la grilla no es finita"));
+    }
+    Ok(GridSpec { x0, y0, cell_m, nx, ny, bounds, max_nodes: nodes })
+}
+
+fn grid_batch(mesh: &Mesh, x0: f64, y0: f64, cell_m: f64, nx: f64, ny: f64) -> Result<Vec<f32>, EngineError> {
+    let spec = grid_spec(x0, y0, cell_m, nx, ny)?;
+    Ok(core_plan_grid(mesh, &spec)?)
+}
+
+// ---------------------------------------------------------------------------
 // Capa wasm-bindgen
 // ---------------------------------------------------------------------------
 
@@ -351,9 +494,16 @@ impl CutBatch {
         self.meta.clone()
     }
 
+    /// Copia de `data` (el lote conserva la suya). Preferir [`take_data`](Self::take_data).
     #[wasm_bindgen(getter)]
-    pub fn data(&self) -> Vec<f64> {
-        self.data.clone()
+    pub fn data(&self) -> Result<Vec<f64>, JsError> {
+        try_copy(&self.data).map_err(EngineError::into_js)
+    }
+
+    /// Entrega `data` sin duplicarla en memoria lineal (`std::mem::take`): el lote queda con
+    /// `data` vacío, de modo que una segunda llamada devuelve `Float64Array(0)`.
+    pub fn take_data(&mut self) -> Vec<f64> {
+        std::mem::take(&mut self.data)
     }
 }
 
@@ -363,6 +513,62 @@ pub fn cut_sections(handle: u32, json_sections: &str) -> Result<CutBatch, JsErro
     with_mesh(handle, |l| cut_batch(&l.mesh, json_sections))
         .map(|b| CutBatch { meta: b.meta, data: b.data })
         .map_err(EngineError::into_js)
+}
+
+/// Resultado de [`contours`]: `meta` (JSON `{bounds, elevation_min, elevation_max, interval,
+/// levels: [{elevation, lengths: [n_puntos por polilínea]}]}`) y `data` (`Float64Array` con los
+/// puntos `x, y` de todas las polilíneas, en el orden de `levels`/`lengths`).
+#[wasm_bindgen]
+pub struct ContourBatch {
+    meta: String,
+    data: Vec<f64>,
+}
+
+#[wasm_bindgen]
+impl ContourBatch {
+    #[wasm_bindgen(getter)]
+    pub fn meta(&self) -> String {
+        self.meta.clone()
+    }
+
+    /// Copia de `data` (el lote conserva la suya). Preferir [`take_data`](Self::take_data).
+    #[wasm_bindgen(getter)]
+    pub fn data(&self) -> Result<Vec<f64>, JsError> {
+        try_copy(&self.data).map_err(EngineError::into_js)
+    }
+
+    /// Entrega `data` sin duplicarla en memoria lineal (`std::mem::take`): el lote queda con
+    /// `data` vacío, de modo que una segunda llamada devuelve `Float64Array(0)`.
+    pub fn take_data(&mut self) -> Vec<f64> {
+        std::mem::take(&mut self.data)
+    }
+}
+
+/// Curvas de nivel cada `interval` m de la malla `handle` (modo 26; núcleo 2, sin curvas abiertas).
+#[wasm_bindgen]
+pub fn contours(handle: u32, interval: f64) -> Result<ContourBatch, JsError> {
+    with_mesh(handle, |l| contour_batch(&l.mesh, interval))
+        .map(|c| ContourBatch { meta: c.meta, data: c.data })
+        .map_err(EngineError::into_js)
+}
+
+/// Grilla de planta `ny × nx` (fila = `y` creciente, `NaN` sin cobertura; toda `NaN` se devuelve
+/// tal cual). `bounds` se deriva de la rejilla con margen de una celda.
+#[wasm_bindgen]
+pub fn plan_grid(handle: u32, x0: f64, y0: f64, cell_m: f64, nx: f64, ny: f64) -> Result<Vec<f32>, JsError> {
+    with_mesh(handle, |l| grid_batch(&l.mesh, x0, y0, cell_m, nx, ny)).map_err(EngineError::into_js)
+}
+
+/// Vértices de la malla completa: `x, y, z` intercalados (copia fuera de la memoria wasm).
+#[wasm_bindgen]
+pub fn mesh_positions(handle: u32) -> Result<Vec<f64>, JsError> {
+    with_mesh(handle, |l| try_copy(&l.mesh.vertices)).map_err(EngineError::into_js)
+}
+
+/// Índices de las caras de la malla completa: 3 por cara (copia fuera de la memoria wasm).
+#[wasm_bindgen]
+pub fn mesh_indices(handle: u32) -> Result<Vec<u32>, JsError> {
+    with_mesh(handle, |l| try_copy(&l.mesh.faces)).map_err(EngineError::into_js)
 }
 
 /// `[n_vertices, n_faces, size_bytes, xmin, xmax, ymin, ymax, zmin, zmax]` de la malla.
@@ -493,5 +699,155 @@ mod tests {
         dispose(h);
         assert_eq!(with_mesh(h, |_| Ok(())).err().unwrap().code, "internal");
         dispose(h); // idempotente
+    }
+
+    #[test]
+    fn contour_errors_follow_c7() {
+        assert_eq!(contour_batch(&slope(), 0.0).err().unwrap().code, "internal");
+        assert_eq!(contour_batch(&slope(), f64::NAN).err().unwrap().code, "internal");
+        assert_eq!(contour_batch(&slope(), 1e-9).err().unwrap().code, "too_large");
+    }
+
+    #[test]
+    fn contours_layout_matches_core() {
+        // Una cuña abierta no tiene curvas cerradas: meta válido y sin puntos.
+        let c = contour_batch(&slope(), 2.0).unwrap();
+        let meta = mini_json::parse(&c.meta).unwrap();
+        assert_eq!(meta.get("interval"), Some(&Value::Number(2.0)));
+        assert_eq!(meta.get("elevation_max"), Some(&Value::Number(10.0)));
+        let levels = meta.get("levels").and_then(Value::as_array).unwrap();
+        let total: usize = levels
+            .iter()
+            .map(|l| {
+                l.get("lengths")
+                    .and_then(Value::as_array)
+                    .unwrap()
+                    .iter()
+                    .map(|n| match n {
+                        Value::Number(n) => *n as usize,
+                        _ => panic!("longitud no numérica"),
+                    })
+                    .sum::<usize>()
+            })
+            .sum();
+        assert_eq!(c.data.len(), 2 * total);
+
+        // Un cono cerrado (pirámide) sí produce anillos.
+        let pyramid = Mesh {
+            vertices: vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 10.0, 0.0, 0.0, 10.0, 0.0, 5.0, 5.0, 10.0],
+            faces: vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4],
+            size_bytes: 0,
+        };
+        let c = contour_batch(&pyramid, 5.0).unwrap();
+        let meta = mini_json::parse(&c.meta).unwrap();
+        let levels = meta.get("levels").and_then(Value::as_array).unwrap();
+        let level = levels
+            .iter()
+            .find(|l| l.get("elevation") == Some(&Value::Number(5.0)))
+            .expect("falta el nivel 5");
+        let lengths = level.get("lengths").and_then(Value::as_array).unwrap();
+        assert_eq!(lengths, &[Value::Number(5.0)]);
+        let total: usize = levels
+            .iter()
+            .map(|l| l.get("lengths").and_then(Value::as_array).unwrap().len())
+            .sum();
+        assert!(total >= 1);
+        // El nivel 5 va después de los niveles anteriores: se localiza su tramo en `data`.
+        let before: usize = levels
+            .iter()
+            .take_while(|l| l.get("elevation") != Some(&Value::Number(5.0)))
+            .map(|l| {
+                l.get("lengths")
+                    .and_then(Value::as_array)
+                    .unwrap()
+                    .iter()
+                    .map(|n| if let Value::Number(n) = n { *n as usize } else { 0 })
+                    .sum::<usize>()
+            })
+            .sum();
+        let ring = &c.data[2 * before..2 * (before + 5)];
+        assert_eq!(&ring[..2], &ring[8..]); // anillo cerrado: repite el primer punto
+        assert!(c.data.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn grid_spec_derives_bounds_with_one_cell_margin() {
+        let s = grid_spec(10.0, 20.0, 2.0, 4.0, 3.0).unwrap();
+        assert_eq!((s.nx, s.ny, s.max_nodes), (4, 3, 12));
+        assert_eq!(s.bounds, [8.0, 18.0, 18.0, 26.0]);
+    }
+
+    #[test]
+    fn grid_rejects_invalid_specs_with_typed_errors() {
+        let code = |r: Result<GridSpec, EngineError>| r.err().unwrap().code;
+        assert_eq!(code(grid_spec(f64::NAN, 0.0, 1.0, 2.0, 2.0)), "internal");
+        assert_eq!(code(grid_spec(0.0, 0.0, 0.0, 2.0, 2.0)), "internal");
+        assert_eq!(code(grid_spec(0.0, 0.0, -1.0, 2.0, 2.0)), "internal");
+        assert_eq!(code(grid_spec(0.0, 0.0, 1.0, 0.0, 2.0)), "internal");
+        assert_eq!(code(grid_spec(0.0, 0.0, 1.0, 1.5, 2.0)), "internal");
+        assert_eq!(code(grid_spec(0.0, 0.0, 1.0, f64::INFINITY, 2.0)), "internal");
+        assert_eq!(code(grid_spec(0.0, 0.0, 1.0, 3000.0, 3000.0)), "too_large");
+        assert_eq!(code(grid_spec(0.0, 0.0, 1.0, 1e12, 1.0)), "too_large");
+        assert_eq!(code(grid_spec(f64::MAX, 0.0, f64::MAX, 2.0, 2.0)), "internal");
+    }
+
+    #[test]
+    fn grid_covers_the_slope_and_returns_all_nan_when_off_mesh() {
+        // Plano z = y sobre x, y ∈ [0, 10]; nodos en x = 0, 5, 10 e y = 0, 5, 10.
+        let mesh = Mesh {
+            vertices: vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 10.0, 10.0, 0.0, 10.0, 10.0],
+            faces: vec![0, 1, 2, 0, 2, 3],
+            size_bytes: 0,
+        };
+        let g = grid_batch(&mesh, 0.0, 0.0, 5.0, 3.0, 3.0).unwrap();
+        assert_eq!(g, vec![0.0, 0.0, 0.0, 5.0, 5.0, 5.0, 10.0, 10.0, 10.0]);
+        // Nodos en el borde de la malla (margen de una celda): se cubren igual.
+        let off = grid_batch(&mesh, 100.0, 100.0, 5.0, 2.0, 2.0).unwrap();
+        assert_eq!(off.len(), 4);
+        assert!(off.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn mesh_buffers_are_the_full_mesh() {
+        let h = register(slope());
+        let (pos, idx) = with_mesh(h, |l| Ok((l.mesh.vertices.clone(), l.mesh.faces.clone()))).unwrap();
+        assert_eq!(pos, slope().vertices);
+        assert_eq!(idx, slope().faces);
+        let (pos2, idx2) =
+            with_mesh(h, |l| Ok((try_copy(&l.mesh.vertices)?, try_copy(&l.mesh.faces)?))).unwrap();
+        assert_eq!(pos2, pos);
+        assert_eq!(idx2, idx);
+        dispose(h);
+    }
+
+    #[test]
+    fn try_copy_copies_and_reports_out_of_memory() {
+        assert_eq!(try_copy(&[1.0_f64, 2.0, 3.0]).unwrap(), vec![1.0, 2.0, 3.0]);
+        assert!(try_copy::<u32>(&[]).unwrap().is_empty());
+        // Una reserva imposible no aborta: se traduce a `out_of_memory`.
+        let err = try_with_capacity::<f64>(usize::MAX / 4).unwrap_err();
+        assert_eq!(err.code, "out_of_memory");
+        assert!(err.text().starts_with("out_of_memory: "));
+        assert_eq!(try_with_capacity::<u32>(8).unwrap().capacity(), 8);
+    }
+
+    #[test]
+    fn batches_hand_over_the_same_data_without_copying() {
+        let sections = r#"[{"section_key":"k","name":"S","origin":[0,5],"dx":1,"dy":0,"lower":-1,"upper":1}]"#;
+        let cut = cut_batch(&slope(), sections).unwrap();
+        let mut b = CutBatch { meta: cut.meta.clone(), data: cut.data.clone() };
+        assert_eq!(b.data().unwrap(), cut.data);
+        let ptr = b.data.as_ptr();
+        let taken = b.take_data();
+        assert_eq!(taken, cut.data);
+        assert_eq!(taken.as_ptr(), ptr); // se movió el mismo búfer
+        assert!(b.take_data().is_empty());
+        assert!(b.data().unwrap().is_empty());
+
+        let c = contour_batch(&slope(), 2.0).unwrap();
+        let mut cb = ContourBatch { meta: c.meta.clone(), data: c.data.clone() };
+        assert_eq!(cb.data().unwrap(), c.data);
+        assert_eq!(cb.take_data(), c.data);
+        assert!(cb.take_data().is_empty());
     }
 }

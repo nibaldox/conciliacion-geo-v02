@@ -6,9 +6,9 @@ Motor Rust de la topografía local (STL → malla → cortes), compilado a wasm 
 
 - `topo-core/`: núcleo puro, sin dependencias de plataforma ni `rayon`. Su única dependencia es `sha2 =0.10.9` (`default-features = false`).
   - `hash.rs`: `Sha256Stream::new/update/finalize_hex`, envoltura fina de `sha2`. No hay SHA-256 propio; la huella coincide con `sha256sum`.
-  - `stl.rs`, `plane.rs`, `section.rs`, `decimate.rs`, `contours.rs`, `grid.rs`: vacíos, cada uno con su dueño indicado en el primer comentario.
+  - `stl.rs`, `plane.rs`, `section.rs`, `contours.rs`, `grid.rs`: implementados, cada uno documentado en su cabecera `//!`. El decimado no vive en el núcleo: está en `web/src/engine/decimate.ts` (meshoptimizer).
 - `Cargo.lock` se versiona: todos los comandos usan `--locked`.
-- `topo-wasm` (bindings) lo agrega F1.7.
+- `topo-wasm/`: bindings `wasm-bindgen` sobre `topo-core` (lector JSON propio en `mini_json.rs`, errores `Error("<código>: <detalle>")` de C7). Expone `StlSession`, `Sha256Stream`, `cut_sections` y `contours` (lotes `CutBatch`/`ContourBatch`; `take_data()` entrega los datos sin duplicarlos y `free()` libera el lote), `plan_grid`, `mesh_positions`/`mesh_indices` (copias con reserva falible: `out_of_memory` en vez de abortar), `mesh_stats`, `dispose` e `info`. Se compila con `scripts/build_engine_wasm.sh`.
 
 ## Comandos
 

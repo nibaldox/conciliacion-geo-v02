@@ -2,6 +2,27 @@
 /* eslint-disable */
 
 /**
+ * Resultado de [`contours`]: `meta` (JSON `{bounds, elevation_min, elevation_max, interval,
+ * levels: [{elevation, lengths: [n_puntos por polilínea]}]}`) y `data` (`Float64Array` con los
+ * puntos `x, y` de todas las polilíneas, en el orden de `levels`/`lengths`).
+ */
+export class ContourBatch {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Entrega `data` sin duplicarla en memoria lineal (`std::mem::take`): el lote queda con
+     * `data` vacío, de modo que una segunda llamada devuelve `Float64Array(0)`.
+     */
+    take_data(): Float64Array;
+    /**
+     * Copia de `data` (el lote conserva la suya). Preferir [`take_data`](Self::take_data).
+     */
+    readonly data: Float64Array;
+    readonly meta: string;
+}
+
+/**
  * Resultado de [`cut_sections`]: `meta` (JSON, lista de ítems `{section_key, status, warnings,
  * n, offset}`) y `data` (`Float64Array` plano: por ítem `ok`, `n` distancias y luego `n` cotas).
  */
@@ -9,6 +30,14 @@ export class CutBatch {
     private constructor();
     free(): void;
     [Symbol.dispose](): void;
+    /**
+     * Entrega `data` sin duplicarla en memoria lineal (`std::mem::take`): el lote queda con
+     * `data` vacío, de modo que una segunda llamada devuelve `Float64Array(0)`.
+     */
+    take_data(): Float64Array;
+    /**
+     * Copia de `data` (el lote conserva la suya). Preferir [`take_data`](Self::take_data).
+     */
     readonly data: Float64Array;
     readonly meta: string;
 }
@@ -48,6 +77,11 @@ export class StlSession {
 }
 
 /**
+ * Curvas de nivel cada `interval` m de la malla `handle` (modo 26; núcleo 2, sin curvas abiertas).
+ */
+export function contours(handle: number, interval: number): ContourBatch;
+
+/**
  * Corta `json_sections` (lista JSON de `SectionWire`) con la malla `handle` (etapa A, modo 26).
  */
 export function cut_sections(handle: number, json_sections: string): CutBatch;
@@ -63,23 +97,48 @@ export function dispose(handle: number): void;
 export function info(): string;
 
 /**
+ * Índices de las caras de la malla completa: 3 por cara (copia fuera de la memoria wasm).
+ */
+export function mesh_indices(handle: number): Uint32Array;
+
+/**
+ * Vértices de la malla completa: `x, y, z` intercalados (copia fuera de la memoria wasm).
+ */
+export function mesh_positions(handle: number): Float64Array;
+
+/**
  * `[n_vertices, n_faces, size_bytes, xmin, xmax, ymin, ymax, zmin, zmax]` de la malla.
  */
 export function mesh_stats(handle: number): Float64Array;
+
+/**
+ * Grilla de planta `ny × nx` (fila = `y` creciente, `NaN` sin cobertura; toda `NaN` se devuelve
+ * tal cual). `bounds` se deriva de la rejilla con margen de una celda.
+ */
+export function plan_grid(handle: number, x0: number, y0: number, cell_m: number, nx: number, ny: number): Float32Array;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_contourbatch_free: (a: number, b: number) => void;
     readonly __wbg_cutbatch_free: (a: number, b: number) => void;
     readonly __wbg_sha256stream_free: (a: number, b: number) => void;
     readonly __wbg_stlsession_free: (a: number, b: number) => void;
+    readonly contourbatch_data: (a: number) => [number, number, number, number];
+    readonly contourbatch_meta: (a: number) => [number, number];
+    readonly contourbatch_take_data: (a: number) => [number, number];
+    readonly contours: (a: number, b: number) => [number, number, number];
     readonly cut_sections: (a: number, b: number, c: number) => [number, number, number];
-    readonly cutbatch_data: (a: number) => [number, number];
+    readonly cutbatch_data: (a: number) => [number, number, number, number];
     readonly cutbatch_meta: (a: number) => [number, number];
+    readonly cutbatch_take_data: (a: number) => [number, number];
     readonly dispose: (a: number) => void;
     readonly info: () => [number, number];
+    readonly mesh_indices: (a: number) => [number, number, number, number];
+    readonly mesh_positions: (a: number) => [number, number, number, number];
     readonly mesh_stats: (a: number) => [number, number, number, number];
+    readonly plan_grid: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly sha256stream_finalize_hex: (a: number) => [number, number];
     readonly sha256stream_new: () => number;
     readonly sha256stream_update: (a: number, b: number, c: number) => void;
@@ -87,10 +146,10 @@ export interface InitOutput {
     readonly stlsession_new: (a: number) => [number, number, number];
     readonly stlsession_push: (a: number, b: number, c: number) => [number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __externref_table_dealloc: (a: number) => void;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
-    readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

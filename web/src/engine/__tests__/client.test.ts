@@ -561,17 +561,26 @@ describe('cutSections', () => {
   });
 });
 
-describe('decimate / contours / planGrid (hasta F4.5)', () => {
-  it('lanzan engine_unavailable', async () => {
+describe('decimate / contours / planGrid (F4.5)', () => {
+  it('ya no lanzan engine_unavailable: el detalle está en derived.node.test.ts', async () => {
     const { engine } = harness();
     const topo = await engine.loadStl(stlFile());
-    expect(await codeOf(engine.decimate(topo.handle, { maxFaces: 100 }))).toBe(
-      'engine_unavailable',
-    );
-    expect(await codeOf(engine.contours(topo.handle, { interval: 5 }))).toBe('engine_unavailable');
+    const mesh = await engine.decimate(topo.handle, { maxFaces: 100 });
+    expect(mesh.faces.length / 3).toBeLessThanOrEqual(100);
+    const set = await engine.contours(topo.handle, { interval: 15 });
+    expect(set.lines.length).toBeGreaterThan(0);
+    const grid = await engine.planGrid(topo.handle, { x0: 0, y0: 0, cell_m: 1, nx: 2, ny: 2 });
+    expect(grid).toBeInstanceOf(Float32Array);
+    expect(grid.length).toBe(4);
+  });
+
+  it('sin topografía cargada rechazan con aborted', async () => {
+    const { engine } = harness();
+    expect(await codeOf(engine.decimate(1, { maxFaces: 100 }))).toBe('aborted');
+    expect(await codeOf(engine.contours(1, { interval: 5 }))).toBe('aborted');
     expect(
-      await codeOf(engine.planGrid(topo.handle, { x0: 0, y0: 0, cell_m: 1, nx: 2, ny: 2 })),
-    ).toBe('engine_unavailable');
+      await codeOf(engine.planGrid(1, { x0: 0, y0: 0, cell_m: 1, nx: 2, ny: 2 })),
+    ).toBe('aborted');
   });
 });
 

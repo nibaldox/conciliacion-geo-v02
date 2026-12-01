@@ -15,8 +15,12 @@
  *  - Un Worker atiende un solo archivo: el cliente crea uno nuevo por carga y
  *    lo termina al cambiar o borrar la topografía (la memoria wasm no se
  *    devuelve).
- *  - `decimate`, `contours` y `planGrid` responden `engine_unavailable` hasta
- *    F4.5.
+ *  - `decimate` (F4.5) lee los buffers de la malla completa del wasm
+ *    (`mesh_positions`/`mesh_indices`) y llama a `decimateMesh` (TypeScript con
+ *    `meshoptimizer`, `decimate.ts`); `contours` y `planGrid` van por el wasm.
+ *    Cada `ContourBatch` se libera con `free()` en `finally`; los arrays
+ *    resultantes se transfieren sin copiar. La grilla toda `NaN` se devuelve
+ *    tal cual (su traducción al TPG1 es de `sync.ts`).
  *
  * Sin `/// <reference lib="webworker" />`: el ámbito global se modela con la
  * interfaz mínima `EngineWorkerScope` (`contract.ts`). Toda la lógica vive en
@@ -29,21 +33,33 @@ import {
   EngineError,
   MAX_PROFILE_ITEMS,
   READ_CHUNK_BYTES,
+  type ContourSet,
   type CutItem,
+  type DecimatedMesh,
   type EngineErrorCode,
   type EngineEvent,
   type EngineRequest,
   type EngineWorkerScope,
   type LoadedTopo,
+  type PlanGridSpec,
   type Progress,
   type SectionWire,
 } from './contract';
+import { decimateMesh } from './decimate';
 import type * as WasmModule from './wasm/topo_wasm';
 
 /** Subconjunto de la API del wasm que usa el Worker. */
 export type WasmApi = Pick<
   typeof WasmModule,
-  'StlSession' | 'Sha256Stream' | 'cut_sections' | 'dispose' | 'mesh_stats'
+  | 'StlSession'
+  | 'Sha256Stream'
+  | 'cut_sections'
+  | 'dispose'
+  | 'mesh_stats'
+  | 'mesh_positions'
+  | 'mesh_indices'
+  | 'contours'
+  | 'plan_grid'
 >;
 
 export interface EngineWorkerDeps {
@@ -115,6 +131,20 @@ function toHex(buf: ArrayBuffer): string {
   let out = '';
   for (const b of new Uint8Array(buf)) out += b.toString(16).padStart(2, '0');
   return out;
+}
+
+interface ContourMeta {
+  bounds: Record<string, number>;
+  elevation_min: number;
+  elevation_max: number;
+  interval: number;
+  levels: { elevation: number; lengths: number[] }[];
+}
+
+/** Un typed array que ocupa exactamente su `ArrayBuffer` (para transferirlo sin arrastrar memoria ajena). */
+function owned<T extends Float64Array | Float32Array | Uint32Array>(a: T): T {
+  if (a.byteOffset === 0 && a.buffer.byteLength === a.byteLength) return a;
+  return a.slice() as T;
 }
 
 interface MetaItem {
@@ -268,7 +298,7 @@ export function setupEngineWorker(scope: EngineWorkerScope, deps: EngineWorkerDe
       try {
         batch = wasm.cut_sections(handle, JSON.stringify(batchSections));
         const meta = JSON.parse(batch.meta) as MetaItem[];
-        const data = batch.data;
+        const data = batch.take_data();
         if (meta.length !== batchSections.length) {
           throw new EngineError('internal', 'el motor devolvió un número de cortes inesperado');
         }
@@ -297,6 +327,81 @@ export function setupEngineWorker(scope: EngineWorkerScope, deps: EngineWorkerDe
     return { items, transfer };
   }
 
+  async function decimate(
+    id: number,
+    handle: number,
+    maxFaces: number,
+    roi?: [number, number, number, number],
+  ): Promise<{ mesh: DecimatedMesh; transfer: Transferable[] }> {
+    const wasm = await getWasm();
+    checkCancel(id);
+    progress(id, { phase: 'decimate', done: 0, total: 1 });
+    // Copias fuera de la memoria wasm (≈10 MB + ≈10 MB con 829 677 caras); no hay vistas sobre `memory.buffer`.
+    const positions = wasm.mesh_positions(handle);
+    const indices = wasm.mesh_indices(handle);
+    const mesh = await decimateMesh({ positions, indices }, { maxFaces, roi });
+    checkCancel(id);
+    const out: DecimatedMesh = {
+      x: owned(mesh.x),
+      y: owned(mesh.y),
+      z: owned(mesh.z),
+      faces: owned(mesh.faces),
+    };
+    progress(id, { phase: 'decimate', done: 1, total: 1 });
+    return { mesh: out, transfer: [out.x.buffer, out.y.buffer, out.z.buffer, out.faces.buffer] };
+  }
+
+  async function contours(id: number, handle: number, interval: number): Promise<ContourSet> {
+    const wasm = await getWasm();
+    checkCancel(id);
+    progress(id, { phase: 'contours', done: 0, total: 1 });
+    let batch: ReturnType<WasmApi['contours']> | undefined;
+    let set: ContourSet;
+    try {
+      batch = wasm.contours(handle, interval);
+      const meta = JSON.parse(batch.meta) as ContourMeta;
+      const data = batch.take_data();
+      let at = 0;
+      const lines: ContourSet['lines'] = meta.levels.map((level) => ({
+        elevation: level.elevation,
+        segments: level.lengths.map((n) => {
+          const line: [number, number][] = new Array<[number, number]>(n);
+          for (let k = 0; k < n; k++, at += 2) line[k] = [data[at], data[at + 1]];
+          return line;
+        }),
+      }));
+      if (at !== data.length) {
+        throw new EngineError('internal', 'el motor devolvió un número de puntos inesperado');
+      }
+      set = {
+        bounds: meta.bounds,
+        elevation_min: meta.elevation_min,
+        elevation_max: meta.elevation_max,
+        interval: meta.interval,
+        lines,
+      };
+    } finally {
+      batch?.free();
+    }
+    checkCancel(id);
+    progress(id, { phase: 'contours', done: 1, total: 1 });
+    return set;
+  }
+
+  async function planGrid(
+    id: number,
+    handle: number,
+    spec: PlanGridSpec,
+  ): Promise<{ grid: Float32Array; transfer: Transferable[] }> {
+    const wasm = await getWasm();
+    checkCancel(id);
+    progress(id, { phase: 'grid', done: 0, total: 1 });
+    const grid = owned(wasm.plan_grid(handle, spec.x0, spec.y0, spec.cell_m, spec.nx, spec.ny));
+    checkCancel(id);
+    progress(id, { phase: 'grid', done: 1, total: 1 });
+    return { grid, transfer: [grid.buffer] };
+  }
+
   async function dispatch(req: EngineRequest): Promise<void> {
     const { id } = req;
     active.add(id);
@@ -316,10 +421,20 @@ export function setupEngineWorker(scope: EngineWorkerScope, deps: EngineWorkerDe
           post({ id, type: 'result', payload: null });
           break;
         }
-        case 'decimate':
-        case 'contours':
-        case 'planGrid':
-          throw new EngineError('engine_unavailable', `${req.type} no está disponible aún`);
+        case 'decimate': {
+          const { mesh, transfer } = await decimate(id, req.handle, req.maxFaces, req.roi);
+          post({ id, type: 'result', payload: mesh }, transfer);
+          break;
+        }
+        case 'contours': {
+          post({ id, type: 'result', payload: await contours(id, req.handle, req.interval) });
+          break;
+        }
+        case 'planGrid': {
+          const { grid, transfer } = await planGrid(id, req.handle, req.spec);
+          post({ id, type: 'result', payload: grid }, transfer);
+          break;
+        }
         default:
           throw new EngineError('internal', 'mensaje desconocido');
       }

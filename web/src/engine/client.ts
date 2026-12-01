@@ -9,7 +9,8 @@
  *    Worker lo trocea.
  *  - `info()` devuelve `ENGINE_INFO` sin crear un Worker.
  *  - Los errores llegan como `EngineError` con un `EngineErrorCode`.
- *  - `decimate`/`contours`/`planGrid` lanzan `engine_unavailable` hasta F4.5.
+ *  - `decimate`/`contours`/`planGrid` (F4.5) corren en el mismo Worker sobre la
+ *    malla completa del wasm; los typed arrays vuelven transferidos.
  *
  * `LoadedTopo.handle` es un identificador del cliente (único por carga), no el
  * del wasm: dos Workers numeran sus mallas igual y un handle de un archivo
@@ -262,18 +263,40 @@ export function createEngine(options: CreateEngineOptions = {}): TopoEngine {
     },
 
     async decimate(
-      _handle: number,
-      _o: { maxFaces: number; roi?: [number, number, number, number] },
+      handle: number,
+      o: { maxFaces: number; roi?: [number, number, number, number] },
     ): Promise<DecimatedMesh> {
-      throw new EngineError('engine_unavailable', 'decimate llega con F4.5');
+      const s = sessionFor(handle);
+      const wasmHandle = s.wasmHandle as number;
+      return request<DecimatedMesh>(s, (id) => ({
+        id,
+        type: 'decimate',
+        handle: wasmHandle,
+        maxFaces: o.maxFaces,
+        ...(o.roi ? { roi: o.roi } : {}),
+      }));
     },
 
-    async contours(_handle: number, _o: { interval: number }): Promise<ContourSet> {
-      throw new EngineError('engine_unavailable', 'contours llega con F4.5');
+    async contours(handle: number, o: { interval: number }): Promise<ContourSet> {
+      const s = sessionFor(handle);
+      const wasmHandle = s.wasmHandle as number;
+      return request<ContourSet>(s, (id) => ({
+        id,
+        type: 'contours',
+        handle: wasmHandle,
+        interval: o.interval,
+      }));
     },
 
-    async planGrid(_handle: number, _spec: PlanGridSpec): Promise<Float32Array> {
-      throw new EngineError('engine_unavailable', 'planGrid llega con F4.5');
+    async planGrid(handle: number, spec: PlanGridSpec): Promise<Float32Array> {
+      const s = sessionFor(handle);
+      const wasmHandle = s.wasmHandle as number;
+      return request<Float32Array>(s, (id) => ({
+        id,
+        type: 'planGrid',
+        handle: wasmHandle,
+        spec,
+      }));
     },
 
     async dispose(handle: number): Promise<void> {
