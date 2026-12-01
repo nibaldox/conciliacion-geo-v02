@@ -1,9 +1,12 @@
 """Section definition, generation and mesh cutting."""
 
+import logging
 import numpy as np
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Any, Iterable, List, Optional
 import trimesh
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -20,6 +23,39 @@ class SectionLine:
     def __post_init__(self):
         if self.length_up is not None and self.length_down is not None:
             self.length = float(self.length_up + self.length_down)
+
+
+def section_line_from_dict(d: dict) -> SectionLine:
+    """Reconstruct a ``SectionLine`` from a stored ``sessions.sections`` dict.
+
+    Single construction shared by the pipeline, the section keys and the plan
+    grid bounds. It reproduces ``api.routers.process._section_from_dict``
+    exactly (same defaults and same quirks): ``origin`` keeps the dtype
+    ``np.array`` infers and the azimuth is NOT normalized (``% 360``).
+    """
+    return SectionLine(
+        name=d["name"],
+        origin=np.array(d["origin"]),
+        azimuth=float(d["azimuth"]),
+        length=float(d.get("length", 200)),
+        sector=d.get("sector", ""),
+        length_up=d.get("length_up"),
+        length_down=d.get("length_down"),
+    )
+
+
+def configured_section_lines(sections: Optional[Iterable[Any]]) -> List[SectionLine]:
+    """``SectionLine`` of every configured section, in order and with duplicates.
+
+    A malformed record is skipped with a warning instead of failing the caller.
+    """
+    lines: List[SectionLine] = []
+    for index, raw in enumerate(sections or ()):
+        try:
+            lines.append(section_line_from_dict(raw))
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+            logger.warning("Section %s is malformed and cannot be built; skipped", index)
+    return lines
 
 
 @dataclass
