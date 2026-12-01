@@ -76,7 +76,7 @@ def test_list_contract(api_isolated_db, monkeypatch):
     assert result['ttl_days'] == 30
     rows = result['sessions']
     assert [r['session_id'] for r in rows] == ['new', 'old']
-    assert rows[0] == {'session_id': 'new', 'created_at': '2026-01-01T00:00:00Z', 'last_used_at': '2026-01-03T00:00:00Z', 'expires_at': '2026-02-02T00:00:00Z', 'design_filename': 'new.stl', 'topo_filename': 'topo.stl', 'n_sections': 2, 'n_results': 2, 'process_status': 'completed'}
+    assert rows[0] == {'session_id': 'new', 'created_at': '2026-01-01T00:00:00Z', 'last_used_at': '2026-01-03T00:00:00Z', 'expires_at': '2026-02-02T00:00:00Z', 'design_filename': 'new.stl', 'topo_filename': 'topo.stl', 'topo_sha256': None, 'n_sections': 2, 'n_results': 2, 'process_status': 'completed'}
     assert rows[1]['n_sections'] == 0 and rows[1]['topo_filename'] is None
     assert len(client.get('/api/v1/session/list?limit=1').json()['sessions']) == 1
     assert client.get('/api/v1/session/list?limit=0').status_code == 422

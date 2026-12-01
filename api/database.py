@@ -12,8 +12,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 
+import numpy as np
 import trimesh
 from core import load_mesh
+
+from api.topo_local_contract import PlanGrid, TopoLocalRegister, TpfItem
 
 _DATA_DIR = Path(
     os.environ.get(
@@ -259,6 +262,7 @@ def init_db():
         conn.execute("ALTER TABLE meshes ADD COLUMN import_report TEXT")
     _ensure_settings_version_column(conn)
     _ensure_horizontal_deviation_results_table(conn)
+    _ensure_topo_local_tables(conn)
     conn.commit()
     conn.close()
 
@@ -279,6 +283,52 @@ def _ensure_horizontal_deviation_results_table(conn: sqlite3.Connection) -> None
         )
         """
     )
+
+
+def _ensure_topo_local_tables(conn: sqlite3.Connection) -> None:
+    """Create the local-topography tables (contract C5) on new and old databases.
+
+    No mesh blob is stored: the topography file never leaves the browser.
+    """
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS topo_local (
+            session_id    TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            sha256        TEXT NOT NULL,
+            filename      TEXT NOT NULL,
+            size_bytes    INTEGER NOT NULL,
+            n_vertices    INTEGER NOT NULL,
+            n_faces       INTEGER NOT NULL,
+            bounds        TEXT NOT NULL,
+            engine        TEXT NOT NULL,
+            registered_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS topo_profiles (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            topo_sha256    TEXT NOT NULL,
+            section_key    TEXT NOT NULL,
+            kind           TEXT NOT NULL CHECK(kind IN ('section','station')),
+            section_name   TEXT,
+            status         TEXT NOT NULL CHECK(status IN ('ok','failed')),
+            warnings       TEXT NOT NULL DEFAULT '[]',
+            n_nodes        INTEGER NOT NULL,
+            nodes          BLOB,
+            cutter_version TEXT NOT NULL,
+            created_at     TEXT DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(session_id, topo_sha256, section_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS topo_plan_grid (
+            session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            topo_sha256 TEXT NOT NULL,
+            grid_key    TEXT NOT NULL,
+            x0 REAL NOT NULL, y0 REAL NOT NULL, cell_m REAL NOT NULL,
+            nx INTEGER NOT NULL, ny INTEGER NOT NULL,
+            z BLOB NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
 
 
 def _ensure_settings_version_column(conn: sqlite3.Connection) -> None:
@@ -372,7 +422,8 @@ def cleanup_old_sessions(max_age_days: int | None = None) -> int:
                    AND (sections IS NULL OR sections IN ('', '[]'))
                    AND (settings IS NULL OR settings IN ('', '{}'))
                    AND NOT EXISTS (SELECT 1 FROM meshes WHERE session_id = sessions.id)
-                   AND NOT EXISTS (SELECT 1 FROM results WHERE session_id = sessions.id))
+                   AND NOT EXISTS (SELECT 1 FROM results WHERE session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM topo_local WHERE session_id = sessions.id))
         """
         conn.execute(
             f"DELETE FROM ai_conversations WHERE session_id IN (SELECT id FROM sessions WHERE {predicate})",
@@ -393,8 +444,15 @@ def list_recent_sessions(limit: int) -> list[dict[str, Any]]:
                    COALESCE(s.updated_at, s.created_at) AS last_used_at,
                    (SELECT filename FROM meshes m WHERE m.session_id = s.id AND m.type = 'design'
                     ORDER BY m.uploaded_at DESC, m.rowid DESC LIMIT 1) AS design_filename,
-                   (SELECT filename FROM meshes m WHERE m.session_id = s.id AND m.type = 'topo'
-                    ORDER BY m.uploaded_at DESC, m.rowid DESC LIMIT 1) AS topo_filename,
+                   COALESCE(
+                       (SELECT filename FROM meshes m WHERE m.session_id = s.id AND m.type = 'topo'
+                        ORDER BY m.uploaded_at DESC, m.rowid DESC LIMIT 1),
+                       (SELECT tl.filename FROM topo_local tl WHERE tl.session_id = s.id)
+                   ) AS topo_filename,
+                   CASE WHEN EXISTS (SELECT 1 FROM meshes m WHERE m.session_id = s.id AND m.type = 'topo')
+                        THEN NULL
+                        ELSE (SELECT tl.sha256 FROM topo_local tl WHERE tl.session_id = s.id)
+                   END AS topo_sha256,
                    CASE WHEN json_valid(s.sections) THEN
                        CASE WHEN json_type(s.sections) = 'array' THEN json_array_length(s.sections) ELSE 0 END
                    ELSE 0 END AS n_sections,
@@ -402,6 +460,7 @@ def list_recent_sessions(limit: int) -> list[dict[str, Any]]:
                    s.process_status
             FROM sessions s
             WHERE EXISTS (SELECT 1 FROM meshes m WHERE m.session_id = s.id)
+               OR EXISTS (SELECT 1 FROM topo_local tl WHERE tl.session_id = s.id)
             ORDER BY COALESCE(s.updated_at, s.created_at) DESC, s.id
             LIMIT ?
         """, (limit,)).fetchall()
@@ -720,6 +779,34 @@ def get_all_meshes(session_id: str) -> List[Dict[str, Any]]:
     ]
 
 
+def get_all_meshes_with_local(session_id: str) -> List[Dict[str, Any]]:
+    """``get_all_meshes`` plus a synthetic topo row for a local registration.
+
+    The row (``id = 'local:<sha256>'``, ``source = 'local'``) is added only when
+    the session has no server-side topography; it never carries a blob.
+    """
+    meshes = get_all_meshes(session_id)
+    if any(m["type"] == "topo" for m in meshes):
+        return meshes
+    local = get_topo_local(session_id)
+    if local is None:
+        return meshes
+    meshes.append(
+        {
+            "id": f"local:{local['sha256']}",
+            "type": "topo",
+            "filename": local["filename"],
+            "n_vertices": local["n_vertices"],
+            "n_faces": local["n_faces"],
+            "bounds": local["bounds"],
+            "uploaded_at": local["registered_at"],
+            "import_report": None,
+            "source": "local",
+        }
+    )
+    return meshes
+
+
 # --- Section operations ---
 
 
@@ -1012,17 +1099,343 @@ def invalidate_analysis(session_id: str) -> None:
     """
     conn = get_connection()
     try:
-        conn.execute("DELETE FROM results WHERE session_id = ?", (session_id,))
-        conn.execute("DELETE FROM extraction_cache WHERE session_id = ?", (session_id,))
+        _invalidate_analysis_in(conn, session_id)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _invalidate_analysis_in(conn: sqlite3.Connection, session_id: str) -> None:
+    """Body of :func:`invalidate_analysis` on a caller-owned transaction."""
+    conn.execute("DELETE FROM results WHERE session_id = ?", (session_id,))
+    conn.execute("DELETE FROM extraction_cache WHERE session_id = ?", (session_id,))
+    conn.execute(
+        "UPDATE sessions SET process_status = 'idle', current_section = 0, "
+        "total_sections = 0, completed_sections = 0, "
+        "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (session_id,),
+    )
+
+
+# --- Local topography (contract C5) ---
+
+_TOPO_KINDS = ("section", "station")
+_SQL_KEY_CHUNK = 500  # stay far below SQLITE_MAX_VARIABLE_NUMBER
+
+_PROFILE_UPSERT = """
+    INSERT INTO topo_profiles
+        (session_id, topo_sha256, section_key, kind, section_name, status,
+         warnings, n_nodes, nodes, cutter_version)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(session_id, topo_sha256, section_key) DO UPDATE SET
+        kind = CASE WHEN topo_profiles.kind = 'section' OR excluded.kind = 'section'
+                    THEN 'section' ELSE 'station' END,
+        section_name = CASE WHEN excluded.kind = 'section'
+                            THEN COALESCE(excluded.section_name, topo_profiles.section_name)
+                            ELSE COALESCE(topo_profiles.section_name, excluded.section_name) END,
+        status = excluded.status,
+        warnings = excluded.warnings,
+        n_nodes = excluded.n_nodes,
+        nodes = excluded.nodes,
+        cutter_version = excluded.cutter_version
+"""
+
+
+def _clear_topo_derived_in(conn: sqlite3.Connection, session_id: str) -> None:
+    """Drop profiles, plan grid, heatmaps and analysis of a session (caller's transaction)."""
+    conn.execute("DELETE FROM topo_profiles WHERE session_id = ?", (session_id,))
+    conn.execute("DELETE FROM topo_plan_grid WHERE session_id = ?", (session_id,))
+    conn.execute("DELETE FROM horizontal_deviation_results WHERE session_id = ?", (session_id,))
+    _invalidate_analysis_in(conn, session_id)
+
+
+def register_topo_local(session_id: str, record: TopoLocalRegister | Dict[str, Any]) -> Dict[str, bool]:
+    """Register (or replace) the local topography fingerprint of a session.
+
+    Same ``sha256`` as the stored one: nothing changes (``changed=False``).
+    Otherwise, in one transaction, profiles, plan grid, heatmaps, results and
+    extraction cache of the session are dropped and the record is replaced.
+    The session must exist (use :func:`get_or_create_session` first);
+    ``ValueError`` is raised for an invalid record.
+    """
+    reg = record if isinstance(record, TopoLocalRegister) else TopoLocalRegister.model_validate(record)
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
+        if row is not None and row["sha256"] == reg.sha256:
+            conn.commit()
+            return {"registered": True, "changed": False, "invalidated": False}
+        _clear_topo_derived_in(conn, session_id)
         conn.execute(
-            "UPDATE sessions SET process_status = 'idle', current_section = 0, "
-            "total_sections = 0, completed_sections = 0, "
-            "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "INSERT INTO topo_local (session_id, sha256, filename, size_bytes, n_vertices, n_faces, bounds, engine) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET sha256 = excluded.sha256, filename = excluded.filename, "
+            "size_bytes = excluded.size_bytes, n_vertices = excluded.n_vertices, n_faces = excluded.n_faces, "
+            "bounds = excluded.bounds, engine = excluded.engine, registered_at = CURRENT_TIMESTAMP",
+            (
+                session_id,
+                reg.sha256,
+                reg.filename,
+                reg.size_bytes,
+                reg.n_vertices,
+                reg.n_faces,
+                json.dumps(reg.bounds.model_dump()),
+                json.dumps(reg.engine.model_dump()),
+            ),
+        )
+        conn.commit()
+        return {"registered": True, "changed": True, "invalidated": True}
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_topo_local(session_id: str) -> Optional[Dict[str, Any]]:
+    """Return the local topography record of a session, or ``None``."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT sha256, filename, size_bytes, n_vertices, n_faces, bounds, engine, registered_at "
+            "FROM topo_local WHERE session_id = ?",
             (session_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return {
+        "sha256": row["sha256"],
+        "filename": row["filename"],
+        "size_bytes": row["size_bytes"],
+        "n_vertices": row["n_vertices"],
+        "n_faces": row["n_faces"],
+        "bounds": json.loads(row["bounds"]),
+        "engine": json.loads(row["engine"]),
+        "registered_at": row["registered_at"],
+    }
+
+
+def delete_topo_local(session_id: str) -> bool:
+    """Delete the registration and everything derived from it.
+
+    The registration is deleted first; profiles, plan grid, heatmaps, results
+    and extraction cache are cleared (same transaction) only if it existed, so
+    a legacy session with server-side topography keeps its results
+    (``DELETE /topo/local`` row of the C5 invalidation matrix).
+    Returns whether a registration existed; the session itself is kept.
+    """
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute("DELETE FROM topo_local WHERE session_id = ?", (session_id,))
+        existed = cursor.rowcount > 0
+        if existed:
+            _clear_topo_derived_in(conn, session_id)
+        conn.commit()
+        return existed
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def save_topo_profiles(
+    session_id: str,
+    topo_sha256: str,
+    kind: str,
+    items: List[TpfItem],
+    cutter_version: str,
+    section_names: Optional[Dict[str, str]] = None,
+) -> int:
+    """Upsert raw stage-A profiles (all-or-nothing) and return how many were stored.
+
+    The unique key ignores ``kind``: a ``section`` is never downgraded to
+    ``station`` and a ``station`` is promoted when its ``section`` arrives
+    (C5, rule of ``kind``). ``section_names`` maps ``section_key`` to a display
+    name. ``nodes`` is ``distances ‖ elevations`` as float64 little-endian;
+    ``failed`` items store ``n_nodes = 0`` and no blob. Raises ``ValueError``
+    on a bad ``kind`` or malformed item before touching the database.
+    """
+    if kind not in _TOPO_KINDS:
+        raise ValueError(f"kind must be one of {_TOPO_KINDS}, got {kind!r}")
+    names = section_names or {}
+    rows = []
+    for item in items:
+        if item.status == "failed":
+            n, blob = 0, None
+        elif item.status == "ok":
+            d = np.ascontiguousarray(item.distances, dtype="<f8")
+            z = np.ascontiguousarray(item.elevations, dtype="<f8")
+            if d.ndim != 1 or d.shape != z.shape or d.size < 2:
+                raise ValueError(f"profile {item.section_key}: distances/elevations must be 1-D, equal length, n >= 2")
+            if not (np.isfinite(d).all() and np.isfinite(z).all()):
+                raise ValueError(f"profile {item.section_key}: non-finite values")
+            n, blob = int(d.size), d.tobytes() + z.tobytes()
+        else:
+            raise ValueError(f"profile {item.section_key}: invalid status {item.status!r}")
+        rows.append(
+            (
+                session_id,
+                topo_sha256,
+                item.section_key,
+                kind,
+                names.get(item.section_key),
+                item.status,
+                json.dumps(list(item.warnings)),
+                n,
+                blob,
+                cutter_version,
+            )
+        )
+    if not rows:
+        return 0
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany(_PROFILE_UPSERT, rows)
+        conn.commit()
+        return len(rows)
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _key_chunks(keys: Optional[List[str]]) -> List[Optional[List[str]]]:
+    if keys is None:
+        return [None]
+    unique = list(dict.fromkeys(keys))
+    return [unique[i:i + _SQL_KEY_CHUNK] for i in range(0, len(unique), _SQL_KEY_CHUNK)]
+
+
+def _profile_filter(
+    session_id: str, topo_sha256: str, cutter_version: Optional[str], chunk: Optional[List[str]]
+) -> Tuple[str, List[Any]]:
+    clause = "WHERE session_id = ? AND topo_sha256 = ?"
+    params: List[Any] = [session_id, topo_sha256]
+    if cutter_version is not None:
+        clause += " AND cutter_version = ?"
+        params.append(cutter_version)
+    if chunk is not None:
+        clause += " AND section_key IN (%s)" % ",".join("?" * len(chunk))
+        params.extend(chunk)
+    return clause, params
+
+
+def get_topo_profiles(
+    session_id: str,
+    topo_sha256: str,
+    keys: Optional[List[str]] = None,
+    *,
+    cutter_version: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Return stored profiles by ``section_key`` (any ``kind``, never filtered).
+
+    ``keys=None`` returns every profile of the fingerprint. ``cutter_version``
+    restricts to rows computed with that version (others count as absent).
+    ``distances``/``elevations`` are read-only float64 views over the stored
+    blob; copy before mutating (``finish_profile_from_nodes`` already does).
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    conn = get_connection()
+    try:
+        for chunk in _key_chunks(keys):
+            clause, params = _profile_filter(session_id, topo_sha256, cutter_version, chunk)
+            for row in conn.execute(
+                "SELECT section_key, kind, section_name, status, warnings, n_nodes, nodes, cutter_version "
+                f"FROM topo_profiles {clause}",
+                params,
+            ):
+                out[row["section_key"]] = _topo_profile_from_row(row)
+    finally:
+        conn.close()
+    return out
+
+
+def _topo_profile_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+    n = int(row["n_nodes"])
+    blob = row["nodes"]
+    if n and (blob is None or len(blob) != 16 * n):
+        raise ValueError(f"corrupt topo profile {row['section_key']}: blob size does not match n_nodes={n}")
+    if n:
+        flat = np.frombuffer(blob, dtype="<f8")
+        distances, elevations = flat[:n], flat[n:]
+    else:
+        distances = elevations = np.empty(0, dtype=np.float64)
+    return {
+        "section_key": row["section_key"],
+        "kind": row["kind"],
+        "section_name": row["section_name"],
+        "status": row["status"],
+        "warnings": json.loads(row["warnings"]),
+        "n_nodes": n,
+        "distances": distances,
+        "elevations": elevations,
+        "cutter_version": row["cutter_version"],
+    }
+
+
+def count_topo_profiles(
+    session_id: str,
+    topo_sha256: str,
+    *,
+    keys: Optional[List[str]] = None,
+    cutter_version: Optional[str] = None,
+) -> int:
+    """Count stored profiles of a fingerprint (any ``kind``), optionally by keys/version."""
+    total = 0
+    conn = get_connection()
+    try:
+        for chunk in _key_chunks(keys):
+            clause, params = _profile_filter(session_id, topo_sha256, cutter_version, chunk)
+            total += conn.execute(f"SELECT count(*) FROM topo_profiles {clause}", params).fetchone()[0]
+    finally:
+        conn.close()
+    return total
+
+
+def save_plan_grid(session_id: str, grid: PlanGrid) -> None:
+    """Replace the session's plan grid (one per session; ``z`` stored as float32 LE)."""
+    z = np.ascontiguousarray(grid.z, dtype="<f4")
+    if z.shape != (grid.ny, grid.nx):
+        raise ValueError(f"plan grid z has shape {z.shape}, expected {(grid.ny, grid.nx)}")
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO topo_plan_grid (session_id, topo_sha256, grid_key, x0, y0, cell_m, nx, ny, z) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET topo_sha256 = excluded.topo_sha256, "
+            "grid_key = excluded.grid_key, x0 = excluded.x0, y0 = excluded.y0, cell_m = excluded.cell_m, "
+            "nx = excluded.nx, ny = excluded.ny, z = excluded.z, created_at = CURRENT_TIMESTAMP",
+            (session_id, grid.topo_sha256, grid.grid_key, grid.x0, grid.y0, grid.cell_m, grid.nx, grid.ny, z.tobytes()),
         )
         conn.commit()
     finally:
         conn.close()
+
+
+def get_plan_grid(session_id: str, topo_sha256: Optional[str] = None) -> Optional[PlanGrid]:
+    """Return the session's plan grid (optionally only if it matches ``topo_sha256``)."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT topo_sha256, grid_key, x0, y0, cell_m, nx, ny, z FROM topo_plan_grid WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None or (topo_sha256 is not None and row["topo_sha256"] != topo_sha256):
+        return None
+    nx, ny = int(row["nx"]), int(row["ny"])
+    if len(row["z"]) != 4 * nx * ny:
+        raise ValueError("corrupt topo plan grid: blob size does not match nx*ny")
+    z = np.frombuffer(row["z"], dtype="<f4").reshape(ny, nx)
+    return PlanGrid(row["topo_sha256"], row["grid_key"], row["x0"], row["y0"], row["cell_m"], nx, ny, z)
 
 
 def get_all_extractions(session_id: str, ext_type: str) -> List[Tuple[str, Dict]]:
