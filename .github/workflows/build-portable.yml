@@ -63,6 +63,8 @@ jobs:
           # "Nueva sesión" button) and leaves the UI empty.
           VITE_PWA: "false"
           VITE_AI_CHAT: "true"
+          # Red de seguridad: el portable usa modo servidor aunque falle el puente `window.conciliacion`.
+          VITE_TOPO_MODE: "server"
 
       - name: Build Python sidecar
         run: |
