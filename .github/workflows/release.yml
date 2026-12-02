@@ -45,6 +45,8 @@ jobs:
           VITE_PWA: 'false'
           # The portable bundle serves the frontend from the root path.
           VITE_BASE: /
+          # Red de seguridad: el portable usa modo servidor aunque falle el puente `window.conciliacion`.
+          VITE_TOPO_MODE: "server"
           VITE_API_URL: /api/v1
         run: |
           npm ci
