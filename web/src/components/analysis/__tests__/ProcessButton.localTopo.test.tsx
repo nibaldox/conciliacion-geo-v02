@@ -23,6 +23,7 @@ const BLOCKED = 'Faltan perfiles de topografía. Cargue la topografía en este e
 const GENERIC = 'No se pudo procesar la topografía en este equipo.';
 const OUT_OF_MEMORY = 'Memoria insuficiente en este equipo.';
 const ENGINE = 'Este navegador no puede ejecutar el motor local.';
+const RUNNING = 'Análisis en curso…';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -39,6 +40,7 @@ void i18n.use(initReactI18next).init({
           error_reason_label: 'Motivo:',
           retry: 'Reintentar',
         },
+        wizard: { hint_step4_running: RUNNING },
         localTopo: {
           process: { blocked: BLOCKED },
           sync: { error: { topo_fingerprint_mismatch: MISMATCH } },
@@ -128,6 +130,15 @@ describe('ProcessButton con topografía local', () => {
     renderButton();
     expect(screen.getByText(new RegExp(GENERIC))).toBeTruthy();
     expect(screen.queryByText(/índice fuera de rango/)).toBeNull();
+  });
+
+  it('F68D-05: 409 process_running estructurado se traduce por código y no muestra detail.message', () => {
+    mockMutation({
+      response: { status: 409, data: { detail: { code: 'process_running', message: 'Analysis is running' } } },
+    });
+    renderButton();
+    expect(screen.getByText(new RegExp(RUNNING))).toBeTruthy();
+    expect(screen.queryByText(/Analysis is running/)).toBeNull();
   });
 
   it('un detail de texto sigue mostrándose', () => {

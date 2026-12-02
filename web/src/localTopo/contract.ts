@@ -139,6 +139,9 @@ export const TOPO_ERROR_CODES = [
   'profile_body_too_large',
   'plan_grid_spec_mismatch',
   'process_running',
+  // 413 de PUT /topo/local (registro > 16 KiB). Texto genérico en errorKeys.ts; aquí para que
+  // describeError conserve el código en lugar de reescribirlo a registration_failed.
+  'register_body_too_large',
 ] as const;
 export type TopoErrorCode = (typeof TOPO_ERROR_CODES)[number];
 

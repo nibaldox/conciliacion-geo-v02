@@ -128,3 +128,45 @@ describe('ProcessButton — mutation failure reason', () => {
     expect(screen.getByRole('button', { name: '▶ Iniciar Procesamiento' })).toBeInTheDocument();
   });
 });
+
+function statusOf(status: string): ProcessStatusQuery {
+  return {
+    data: {
+      status,
+      current_section: null,
+      total_sections: null,
+      completed_sections: 0,
+      n_results: 0,
+    },
+  } as unknown as ProcessStatusQuery;
+}
+
+describe('ProcessButton — Reintentar con el análisis ocupado (F68D-05)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    useSettingsMock.mockReturnValue(noSettings());
+  });
+
+  it.each(['running', 'processing'] as const)(
+    'Reintentar queda deshabilitado mientras el servidor está en %s',
+    (state) => {
+      useProcessMock.mockReturnValue(
+        makeMutation({ isError: true, error: axiosLikeError('Load sections first') }),
+      );
+      useProcessStatusMock.mockReturnValue(statusOf(state));
+      renderProcessButton();
+
+      expect(screen.getByRole('button', { name: 'Reintentar' })).toBeDisabled();
+    },
+  );
+
+  it('Reintentar queda habilitado con el análisis en reposo', () => {
+    useProcessMock.mockReturnValue(
+      makeMutation({ isError: true, error: axiosLikeError('Load sections first') }),
+    );
+    useProcessStatusMock.mockReturnValue(statusOf('idle'));
+    renderProcessButton();
+
+    expect(screen.getByRole('button', { name: 'Reintentar' })).toBeEnabled();
+  });
+});

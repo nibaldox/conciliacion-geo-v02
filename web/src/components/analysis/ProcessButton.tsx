@@ -112,7 +112,7 @@ export function ProcessButton() {
           <p className="text-xs" style={{ color: 'var(--status-nok-text)', opacity: 0.8 }}>
             {t('step3.error_reason_label')} {mutationErrorReason}
           </p>
-          <Button variant="danger" size="sm" fullWidth onClick={handleProcess} loading={isPending} disabled={isPending}>
+          <Button variant="danger" size="sm" fullWidth onClick={handleProcess} loading={isPending} disabled={isProcessing || isPending}>
             {t('step3.retry')}
           </Button>
         </div>
