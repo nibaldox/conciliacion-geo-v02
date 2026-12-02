@@ -29,6 +29,7 @@ from core.report_charts import (
     STATUS_UNKNOWN,
 )
 from core.report_data import ReportData, parse_bench_status
+from core.report_text import clean_text
 from core.report_figures_profile import (
     OTHER_SECTION_COLOR,
     Shade,
@@ -273,7 +274,7 @@ def _set_mark_size(paragraph, size: float) -> None:
 
 def _add_run(paragraph, text: str, size: float, *, bold: bool = False,
              italic: bool = False, color: str = _TEXT_HEX):
-    run = paragraph.add_run(text)
+    run = paragraph.add_run(clean_text(text))
     run.font.size = _docx_pt(size)
     run.font.bold = bold
     run.font.italic = italic

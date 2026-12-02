@@ -33,6 +33,7 @@ from docx.shared import Emu, Mm, Pt, RGBColor
 
 from core.report_charts import STATUS_LABELS_ES
 from core.report_data import ReportData, parse_bench_status
+from core.report_text import clean_text
 from core.report_figures_analysis import (
     deviation_histograms_png,
     excavation_bars_png,
@@ -287,7 +288,7 @@ def _meta_text(meta: Mapping[str, Any], key: str) -> str:
     for candidate in (key,) + _META_ALTERNATES.get(key, ()):
         value = meta.get(candidate)
         if value not in (None, ""):
-            return str(value)
+            return clean_text(str(value))
     return ""
 
 
@@ -376,7 +377,7 @@ def _render(function: Callable[..., Optional[bytes]], *args: Any, **kwargs: Any)
 
 
 def _heading(doc, text: str, level: int = 1, page_break: bool = False):
-    heading = doc.add_heading(text, level)
+    heading = doc.add_heading(clean_text(text), level)
     heading.paragraph_format.keep_with_next = True
     if page_break:
         heading.paragraph_format.page_break_before = True
@@ -386,7 +387,7 @@ def _heading(doc, text: str, level: int = 1, page_break: bool = False):
 def _paragraph(doc, text: str, *, size: Optional[float] = None, bold: bool = False,
                muted: bool = False, style: Optional[str] = None):
     paragraph = doc.add_paragraph(style=style)
-    run = paragraph.add_run(text)
+    run = paragraph.add_run(clean_text(text))
     run.bold = bold or None
     if size is not None:
         run.font.size = Pt(size)
@@ -403,7 +404,7 @@ def _note(doc, text: str):
 
 def _bullets(doc, lines: Sequence[str]) -> None:
     for line in lines:
-        doc.add_paragraph(str(line), style="List Bullet")
+        doc.add_paragraph(clean_text(str(line)), style="List Bullet")
 
 
 def _text_mm(chars: int, font_pt: float, em: float) -> float:
@@ -465,7 +466,7 @@ def _table(doc, headers: Sequence[str], rows: Sequence[Sequence[Any]], *,
     """Add a styled data table; ``_Chip`` values become status-coloured cells."""
     table = doc.add_table(rows=1, cols=len(headers))
     for cell, header in zip(table.rows[0].cells, headers):
-        cell.text = str(header)
+        cell.text = clean_text(str(header))
     chips: list[tuple[Any, _Chip]] = []
     body_rows = []
     for values in rows:
@@ -473,11 +474,11 @@ def _table(doc, headers: Sequence[str], rows: Sequence[Sequence[Any]], *,
         body_rows.append(cells)
         for cell, value in zip(cells, values):
             if isinstance(value, _Chip):
-                cell.text = value.text
+                cell.text = clean_text(value.text)
                 _set_cell_fill(cell, STATUS_FILL.get(value.status, STATUS_FILL["UNKNOWN"]))
                 chips.append((cell, value))
             else:
-                cell.text = DASH if value is None else str(value)
+                cell.text = DASH if value is None else clean_text(str(value))
     total_mm = PORTRAIT_WIDTH_MM if width_mm is None else width_mm
     fitted = _fit_weights(headers, weights, total_mm, font_pt, rows, nowrap)
     style_data_table(table, column_weights=fitted)
@@ -743,7 +744,7 @@ def _add_index(doc, entries: Sequence[tuple[str, int]]) -> None:
         paragraph = doc.add_paragraph()
         paragraph.paragraph_format.space_after = Pt(3)
         paragraph.paragraph_format.left_indent = Mm(8 * level)
-        run = paragraph.add_run(title)
+        run = paragraph.add_run(clean_text(title))
         run.font.size = Pt(11 if level == 0 else 10)
         run.bold = level == 0 or None
 
@@ -1429,7 +1430,7 @@ def _add_sector_profiles(doc, data: ReportData, context: _Context, title: str,
         _note(doc, _PROFILE_LAYOUT_TEXT + " Cada sector tiene su propio capítulo, con sus páginas a continuación.")
         if context.pages_by_sector:
             _add_reading_guide(doc)
-    doc.add_paragraph(_sector_profile_text(data, context, summary))
+    doc.add_paragraph(clean_text(_sector_profile_text(data, context, summary)))
     _add_profile_pages(doc, data, context, sector)
 
 

@@ -15,6 +15,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Emu, Mm, Pt, RGBColor
 
+from core.report_text import clean_text
+
 PAGE_WIDTH_MM = 297
 PAGE_HEIGHT_MM = 210
 PAGE_MARGIN_MM = 15
@@ -111,7 +113,7 @@ def _configure_furniture(doc, project_info=None):
     section = doc.sections[0]
     header_text = REPORT_TITLE
     if project_info and project_info.get("project"):
-        header_text = " ".join(str(project_info["project"]).split())
+        header_text = " ".join(clean_text(str(project_info["project"])).split())
         if len(header_text) > HEADER_TEXT_LIMIT:
             header_text = header_text[: HEADER_TEXT_LIMIT - 1] + "…"
     header_paragraph = section.header.paragraphs[0]
@@ -157,7 +159,7 @@ def _add_cover_metadata_line(doc, label, value):
     label_run = paragraph.add_run(f"{label}: ")
     label_run.bold = True
     label_run.font.size = Pt(12)
-    value_run = paragraph.add_run(str(value))
+    value_run = paragraph.add_run(clean_text(str(value)))
     value_run.font.size = Pt(12)
     return paragraph
 
