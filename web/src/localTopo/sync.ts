@@ -287,8 +287,16 @@ export function* encodeWithinLimit(meta: Tpf1BatchMeta, items: readonly CutItem[
 }
 
 /**
+ * Estados del servidor con el pipeline ocupado: `running` (inicio atómico) y `processing`.
+ */
+export function isPipelineBusyStatus(status: string | undefined): boolean {
+  return status === 'running' || status === 'processing';
+}
+
+/**
  * `true` si el pipeline corre: `POST /process` en curso (mutación pendiente de `useProcess`,
- * identificada por `PROCESS_MUTATION_KEY`) o `['process-status']` en `processing`.
+ * identificada por `PROCESS_MUTATION_KEY`) o `['process-status']` en `running` (estado
+ * inicial atómico del servidor) o `processing`.
  * Con `fromProcess` se omite solo la mutación (la del propio llamador, ya `pending`).
  */
 export function isPipelineRunning(
@@ -296,7 +304,7 @@ export function isPipelineRunning(
   options: { fromProcess?: boolean } = {},
 ): boolean {
   const status = qc.getQueryData<{ status?: string } | undefined>(['process-status']);
-  if (status?.status === 'processing') return true;
+  if (isPipelineBusyStatus(status?.status)) return true;
   if (options.fromProcess) return false;
   return qc.isMutating({ mutationKey: PROCESS_MUTATION_KEY }) > 0;
 }

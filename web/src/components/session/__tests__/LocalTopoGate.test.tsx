@@ -74,6 +74,7 @@ import {
 } from '../../../localTopo/contract';
 import { createLocalTopoController } from '../../../localTopo/controller';
 import { LocalTopoGate, gateErrorKey, isLocalTopoGateOpen } from '../LocalTopoGate';
+import { topoErrorKey } from '../../../localTopo/errorKeys';
 import App from '../../../App';
 
 // ---------------------------------------------------------------------------
@@ -455,6 +456,7 @@ describe('LocalTopoGate', () => {
 
   it.each([
     'cutter_version_mismatch',
+    'topo_server_mesh_exists',
     'profile_body_too_large',
     'profile_batch_invalid',
     'topo_local_not_registered',
@@ -593,6 +595,15 @@ describe('gateErrorKey', () => {
     },
   );
 
+  it('F68A-04: topo_server_mesh_exists (409 al usar este archivo) usa su clave propia, no la genérica', () => {
+    expect(gateErrorKey('topo_server_mesh_exists')).toBe('localTopo.sync.error.topo_server_mesh_exists');
+  });
+
+  it('F68B-05: topo_profiles_missing y process_running salen de la tabla única de códigos', () => {
+    expect(gateErrorKey('topo_profiles_missing')).toBe('localTopo.process.blocked');
+    expect(gateErrorKey('process_running')).toBe(topoErrorKey('process_running'));
+  });
+
   it('topo_fingerprint_mismatch no pinta error aparte (lo cubre localTopo.reload.mismatch)', () => {
     expect(gateErrorKey('topo_fingerprint_mismatch')).toBeNull();
   });
@@ -612,6 +623,9 @@ describe('gateErrorKey', () => {
       'profile_rejected',
       'plan_grid_spec_mismatch',
       'plan_grid_invalid',
+      'topo_server_mesh_exists',
+      'topo_profiles_missing',
+      'process_running',
       'internal',
     ]) {
       const key = gateErrorKey(code)!;

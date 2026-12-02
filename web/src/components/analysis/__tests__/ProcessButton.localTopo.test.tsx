@@ -123,8 +123,8 @@ describe('ProcessButton con topografía local', () => {
     expect(screen.queryByText(/otro texto/)).toBeNull();
   });
 
-  it('un código local sin clave propia (invalid_stl) usa localTopo.error.generic (W9C-01)', () => {
-    mockMutation({ response: { data: { detail: { code: 'invalid_stl', message: 'índice fuera de rango' } } } });
+  it('un código local sin clave propia (non_finite_coordinates) usa localTopo.error.generic (W9C-01)', () => {
+    mockMutation({ response: { data: { detail: { code: 'non_finite_coordinates', message: 'índice fuera de rango' } } } });
     renderButton();
     expect(screen.getByText(new RegExp(GENERIC))).toBeTruthy();
     expect(screen.queryByText(/índice fuera de rango/)).toBeNull();

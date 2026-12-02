@@ -203,7 +203,7 @@ describe('exportDownloadNoticeKey', () => {
   });
 
   it('sync_failed y otros códigos locales sin clave propia usan localTopo.error.generic (W9C-01)', () => {
-    for (const code of ['sync_failed', 'invalid_stl', 'internal']) {
+    for (const code of ['sync_failed', 'non_finite_coordinates', 'internal']) {
       expect(exportDownloadNoticeKey(new ExportDownloadError('x', code))).toBe('localTopo.error.generic');
     }
   });

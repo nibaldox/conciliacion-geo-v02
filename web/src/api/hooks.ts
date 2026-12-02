@@ -162,8 +162,11 @@ export function useUploadMesh() {
         timeout: uploadTimeoutMs(file.size),
       }).then(r => r.data);
     },
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: ['meshes'] });
+      // Una topografía subida reemplaza a la local: la barra lateral debe dejar de
+      // mostrar el nombre local y «En este navegador».
+      if (variables.type === 'topo') qc.invalidateQueries({ queryKey: ['recent-sessions'] });
       invalidateSectionDependents(qc, { force: true });
     },
   });
@@ -190,6 +193,9 @@ export function useConfirmDxf() {
       client.post(`/meshes/dxf/confirm`, { upload_id: uploadId, layers, units }).then((response) => response.data),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['meshes'] });
+      // La confirmación no trae el tipo de malla: puede ser la topografía que reemplaza
+      // a la local, así que se invalida siempre (consulta liviana).
+      qc.invalidateQueries({ queryKey: ['recent-sessions'] });
       invalidateSectionDependents(qc, { force: true });
     },
   });
@@ -511,7 +517,8 @@ export function useProcessStatus() {
     queryFn: () => client.get<ProcessStatus>('/process/status').then(r => r.data),
     refetchInterval: (query) => {
       const data = query.state.data;
-      return data?.status === 'processing' ? 1000 : false;
+      const status = data?.status;
+      return status === 'processing' || status === 'running' ? 1000 : false;
     },
   });
 }

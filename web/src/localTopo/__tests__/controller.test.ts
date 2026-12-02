@@ -64,6 +64,14 @@ class FakeCatalog implements TopoCatalog {
   /** Huellas que el catálogo ya tenía antes de la carga (de una sesión anterior). */
   readonly known = new Set<string>();
   saveError: Error | null = null;
+  /** Si se define, `save` expulsa por orden de inserción (LRU simple) hasta no superarlo, sin tocar `pin`. */
+  maxEntries: number | null = null;
+  /** Huellas expulsadas por el LRU de `save` o por `evict`. */
+  readonly evicted: string[] = [];
+  /** Argumentos de cada llamada a `evict`. */
+  readonly evictCalls: Array<{ keep: number | undefined; pin: string | null | undefined }> = [];
+  /** `true`: `save` lanza cuota hasta que alguien llama a `evict` (espacio liberado). */
+  quotaUntilEvict = false;
   constructor(private readonly log: Log) {}
 
   async list(): Promise<TopoStoreEntry[]> {
@@ -90,7 +98,16 @@ class FakeCatalog implements TopoCatalog {
   ): Promise<TopoStoreEntry> {
     this.log.push(`save:${meta.sha256.slice(0, 8)}${pin ? `:pin` : ''}`);
     if (this.saveError) throw this.saveError;
+    if (this.quotaUntilEvict) throw new TopoStoreError('storage_quota');
     this.files.set(meta.sha256, file);
+    if (this.maxEntries !== null) {
+      for (const sha of [...this.files.keys()]) {
+        if (this.files.size <= this.maxEntries) break;
+        if (sha === pin) continue;
+        this.files.delete(sha);
+        this.evicted.push(sha);
+      }
+    }
     return { ...meta, saved_at: 'x', last_used_at: 'x', backend: this.backend };
   }
   async restore(sha256: string): Promise<File | null> {
@@ -100,8 +117,18 @@ class FakeCatalog implements TopoCatalog {
   async markUsed(sha256: string): Promise<void> {
     this.log.push(`markUsed:${sha256.slice(0, 8)}`);
   }
-  async evict(): Promise<string[]> {
-    return [];
+  async evict(keep?: number, pin?: string | null): Promise<string[]> {
+    this.evictCalls.push({ keep, pin });
+    this.quotaUntilEvict = false;
+    const dropped: string[] = [];
+    for (const sha of [...this.files.keys()]) {
+      if (this.files.size <= (keep ?? 0)) break;
+      if (sha === pin) continue;
+      this.files.delete(sha);
+      dropped.push(sha);
+    }
+    this.evicted.push(...dropped);
+    return dropped;
   }
   async remove(sha256: string): Promise<void> {
     this.log.push(`remove:${sha256.slice(0, 8)}`);
@@ -231,9 +258,11 @@ describe('loadFile', () => {
     expect(s.progress).toBeNull();
     expect(useSession.getState().topoMeshId).toBe(localMeshId(expected.sha256));
 
+    // F68A-03: el catálogo se escribe DESPUÉS de que el registro del servidor resuelve.
+    await flush();
     const sha8 = expected.sha256.slice(0, 8);
     const steps = log.filter((l) => !l.startsWith('loaded'));
-    expect(steps).toEqual(['load:topo.stl', `save:${sha8}:pin`, `put:${sha8}`]);
+    expect(steps).toEqual(['load:topo.stl', `put:${sha8}`, `save:${sha8}:pin`]);
     // La huella fija la entrada de la sesión activa para que el LRU no la expulse.
     expect(catalog.files.get(expected.sha256)).toBe(file);
   });
@@ -375,9 +404,10 @@ describe('loadFile', () => {
 
   it('cancelar después de cargar (antes del PUT) también libera el motor', async () => {
     const ac = new AbortController();
-    catalog.save = async (_file, meta) => {
+    const info = engine.info.bind(engine);
+    engine.info = async () => {
       ac.abort();
-      return { ...meta, saved_at: 'x', last_used_at: 'x', backend: 'memory' } satisfies TopoStoreEntry;
+      return info();
     };
     await controller.loadFile(stlFile('topo.stl', 1), { signal: ac.signal });
 
@@ -393,23 +423,6 @@ describe('loadFile', () => {
 // ---------------------------------------------------------------------------
 
 describe('loadFile: resultado de la corrida', () => {
-  /** Frena `catalog.save` del archivo indicado hasta llamar a `release()`. */
-  function holdSave(name: string): { release: () => void; reached: Promise<void> } {
-    let release!: () => void;
-    let reached!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const reachedPromise = new Promise<void>((resolve) => (reached = resolve));
-    const original = catalog.save.bind(catalog);
-    catalog.save = async (file, meta, pin) => {
-      if (file.name === name) {
-        reached();
-        await gate;
-      }
-      return original(file, meta, pin);
-    };
-    return { release, reached: reachedPromise };
-  }
-
   it('ready: devuelve la info de ESTA corrida (la misma que queda en el store)', async () => {
     const file = stlFile('topo.stl', 1);
     const expected = await fingerprintOf(file);
@@ -461,26 +474,16 @@ describe('loadFile: resultado de la corrida', () => {
     expect(await p).toEqual({ status: 'aborted' });
   });
 
-  it('aborted: por señal mientras la escritura del catálogo sigue en curso (antes del PUT)', async () => {
+  it('aborted: por señal después de abrir el archivo y antes del PUT', async () => {
     const ac = new AbortController();
-    catalog.save = async (_file, meta) => {
+    const info = engine.info.bind(engine);
+    engine.info = async () => {
       ac.abort();
-      return { ...meta, saved_at: 'x', last_used_at: 'x', backend: 'memory' } satisfies TopoStoreEntry;
+      return info();
     };
     expect(await controller.loadFile(stlFile('topo.stl', 1), { signal: ac.signal })).toEqual({
       status: 'aborted',
     });
-  });
-
-  it('aborted: por clear() con la escritura del catálogo en curso', async () => {
-    const held = holdSave('topo.stl');
-    const p = controller.loadFile(stlFile('topo.stl', 1));
-    await held.reached;
-    const cleared = controller.clear();
-    held.release();
-    await cleared;
-    expect(await p).toEqual({ status: 'aborted' });
-    expect(useLocalTopo.getState().status).toBe('idle');
   });
 
   it('aborted: por clear() mientras espera el registro en el servidor', async () => {
@@ -499,20 +502,6 @@ describe('loadFile: resultado de la corrida', () => {
     release();
     await cleared;
     expect(await p).toEqual({ status: 'aborted' });
-  });
-
-  it('superseded: otra carga la desplaza con la escritura del catálogo en curso', async () => {
-    const held = holdSave('a.stl');
-    const a = controller.loadFile(stlFile('a.stl', 1));
-    await held.reached;
-    const b = await controller.loadFile(stlFile('b.stl', 2));
-    held.release();
-
-    expect(b.status).toBe('ready');
-    expect(await a).toEqual({ status: 'superseded' });
-    // El store pertenece a la segunda carga.
-    expect(useLocalTopo.getState().filename).toBe('b.stl');
-    expect(useLocalTopo.getState().status).toBe('ready');
   });
 
   it('superseded: otra carga la desplaza mientras espera el registro en el servidor', async () => {
@@ -1699,12 +1688,12 @@ describe('persistencia del catálogo fuera del camino crítico', () => {
     expect(useLocalTopo.getState().status).toBe('ready');
   });
 
-  it('la escritura arranca antes del PUT y lo solapa (no lo espera)', async () => {
+  it('la escritura arranca tras el PUT aceptado y no frena markReady', async () => {
     const held = gateSave('topo.stl');
     const p = controller.loadFile(stlFile('topo.stl', 1));
     await held.reached;
-    // `save` ya empezó; el PUT también llega aunque `save` siga frenada.
-    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(1));
+    // `save` frenada empezó cuando el PUT ya había resuelto; `markReady` no la espera.
+    expect(register).toHaveBeenCalledTimes(1);
     expect(await p).toMatchObject({ status: 'ready' });
     held.release();
     await settle();
@@ -1940,5 +1929,166 @@ describe('persistencia del catálogo fuera del camino crítico', () => {
     await controller.clear();
     expect(persisted()).toBeNull();
     expect(reason()).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F68A-03: el catálogo solo se escribe con el registro aceptado
+// ---------------------------------------------------------------------------
+
+describe('F68A-03 — escritura del catálogo solo tras un registro aceptado', () => {
+  const conflict = {
+    isAxiosError: true,
+    response: { status: 409, data: { detail: { code: 'topo_server_mesh_exists' } } },
+  };
+
+  /** Catálogo lleno (3 entradas, el tope) con huellas conocidas. */
+  function fillCatalog(): string[] {
+    catalog.maxEntries = 3;
+    const shas = ['aa'.repeat(32), 'bb'.repeat(32), 'cc'.repeat(32)];
+    for (const sha of shas) catalog.files.set(sha, stlFile(`${sha.slice(0, 2)}.stl`, 9));
+    return shas;
+  }
+
+  it('catálogo lleno + registro que falla: no se escribe ni se expulsa ninguna entrada', async () => {
+    const shas = fillCatalog();
+    register.mockRejectedValueOnce(conflict);
+
+    const result = await controller.loadFile(stlFile('topo.stl', 1));
+    await flush();
+
+    expect(result).toMatchObject({ status: 'error', error: { code: 'topo_server_mesh_exists' } });
+    expect(log.some((l) => l.startsWith('save:'))).toBe(false);
+    expect(log.some((l) => l.startsWith('remove:'))).toBe(false);
+    expect(catalog.evicted).toEqual([]);
+    expect([...catalog.files.keys()]).toEqual(shas);
+  });
+
+  it('un fallo de red del registro tampoco toca el catálogo lleno', async () => {
+    const shas = fillCatalog();
+    register.mockRejectedValueOnce(new Error('network'));
+
+    const result = await controller.loadFile(stlFile('topo.stl', 1));
+    await flush();
+
+    expect(result.status).toBe('error');
+    expect(log.some((l) => l.startsWith('save:'))).toBe(false);
+    expect([...catalog.files.keys()]).toEqual(shas);
+  });
+
+  it('cancelada mientras espera el registro (que luego falla): el catálogo queda intacto', async () => {
+    const shas = fillCatalog();
+    const ac = new AbortController();
+    register.mockImplementationOnce(async () => {
+      ac.abort();
+      throw conflict;
+    });
+
+    expect(await controller.loadFile(stlFile('topo.stl', 1), { signal: ac.signal })).toEqual({
+      status: 'aborted',
+    });
+    await flush();
+
+    expect(log.some((l) => l.startsWith('save:') || l.startsWith('remove:'))).toBe(false);
+    expect([...catalog.files.keys()]).toEqual(shas);
+  });
+
+  it('registro aceptado con el catálogo lleno: se guarda y el LRU expulsa la más antigua', async () => {
+    const shas = fillCatalog();
+    const file = stlFile('topo.stl', 1);
+    const sha = (await fingerprintOf(file)).sha256;
+
+    expect((await controller.loadFile(file)).status).toBe('ready');
+    await flush();
+
+    expect(catalog.evicted).toEqual([shas[0]]);
+    expect(catalog.files.has(sha)).toBe(true);
+    expect(useLocalTopo.getState().persisted).toBe('stored');
+  });
+
+  it('verifyAndAdopt cancelada antes de adoptar no escribe en el catálogo lleno', async () => {
+    const shas = fillCatalog();
+    const file = stlFile('topo.stl', 1);
+    const known = await fingerprintOf(file);
+    await controller.restore(expectedFrom(known, 'topo.stl')); // → needs_reload con expected
+    const ac = new AbortController();
+    engine.afterLoad = () => ac.abort();
+
+    await controller.verifyAndAdopt(file, { signal: ac.signal });
+    await flush();
+
+    expect(log.some((l) => l.startsWith('save:') || l.startsWith('remove:'))).toBe(false);
+    expect([...catalog.files.keys()]).toEqual(shas);
+  });
+
+  it('verifyAndAdopt vigente sí guarda en el catálogo', async () => {
+    const file = stlFile('topo.stl', 1);
+    const known = await fingerprintOf(file);
+    await controller.restore(expectedFrom(known, 'topo.stl'));
+
+    await controller.verifyAndAdopt(file);
+    await flush();
+
+    expect(catalog.files.get(known.sha256)).toBe(file);
+    expect(useLocalTopo.getState().persisted).toBe('stored');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F68B-08: «Liberar espacio» (freeStorage)
+// ---------------------------------------------------------------------------
+
+describe('F68B-08 — freeStorage', () => {
+  it('con cuota agotada: expulsa las otras entradas conservando la vigente y reintenta guardar', async () => {
+    catalog.files.set('dd'.repeat(32), stlFile('otra.stl', 7));
+    catalog.quotaUntilEvict = true;
+    const file = stlFile('topo.stl', 1);
+    const sha = (await fingerprintOf(file)).sha256;
+
+    await controller.loadFile(file);
+    await flush();
+    expect(useLocalTopo.getState().persisted).toBe('memory_only');
+    expect(useLocalTopo.getState().persistReason).toBe('storage_quota');
+
+    await controller.freeStorage();
+
+    expect(catalog.evictCalls).toEqual([{ keep: 0, pin: sha }]);
+    expect(catalog.files.has('dd'.repeat(32))).toBe(false);
+    expect(catalog.files.get(sha)).toBe(file);
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('ready');
+    expect(s.persisted).toBe('stored');
+    expect(s.persistReason).toBeNull();
+  });
+
+  it('si aun así no cabe, deja persisted en memory_only con el motivo', async () => {
+    catalog.saveError = new TopoStoreError('storage_quota');
+    const file = stlFile('topo.stl', 1);
+    await controller.loadFile(file);
+    await flush();
+
+    await controller.freeStorage();
+
+    expect(catalog.evictCalls).toHaveLength(1);
+    const s = useLocalTopo.getState();
+    expect(s.persisted).toBe('memory_only');
+    expect(s.persistReason).toBe('storage_quota');
+  });
+
+  it('sin topografía vigente (idle) no hace nada', async () => {
+    await controller.freeStorage();
+    expect(catalog.evictCalls).toEqual([]);
+    expect(log).toEqual([]);
+  });
+
+  it('tras clear() ya no hay archivo que reintentar', async () => {
+    catalog.saveError = new TopoStoreError('storage_quota');
+    await controller.loadFile(stlFile('topo.stl', 1));
+    await flush();
+    await controller.clear();
+
+    await controller.freeStorage();
+
+    expect(catalog.evictCalls).toEqual([]);
   });
 });

@@ -34,6 +34,9 @@ import { LocalTopoGate, isLocalTopoGateOpen } from './components/session/LocalTo
 import { TopoStorageNotice, isTopoStorageNoticeOpen } from './components/session/TopoStorageNotice';
 import { useTopoSync } from './localTopo/useTopoSync';
 import { LocalMeshCachePurge } from './localTopo/hooks';
+import { TOPO_GENERIC_ERROR_KEY, topoErrorKey } from './localTopo/errorKeys';
+import type { TopoSyncError } from './localTopo/sync';
+import { Button } from './components/ui/Button';
 import { useLocalTopo } from './stores/localTopo';
 
 function WorkspaceModeCoordinator() {
@@ -46,14 +49,65 @@ function WorkspaceModeCoordinator() {
  * Solo se monta con la topografía lista: el hook ya es inerte en cualquier otro
  * estado y así las sesiones sin topografía local no abren consultas de más.
  */
-function TopoSync() {
-  useTopoSync();
+function TopoSync({ onFailure }: { onFailure: (failure: TopoSyncFailure | null) => void }) {
+  const { error, retry } = useTopoSync();
+  // El aviso vive en el diseño (banner o columna principal), fuera de este árbol: se publica
+  // el fallo hacia `App` y se retira al sanar o al desmontarse la sincronización.
+  useEffect(() => {
+    onFailure(error ? { error, retry } : null);
+  }, [error, retry, onFailure]);
+  useEffect(() => () => onFailure(null), [onFailure]);
   return null;
 }
 
-function TopoSyncMount() {
+function TopoSyncMount({ onFailure }: { onFailure: (failure: TopoSyncFailure | null) => void }) {
   const ready = useLocalTopo((s) => s.status === 'ready');
-  return ready ? <TopoSync /> : null;
+  return ready ? <TopoSync onFailure={onFailure} /> : null;
+}
+
+interface TopoSyncFailure {
+  error: TopoSyncError;
+  retry: () => Promise<unknown>;
+}
+
+/**
+ * Aviso no bloqueante de que la sincronización de perfiles en segundo plano falló, con
+ * un botón para reintentar. El texto sale de la tabla única de códigos (C13).
+ */
+export function TopoSyncNotice({
+  failure,
+  className = '',
+}: {
+  failure: TopoSyncFailure;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
+  const onRetry = async () => {
+    if (retryingRef.current) return;
+    retryingRef.current = true;
+    setRetrying(true);
+    try {
+      await failure.retry();
+    } finally {
+      retryingRef.current = false;
+      setRetrying(false);
+    }
+  };
+  return (
+    <div
+      role="status"
+      data-slot="topo-sync-notice"
+      data-code={failure.error.code}
+      className={`flex flex-wrap items-center gap-2 rounded-lg border border-[var(--status-warn-border)] bg-surface px-3 py-2 text-xs text-text-secondary ${className}`.trim()}
+    >
+      <p className="min-w-0 flex-1">{t(topoErrorKey(failure.error.code) ?? TOPO_GENERIC_ERROR_KEY)}</p>
+      <Button type="button" size="sm" variant="secondary" loading={retrying} disabled={retrying} onClick={() => void onRetry()}>
+        {t('common.retry')}
+      </Button>
+    </div>
+  );
 }
 
 function WorkspaceEmptyState(props: EmptyStateProps) {
@@ -299,6 +353,7 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
   const [restoreNoticeDismissed, setRestoreNoticeDismissed] = useState(false);
   const topoGateOpen = useLocalTopo(isLocalTopoGateOpen);
   const topoStorageNoticeOpen = useLocalTopo(isTopoStorageNoticeOpen);
+  const [topoSyncFailure, setTopoSyncFailure] = useState<TopoSyncFailure | null>(null);
 
   // Workspace view hotkeys
   useHotkeys(['1', '2', '3', '4', '5'], (e) => {
@@ -333,20 +388,28 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
     </div>
   ) : null;
 
+  // Con la puerta abierta la sincronización no corre (la topografía no está `ready`) y el
+  // aviso se retira solo; con el aviso de almacenamiento ambos son independientes.
+  const syncNotice = topoSyncFailure ? (
+    <TopoSyncNotice failure={topoSyncFailure} className={aiFirst ? '' : 'mx-4 mt-3'} />
+  ) : null;
+
   const workspace = (
     <AppLayout
       assistant={aiFirst}
-      banner={aiFirst && (restoreNotice || topoGateOpen || topoStorageNoticeOpen) ? (
+      banner={aiFirst && (restoreNotice || topoGateOpen || topoStorageNoticeOpen || syncNotice) ? (
         <div className="flex flex-col gap-2">
           {restoreNotice}
           <LocalTopoGate />
           <TopoStorageNotice />
+          {syncNotice}
         </div>
       ) : undefined}
     >
       {!aiFirst && restoreNotice}
       {!aiFirst && <LocalTopoGate className="mx-4 mt-3" />}
       {!aiFirst && <TopoStorageNotice className="mx-4 mt-3" />}
+      {!aiFirst && syncNotice}
       <ErrorBoundary>
         <WorkspaceFrame aiFirst={aiFirst} />
       </ErrorBoundary>
@@ -354,7 +417,7 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
   );
   return (
     <QueryClientProvider client={queryClient}>
-      <TopoSyncMount />
+      <TopoSyncMount onFailure={setTopoSyncFailure} />
       <LocalMeshCachePurge />
       {aiFirst ? (
         <>

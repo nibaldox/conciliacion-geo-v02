@@ -88,6 +88,38 @@ describe('mesh mutations invalidate the analysis derived from the surfaces (O3)'
     expectMeshDependentsInvalidated(spy);
   });
 
+  it('F68A-06: uploading a topo mesh invalidates recent-sessions; a design mesh does not', async () => {
+    setSessionWithDesignMesh();
+    vi.spyOn(client, 'post').mockResolvedValue({ data: { mesh_id: 'm-2', sha256: 'abc' } });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    const { result } = renderHook(() => useUploadMesh(), { wrapper: wrapperFor(qc) });
+
+    await act(async () => {
+      await result.current.mutateAsync({ file: new File(['solid'], 'design.stl'), type: 'design' });
+    });
+    expect(invalidatedKeys(spy)).not.toContain('recent-sessions');
+
+    await act(async () => {
+      await result.current.mutateAsync({ file: new File(['solid'], 'topo.stl'), type: 'topo' });
+    });
+    expect(invalidatedKeys(spy)).toContain('recent-sessions');
+  });
+
+  it('F68A-06: confirming a DXF invalidates recent-sessions', async () => {
+    setSessionWithDesignMesh();
+    vi.spyOn(client, 'post').mockResolvedValue({ data: { mesh_id: 'm-3', import_report: {} } });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    const { result } = renderHook(() => useConfirmDxf(), { wrapper: wrapperFor(qc) });
+
+    await act(async () => {
+      await result.current.mutateAsync({ uploadId: 'up-1', layers: ['SURFACE'], units: 6 });
+    });
+
+    expect(invalidatedKeys(spy)).toContain('recent-sessions');
+  });
+
   it('useDeleteMesh invalidates the mesh-dependent queries after a delete', async () => {
     setSessionWithDesignMesh();
     vi.spyOn(client, 'delete').mockResolvedValue({ data: { deleted: true } });

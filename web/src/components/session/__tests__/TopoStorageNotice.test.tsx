@@ -4,8 +4,9 @@
  * Solo pinta con `status === 'ready'` y `persisted === 'memory_only'`.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import i18n from '../../../i18n';
 import es from '../../../locales/es.json';
 import en from '../../../locales/en.json';
@@ -13,10 +14,17 @@ import { initialLocalTopoState, useLocalTopo } from '../../../stores/localTopo';
 import type { LocalTopoState } from '../../../localTopo/contract';
 import { TopoStorageNotice } from '../TopoStorageNotice';
 
+const freeStorage = vi.hoisted(() => vi.fn<() => Promise<void>>());
+vi.mock('../../../localTopo/controller', () => ({
+  getLocalTopoController: () => ({ freeStorage }),
+}));
+
 const patch = (partial: Partial<LocalTopoState>) =>
   act(() => useLocalTopo.getState().patch({ ...initialLocalTopoState, ...partial }));
 
 beforeEach(async () => {
+  freeStorage.mockReset();
+  freeStorage.mockResolvedValue(undefined);
   useLocalTopo.getState().reset();
   await i18n.changeLanguage('es');
 });
@@ -91,5 +99,51 @@ describe('TopoStorageNotice', () => {
     patch({ status: 'ready', persisted: 'memory_only', persistReason: 'storage_unavailable' });
     render(<TopoStorageNotice />);
     expect(screen.getByText(en.localTopo.storage.unavailable)).toBeInTheDocument();
+  });
+
+  describe('F68B-08 — Liberar espacio', () => {
+    it('con cuota agotada muestra el botón y llama a freeStorage del controlador', async () => {
+      patch({ status: 'ready', persisted: 'memory_only', persistReason: 'storage_quota' });
+      render(<TopoStorageNotice />);
+
+      await userEvent.click(screen.getByRole('button', { name: es.localTopo.storage.clear }));
+
+      expect(freeStorage).toHaveBeenCalledTimes(1);
+    });
+
+    it('al guardarse la vigente (persisted pasa a stored) el aviso desaparece', async () => {
+      freeStorage.mockImplementation(async () => {
+        act(() => useLocalTopo.getState().patch({ persisted: 'stored', persistReason: null }));
+      });
+      patch({ status: 'ready', persisted: 'memory_only', persistReason: 'storage_quota' });
+      const { container } = render(<TopoStorageNotice />);
+
+      await userEvent.click(screen.getByRole('button', { name: es.localTopo.storage.clear }));
+
+      await waitFor(() => expect(container).toBeEmptyDOMElement());
+    });
+
+    it('no admite dos clics a la vez y se habilita al terminar', async () => {
+      let finish!: () => void;
+      freeStorage.mockImplementation(() => new Promise<void>((resolve) => (finish = resolve)));
+      patch({ status: 'ready', persisted: 'memory_only', persistReason: 'storage_quota' });
+      render(<TopoStorageNotice />);
+      // Con `loading` el nombre accesible cambia: se conserva el nodo.
+      const button = screen.getByRole('button', { name: es.localTopo.storage.clear });
+
+      await userEvent.click(button);
+      await waitFor(() => expect(button).toBeDisabled());
+      await userEvent.click(button);
+      expect(freeStorage).toHaveBeenCalledTimes(1);
+
+      await act(async () => finish());
+      await waitFor(() => expect(button).not.toBeDisabled());
+    });
+
+    it('sin cuota (storage_unavailable o sin motivo) no hay botón: liberar espacio no ayuda', () => {
+      patch({ status: 'ready', persisted: 'memory_only', persistReason: 'storage_unavailable' });
+      render(<TopoStorageNotice />);
+      expect(screen.queryByRole('button')).toBeNull();
+    });
   });
 });

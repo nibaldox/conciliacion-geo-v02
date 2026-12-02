@@ -430,6 +430,22 @@ describe('ensureProfiles', () => {
     expect(server.puts).toEqual([]);
   });
 
+  it('F68A-05: process-status en running (inicio atómico del servidor) también cuenta como pipeline ocupado', async () => {
+    const { server, sync, qc } = await setup(4);
+    qc.setQueryData(['process-status'], { status: 'running' });
+
+    expect(await sync.ensureProfiles()).toMatchObject({ state: 'skipped', reason: 'pipeline_running' });
+    expect(await sync.ensureProfiles({ fromProcess: true })).toMatchObject({
+      state: 'skipped',
+      reason: 'pipeline_running',
+    });
+    expect(server.pendingCalls).toBe(0);
+    expect(server.puts).toEqual([]);
+
+    qc.setQueryData(['process-status'], { status: 'complete' });
+    expect(await sync.ensureProfiles()).toMatchObject({ state: 'done', stored: 4 });
+  });
+
   it('fromProcess omite solo la comprobación de la mutación de useProcess (W7-01)', async () => {
     const { server, sync, qc } = await setup(4);
     const mutation = qc
@@ -978,6 +994,25 @@ describe('useTopoSync', () => {
       await qc.invalidateQueries({ queryKey: ['process-status'] });
     });
 
+    await waitFor(() => expect(ensure).toHaveBeenCalledTimes(1));
+  });
+
+  it('F68A-05: no sincroniza con el pipeline en running y sí al terminar', async () => {
+    const ensure = vi.fn<EnsureProfilesFn>(async () => idle);
+    ready();
+    processStatus = { status: 'running' };
+    const qc = newQueryClient();
+    renderHook(() => useTopoSync({ ensure }), { wrapper: wrapperFor(qc) });
+    await waitFor(() => expect(hasData(qc, 'process-status')).toBe(true));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(ensure).not.toHaveBeenCalled();
+
+    processStatus = { status: 'complete' };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ['process-status'] });
+    });
     await waitFor(() => expect(ensure).toHaveBeenCalledTimes(1));
   });
 

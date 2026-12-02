@@ -14,6 +14,7 @@ import { parseAgentEventLine, type AgentEvent } from './agentChat';
 import type { QueryClient } from '@tanstack/react-query';
 import client, { getSessionId } from './client';
 import { isLocalMeshId } from '../localTopo/contract';
+import { topoErrorKey } from '../localTopo/errorKeys';
 import { useSession } from '../stores/session';
 
 export type AIModelsStatus = 'ok' | 'unavailable' | 'not_supported' | 'disabled';
@@ -366,53 +367,12 @@ export function extractExportDownload(
 const DOWNLOAD_FAILED_NOTICE_KEY = 'aiChat.notice.download_failed';
 
 /**
- * Códigos de sincronización de la topografía local con texto propio en
- * `localTopo.sync.error.<code>` (es.json). Otros códigos usan el aviso genérico.
- */
-const TOPO_SYNC_ERROR_CODES: readonly string[] = [
-  'topo_fingerprint_mismatch',
-  'cutter_version_mismatch',
-  'topo_server_mesh_exists',
-  'profile_body_too_large',
-  'profile_batch_invalid',
-  'topo_local_not_registered',
-  'profile_rejected',
-  'plan_grid_spec_mismatch',
-  'plan_grid_invalid',
-];
-
-/**
- * Códigos locales (motor, controlador y sincronización) sin clave propia:
- * muestran `localTopo.error.generic`, nunca el `detail.message` en español.
- */
-const LOCAL_TOPO_GENERIC_ERROR_CODES: readonly string[] = [
-  'sync_failed',
-  'unsupported_format',
-  'invalid_stl',
-  'non_finite_coordinates',
-  'too_large',
-  'aborted',
-  'internal',
-  'registration_failed',
-];
-
-/**
  * Clave i18n que explica un código de error de la topografía local (exportación,
- * chat y procesamiento): `localTopo.process.blocked` para `topo_profiles_missing`,
- * `localTopo.sync.error.<code>` para los códigos de sincronización,
- * `localTopo.error.out_of_memory` / `engine_unavailable` para el motor,
- * `localTopo.error.generic` para el resto de códigos locales y `null` para
- * cualquier otro (el llamador usa su aviso genérico).
+ * chat, procesamiento, perfiles y puerta de recarga): la tabla única vive en
+ * `localTopo/errorKeys.ts`. `null` para cualquier otro código (el llamador usa su
+ * aviso genérico).
  */
-export function topoExportErrorKey(code: unknown): string | null {
-  if (code === 'topo_profiles_missing') return 'localTopo.process.blocked';
-  if (code === 'out_of_memory') return 'localTopo.error.out_of_memory';
-  if (code === 'engine_unavailable') return 'localTopo.error.engine_unavailable';
-  if (typeof code !== 'string') return null;
-  if (TOPO_SYNC_ERROR_CODES.includes(code)) return `localTopo.sync.error.${code}`;
-  if (LOCAL_TOPO_GENERIC_ERROR_CODES.includes(code)) return 'localTopo.error.generic';
-  return null;
-}
+export const topoExportErrorKey = topoErrorKey;
 
 /** Fallo de una descarga de exportación; `code` es el código C13/de sincronización si lo hay. */
 export class ExportDownloadError extends Error {

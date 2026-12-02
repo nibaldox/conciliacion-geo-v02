@@ -397,7 +397,7 @@ export interface ComparisonResult {
 }
 
 export interface ProcessStatus {
-  status: 'idle' | 'processing' | 'complete' | 'error';
+  status: 'idle' | 'running' | 'processing' | 'complete' | 'error';
   current_section: number | null;
   total_sections: number | null;
   completed_sections: number;

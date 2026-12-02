@@ -15,6 +15,7 @@ import { useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
 import { getLocalTopoController } from '../../localTopo/controller';
+import { TOPO_GENERIC_ERROR_KEY, topoErrorKey } from '../../localTopo/errorKeys';
 import { shortFingerprint, type LoadFileResult, type LocalTopoState } from '../../localTopo/contract';
 import { invalidateSectionDependents } from '../../api/hooks';
 import { useLocalTopo } from '../../stores/localTopo';
@@ -35,33 +36,15 @@ export function isLocalTopoGateOpen(state: Pick<LocalTopoState, 'status' | 'expe
   return state.status === 'needs_reload' || state.status === 'mismatch' || state.status === 'error';
 }
 
-const SYNC_ERROR_CODES: ReadonlySet<string> = new Set([
-  'cutter_version_mismatch',
-  'profile_body_too_large',
-  'profile_batch_invalid',
-  'topo_local_not_registered',
-  'profile_rejected',
-  'plan_grid_spec_mismatch',
-  'plan_grid_invalid',
-]);
-
-const ENGINE_ERROR_KEYS: Readonly<Record<string, string>> = {
-  unsupported_format: 'localTopo.error.unsupported_format',
-  invalid_stl: 'localTopo.error.invalid_stl',
-  out_of_memory: 'localTopo.error.out_of_memory',
-  engine_unavailable: 'localTopo.error.engine_unavailable',
-};
-
 /**
- * Clave i18n del error que acompaña a la puerta. Los códigos de sincronización
- * tienen clave propia en `localTopo.sync.error.*`; `sync_failed` y los códigos
- * internos usan el texto genérico. `null`: no hay error que mostrar aparte
- * (la huella distinta ya la explica `localTopo.reload.mismatch`).
+ * Clave i18n del error que acompaña a la puerta, por la tabla única de códigos
+ * (`localTopo/errorKeys.ts`); un código fuera de la tabla usa el texto genérico.
+ * `null`: no hay error que mostrar aparte (la huella distinta ya la explica
+ * `localTopo.reload.mismatch`).
  */
 export function gateErrorKey(code: string): string | null {
   if (code === 'topo_fingerprint_mismatch') return null;
-  if (SYNC_ERROR_CODES.has(code)) return `localTopo.sync.error.${code}`;
-  return ENGINE_ERROR_KEYS[code] ?? 'localTopo.error.generic';
+  return topoErrorKey(code) ?? TOPO_GENERIC_ERROR_KEY;
 }
 
 export function LocalTopoGate({ className = '' }: { className?: string }) {

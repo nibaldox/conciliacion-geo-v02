@@ -14,6 +14,7 @@ import { useFilterState, useCrossLinkState, useProfileViewModel } from '../appli
 import { hasProposalData } from '../domain';
 import { useSession } from '../../../../stores/session';
 import { useBenchFocus } from '../../../../stores/benchFocus';
+import { topoErrorCodeOf, topoErrorKey } from '../../../../localTopo/errorKeys';
 import { horizontalDeviationWarning } from '../../../../utils/horizontalDeviationMessages';
 
 export interface ProfileViewProps {
@@ -104,7 +105,9 @@ export function ProfileView({ blastDataAvailable = false, lastRunAt }: ProfileVi
   }
 
   if (error) {
-    return <ErrorState message={error.message} onRetry={refetch} />;
+    // Códigos de la topografía local (C13): texto localizado, no el `error.message` de Axios.
+    const errorKey = topoErrorKey(topoErrorCodeOf(error));
+    return <ErrorState message={errorKey ? t(errorKey) : error.message} onRetry={refetch} />;
   }
 
   if (!viewModel) {

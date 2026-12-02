@@ -95,6 +95,12 @@ export interface LocalTopoController {
   restore(expected: ExpectedTopo, options?: CallOptions): Promise<void>;
   /** El usuario vuelve a elegir el archivo: se adopta solo si la huella coincide con `expected`. */
   verifyAndAdopt(file: File, options?: CallOptions): Promise<void>;
+  /**
+   * «Liberar espacio»: con la topografía `ready` sin guardar por cuota, expulsa del
+   * catálogo todas las demás (conserva la vigente) y reintenta guardar la vigente,
+   * actualizando `persisted`. No hace nada si no hay un archivo vigente que guardar.
+   */
+  freeStorage(): Promise<void>;
   /** Libera el motor y vuelve a reposo. */
   clear(): Promise<void>;
   /** Se suscribe a `useSession` (limpia al entrar o salir de demostración); devuelve la baja. */
@@ -284,9 +290,13 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     } while (seen !== pendingRelease);
   }
 
+  /** Archivo de la topografía `ready` cargada en esta pestaña (para reintentar el guardado). */
+  let readyFile: { sha256: string; file: File } | null = null;
+
   async function releaseActive(): Promise<void> {
     const current = active;
     active = null;
+    readyFile = null;
     if (current) scheduleDispose(current);
     await drainPendingRelease();
   }
@@ -495,8 +505,9 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
   }
 
   /**
-   * Lanza la escritura sin esperarla. La corrida decide después su destino con
-   * `adoptSave` (llegó a `markReady`) o `abandonSave` (cualquier otra salida).
+   * Lanza la escritura sin esperarla. Solo se llama con el registro aceptado (o la
+   * adopción vigente); la corrida decide enseguida su destino con `adoptSave`
+   * (llegó a `markReady`) o `abandonSave` (cualquier otra salida).
    */
   function startSave(run: Run, file: File, info: LoadedTopo): SaveJob {
     const job: SaveJob = {
@@ -635,14 +646,10 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     if (!opened) return stoppedResult(run);
     const { owned, info } = opened;
 
-    // La escritura (decenas de MB) corre en paralelo: no frena el registro ni `markReady`.
-    const job = startSave(run, file, info);
+    let job: SaveJob | null = null;
     try {
       const engineInfo = await owned.engine.info();
-      if (await shouldStop(run, owned)) {
-        void abandonSave(job);
-        return stoppedResult(run);
-      }
+      if (await shouldStop(run, owned)) return stoppedResult(run);
       const body: TopoLocalRegister = {
         sha256: info.sha256,
         filename: file.name,
@@ -659,17 +666,23 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
         // También reemplaza un id del servidor: `replace=true` ya lo invalidó allí.
         registry = expectedOf(file.name, info);
         session.getState().setTopoMeshId(localMeshId(info.sha256));
+        // Solo con el registro aceptado se toca el catálogo: un registro rechazado o
+        // cancelado antes nunca escribe ni expulsa por LRU. La escritura (decenas de
+        // MB) corre en paralelo y no frena `markReady`.
+        job = startSave(run, file, info);
       }
-      if (await shouldStop(run, owned)) {
-        void abandonSave(job);
+      if ((await shouldStop(run, owned)) || !job) {
+        // La entrada se conserva si el registro sigue vigente (`sha256InUse`).
+        if (job) void abandonSave(job);
         return stoppedResult(run);
       }
     } catch (error) {
-      void abandonSave(job);
       await fail(run, owned, error);
       return stoppedResult(run);
     }
+    if (!job) return stoppedResult(run); // inalcanzable: `!job` ya detuvo la corrida arriba
     markReady(file, info, null, persistenceOf(job));
+    readyFile = { sha256: info.sha256, file };
     void adoptSave(job);
     return { status: 'ready', info };
   }
@@ -785,14 +798,42 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
       return;
     }
 
-    // Igual que en `loadFile`: la escritura no frena la adopción.
+    // Igual que en `loadFile`: solo una adopción que sigue vigente escribe en el
+    // catálogo, y la escritura no frena la adopción.
+    if (await shouldStop(run, owned)) return;
     const job = startSave(run, file, info);
-    if (await shouldStop(run, owned)) {
-      void abandonSave(job);
+    markReady(file, info, expected, persistenceOf(job));
+    readyFile = { sha256: info.sha256, file };
+    void adoptSave(job);
+  }
+
+  async function freeStorage(): Promise<void> {
+    const current = store.getState();
+    const kept = readyFile;
+    if (current.status !== 'ready' || !current.info || !kept || kept.sha256 !== current.sha256) return;
+    const { sha256, info } = current;
+    try {
+      // `keep = 0` con la vigente protegida: solo ella queda en el catálogo.
+      await catalog().evict(0, sha256);
+    } catch {
+      // ignorado: el reintento de abajo informa si aún no cabe.
+    }
+    const outcome = await writeToCatalog(kept.file, info);
+    const now = store.getState();
+    if (now.status !== 'ready' || now.sha256 !== sha256) {
+      // La vigente cambió mientras se escribía: la entrada nueva no corresponde a nadie.
+      if (outcome.wrote) {
+        try {
+          if (registry?.sha256 !== sha256) await catalog().remove(sha256);
+        } catch {
+          // ignorado
+        }
+      }
       return;
     }
-    markReady(file, info, expected, persistenceOf(job));
-    void adoptSave(job);
+    if (now.persisted !== outcome.persisted || now.persistReason !== outcome.reason) {
+      store.getState().patch({ persisted: outcome.persisted, persistReason: outcome.reason });
+    }
   }
 
   async function clear(): Promise<void> {
@@ -811,7 +852,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     });
   }
 
-  return { loadFile, restore, verifyAndAdopt, clear, attach };
+  return { loadFile, restore, verifyAndAdopt, freeStorage, clear, attach };
 }
 
 // ---------------------------------------------------------------------------

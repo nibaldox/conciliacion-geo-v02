@@ -17,7 +17,12 @@ import type { SectionResponse } from '../api/types';
 import { useLocalTopo } from '../stores/localTopo';
 import { useSession } from '../stores/session';
 import type { LocalTopoSyncState } from './contract';
-import { ensureProfiles as defaultEnsure, type TopoSyncError, type TopoSyncResult } from './sync';
+import {
+  ensureProfiles as defaultEnsure,
+  isPipelineBusyStatus,
+  type TopoSyncError,
+  type TopoSyncResult,
+} from './sync';
 
 export type EnsureProfilesFn = (queryClient: QueryClient) => Promise<TopoSyncResult>;
 
@@ -100,7 +105,7 @@ export function useTopoSync(options: UseTopoSyncOptions = {}): UseTopoSyncResult
     handle !== null &&
     signature !== '' &&
     !statusLoading &&
-    pipelineStatus !== 'processing';
+    !isPipelineBusyStatus(pipelineStatus);
 
   useEffect(() => {
     if (!enabled) return;

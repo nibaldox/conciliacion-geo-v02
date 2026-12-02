@@ -115,7 +115,7 @@ describe('ExportPanel — errores de topografía local', () => {
   });
 
   it('un código local sin clave propia usa localTopo.error.generic (W9C-01)', async () => {
-    const alert = await failWord(codeError('invalid_stl', 'índice fuera de rango'), localMeshId('a'.repeat(64)));
+    const alert = await failWord(codeError('non_finite_coordinates', 'índice fuera de rango'), localMeshId('a'.repeat(64)));
     expect(alert).toHaveTextContent('localTopo.error.generic');
     expect(alert).not.toHaveTextContent('índice fuera de rango');
   });
