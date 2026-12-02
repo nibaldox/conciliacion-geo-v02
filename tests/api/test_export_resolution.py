@@ -118,3 +118,30 @@ def test_invalid_saved_resolution_is_a_422_in_the_exports(client, sections, stl_
         resp = _get(client, route, sid)
         assert resp.status_code == 422, (route, resp.text)
         assert resp.json()["detail"] == "invalid_detection_setting: resolution"
+
+
+@pytest.mark.parametrize("route", ["pdf", "excel", "images"])
+@pytest.mark.parametrize(
+    "bad, detail",
+    [
+        ({"face_threshold": 91.0}, "invalid_detection_setting: face_threshold"),
+        ({"berm_threshold": 200.0}, "invalid_detection_setting: berm_threshold"),
+        ({"resolution": 0.01}, "invalid_detection_setting: resolution"),
+        ("abc", "invalid_detection_setting: process"),
+        ([1, 2], "invalid_detection_setting: process"),
+    ],
+)
+def test_invalid_saved_process_block_is_a_422_in_pdf_excel_and_images(client, sections, stl_files, route, bad, detail):
+    sid = make_local_session(sections, stl_files)
+    db.save_settings(sid, {"tolerances": db.get_settings(sid)["tolerances"], "process": bad})
+    resp = _get(client, route, sid)
+    assert resp.status_code == 422, (route, resp.status_code, resp.text)
+    assert resp.json()["detail"] == detail
+
+
+@pytest.mark.parametrize("route", ["pdf", "excel", "images"])
+def test_null_saved_process_block_exports_with_the_defaults(client, sections, stl_files, route):
+    sid = make_legacy_session(sections, stl_files)
+    db.save_settings(sid, {"tolerances": db.get_settings(sid)["tolerances"], "process": None})
+    resp = _get(client, route, sid)
+    assert resp.status_code == 200, (route, resp.status_code, resp.text[:200])

@@ -36,6 +36,17 @@ def _resolution(text):
     return value
 
 
+def _threshold(text):
+    """``--face-threshold`` / ``--berm-threshold``: un ángulo en (0, 90] grados."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"no es un número: {text!r}")
+    if not 0.0 < value <= 90.0:  # NaN y ±inf también quedan fuera
+        raise argparse.ArgumentTypeError(f"debe ser mayor que 0 y como máximo 90° (recibido {text})")
+    return value
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Conciliación Geotécnica: Diseño vs As-Built")
     parser.add_argument("--design", required=True, help="Archivo STL/OBJ/DXF superficie de diseño")
@@ -63,8 +74,8 @@ def parse_args():
     parser.add_argument("--tol-ir", default=f"{TOLERANCES.inter_ramp_angle['neg']},{TOLERANCES.inter_ramp_angle['pos']}", help="Tolerancia inter-rampa '-,+' en °")
     
     # Detección
-    parser.add_argument("--face-threshold", type=float, default=DETECTION.face_threshold, help="Ángulo mínimo cara (°)")
-    parser.add_argument("--berm-threshold", type=float, default=DETECTION.berm_threshold, help="Ángulo máximo berma (°)")
+    parser.add_argument("--face-threshold", type=_threshold, default=DETECTION.face_threshold, help="Ángulo mínimo cara (°)")
+    parser.add_argument("--berm-threshold", type=_threshold, default=DETECTION.berm_threshold, help="Ángulo máximo berma (°)")
     parser.add_argument("--resolution", type=_resolution, default=DETECTION.profile_resolution,
                         help=f"Resolución de perfil (m), entre {MIN_PROFILE_RESOLUTION_M:g} y {MAX_PROFILE_RESOLUTION_M:g}")
     

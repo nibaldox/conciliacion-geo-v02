@@ -560,7 +560,9 @@ def _settings_view(merged: Dict[str, Any]) -> Dict[str, Any]:
         "tolerances": tolerances,
         "classification_rules": dict(_CLASSIFICATION_RULES),
     }
-    raw_process = merged.get("process") or {}
+    raw_process = merged.get("process")
+    if not isinstance(raw_process, dict):  # None or a corrupt saved block: nothing to project
+        raw_process = {}
     process = {key: raw_process[key] for key in _PROCESS_SETTING_KEYS if key in raw_process}
     if process:
         payload["process"] = process

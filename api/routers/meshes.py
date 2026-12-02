@@ -37,6 +37,7 @@ from api.byte_cache import mesh_cache
 from api.detection_options import (
     cutter_resolution,
     detection_options_from_settings,
+    saved_process_settings,
     extract_parameters_options,
 )
 from api.topo_local_contract import CUTTER_VERSION
@@ -1124,7 +1125,7 @@ def _horizontal_deviation_cached_args(
         raise HTTPException(422, f"insufficient_sections: sector '{sector}' needs at least two configured sections for the 3D comparison")
 
     stored_settings = db.get_settings(session_id)
-    process_settings = (stored_settings or {}).get("process", {})
+    process_settings = saved_process_settings(stored_settings)
     # Same options (and same 422) as the pipeline: ``api.detection_options``.
     detection_options = detection_options_from_settings(process_settings)
 

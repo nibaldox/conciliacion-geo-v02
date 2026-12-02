@@ -508,12 +508,15 @@ async def run_reconciliation(
     failure (rejection, error or a cancelled coroutine) all happen in the worker thread
     (``claim_and_run_pipeline_sync``), so the session is never left stuck at ``running``.
     """
+    overrides = args.model_dump(exclude_none=True)
+    to_save = ProcessOverridesToSave(overrides)
     try:
         result = await asyncio.to_thread(
             claim_and_run_pipeline_sync,
             session_id,
-            {"process": args.model_dump(exclude_none=True)},
+            {"process": overrides},
             _run_pipeline_sync,
+            to_save,
         )
     except ProcessAlreadyRunning:
         return {
@@ -528,28 +531,7 @@ async def run_reconciliation(
             "message": _MSG_NO_SECTIONS,
         }
     except HTTPException as exc:
-        detail = exc.detail
-        if isinstance(detail, dict) and detail.get("code") == "topo_profiles_missing":
-            missing = [str(name) for name in detail.get("missing") or []]
-            return {
-                "ok": False,
-                "error": "topo_profiles_missing",
-                "missing": missing,
-                "message": _MSG_TOPO_PROFILES_MISSING.format(
-                    sections=_listing(missing, 10)
-                ),
-            }
-        if isinstance(detail, dict) and detail.get("code") in _STRUCTURED_409_CODES:
-            return {
-                "ok": False,
-                "error": str(detail["code"]),
-                "message": str(detail.get("message") or detail["code"])[:200],
-            }
-        return {
-            "ok": False,
-            "error": "pipeline_rejected",
-            "message": str(exc.detail)[:200],
-        }
+        return _with_saved_settings(_rejected_by_pipeline(exc), to_save)
     warnings = result.get("profile_warnings") or {}
     n_sections_with_warnings = sum(
         1
@@ -562,7 +544,44 @@ async def run_reconciliation(
         "total_sections": result.get("total_sections"),
         "total_results": result.get("total_results"),
         "n_sections_with_warnings": n_sections_with_warnings,
+        "saved_settings": dict(to_save.saved),
     }
+
+
+def _rejected_by_pipeline(exc: HTTPException) -> Dict[str, Any]:
+    """Observation for an ``HTTPException`` raised by the pipeline of ``run_reconciliation``."""
+    detail = exc.detail
+    if isinstance(detail, dict) and detail.get("code") == "topo_profiles_missing":
+        missing = [str(name) for name in detail.get("missing") or []]
+        return {
+            "ok": False,
+            "error": "topo_profiles_missing",
+            "missing": missing,
+            "message": _MSG_TOPO_PROFILES_MISSING.format(sections=_listing(missing, 10)),
+        }
+    if isinstance(detail, dict) and detail.get("code") in _STRUCTURED_409_CODES:
+        return {
+            "ok": False,
+            "error": str(detail["code"]),
+            "message": str(detail.get("message") or detail["code"])[:200],
+        }
+    return {
+        "ok": False,
+        "error": "pipeline_rejected",
+        "message": str(exc.detail)[:200],
+    }
+
+
+def _with_saved_settings(observation: Dict[str, Any], to_save: Any) -> Dict[str, Any]:
+    """Add ``saved_settings`` to a failed run only when its overrides were already saved.
+
+    The run is accepted (and the overrides saved) before the results are written, so a late
+    failure (``process_superseded``, ``topo_changed_during_process``) can leave them saved; the
+    model must know. A run rejected before it started has nothing to report.
+    """
+    if to_save.saved:
+        observation["saved_settings"] = dict(to_save.saved)
+    return observation
 
 
 def _error(code: str, message: str) -> Dict[str, Any]:
@@ -803,6 +822,7 @@ __all__ = [
 from api.routers.process import (
     NoSectionsToProcess,
     ProcessAlreadyRunning,
+    ProcessOverridesToSave,
     _run_pipeline_sync,
     claim_and_run_pipeline_sync,
 )

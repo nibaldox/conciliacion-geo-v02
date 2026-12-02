@@ -33,6 +33,7 @@ from api.detection_options import (
     cutter_resolution,
     detection_options_from_settings,
     extract_parameters_options,
+    saved_process_settings,
 )
 from api.blast_identity import blast_data_status, blast_hole_id, blast_row_ids
 from core import (
@@ -131,7 +132,7 @@ def _session_cut_resolution(session_id: str) -> Optional[float]:
 
     Raises 422 ``invalid_detection_setting`` for an invalid saved value.
     """
-    options = detection_options_from_settings((db.get_settings(session_id) or {}).get("process"))
+    options = detection_options_from_settings(saved_process_settings(db.get_settings(session_id)))
     return cutter_resolution(options)
 
 
@@ -419,10 +420,43 @@ _CURRENT_RUN_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
 )
 
 
+class ProcessOverridesToSave:
+    """Per-run ``process`` overrides that must become the session's settings once the run starts.
+
+    Handed to :func:`claim_and_run_pipeline_sync` (the AI agent does it, ``POST /process`` does
+    not). The pipeline calls :meth:`commit` at the point where the run is accepted: the claim is
+    won, the sections exist, the merged settings are valid and the topography is available, right
+    before the status becomes ``processing``. ``saved`` stays empty until then, so a run rejected
+    before it starts leaves the settings (and ``settings_version``) untouched.
+    """
+
+    def __init__(self, values: Dict[str, Any]) -> None:
+        self.values: Dict[str, Any] = dict(values)
+        self.saved: Dict[str, Any] = {}
+
+    def commit(self, session_id: str) -> None:
+        if not self.values or self.saved:
+            return
+        # Fresh read (not the snapshot the run started with): only ``process`` keys change.
+        current = db.get_settings(session_id)
+        settings = dict(current) if isinstance(current, dict) else {}
+        block = settings.get("process")
+        settings["process"] = {**(block if isinstance(block, dict) else {}), **self.values}
+        db.save_settings(session_id, settings)  # same path as PUT /settings: bumps settings_version
+        self.saved = dict(self.values)
+
+
+#: Overrides to save when the run in this worker thread is accepted (see :class:`ProcessOverridesToSave`).
+_PENDING_PROCESS_SAVE: contextvars.ContextVar[Optional[ProcessOverridesToSave]] = contextvars.ContextVar(
+    "pipeline_pending_process_save", default=None
+)
+
+
 def claim_and_run_pipeline_sync(
     session_id: str,
     body_overrides: dict,
     pipeline: Optional[Callable[[str, list, dict], dict]] = None,
+    save_overrides: Optional[ProcessOverridesToSave] = None,
 ) -> dict:
     """Claim the session, run the pipeline and release it on ANY failure, in the worker thread.
 
@@ -439,12 +473,14 @@ def claim_and_run_pipeline_sync(
     Raises :class:`ProcessAlreadyRunning`, :class:`NoSectionsToProcess` or whatever the
     pipeline raises (``HTTPException`` included), after the reset. ``pipeline`` is the
     callable to run (default :func:`_run_pipeline_sync`; the agent handler passes its own
-    reference).
+    reference). ``save_overrides`` (optional) is saved into ``settings.process`` only if the run is
+    accepted, see :class:`ProcessOverridesToSave`.
     """
     run_id = db.begin_process_run(session_id)
     if run_id is None:
         raise ProcessAlreadyRunning(session_id)
     token = _CURRENT_RUN_ID.set(run_id)
+    save_token = _PENDING_PROCESS_SAVE.set(save_overrides)
     try:
         sections_raw = db.get_sections(session_id)
         if not sections_raw:
@@ -454,17 +490,20 @@ def claim_and_run_pipeline_sync(
         db.update_process_status(session_id, "idle", 0, 0, 0, run_id)
         raise
     finally:
+        _PENDING_PROCESS_SAVE.reset(save_token)
         _CURRENT_RUN_ID.reset(token)
 
 
 def _merge_process_cfg(settings: dict, body_overrides: dict) -> dict:
     """Return the saved process settings with per-run overrides applied.
 
-    Pure: neither argument is mutated. Overrides win key by key.
+    Pure: neither argument is mutated. Overrides win key by key. A missing or ``None`` block is
+    empty; one that is not a mapping is a 422 ``invalid_detection_setting: process`` (never a
+    ``TypeError`` from unpacking it).
     """
     return {
-        **settings.get("process", {}),
-        **body_overrides.get("process", {}),
+        **saved_process_settings(settings),
+        **saved_process_settings(body_overrides),
     }
 
 
@@ -522,6 +561,12 @@ def _execute_pipeline_sync(
     # Missing local profiles -> 409 BEFORE opening the pool or touching the
     # status (run_process then leaves the session at ``idle``).
     topo_source.require_sections(sections)
+
+    # The run is accepted: settings valid, topography available. Per-run overrides that the caller
+    # wants kept (the AI agent's) become the session's settings now, never earlier.
+    pending_save = _PENDING_PROCESS_SAVE.get()
+    if pending_save is not None:
+        pending_save.commit(session_id)
 
     # Mark processing started
     db.update_process_status(session_id, "processing", 0, len(sections), 0, run_id)

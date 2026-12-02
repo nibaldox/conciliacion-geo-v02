@@ -175,12 +175,19 @@ def cut_both(
 ) -> tuple[Optional[ProfileResult], Optional[ProfileResult]]:
     """Equivalente de ``core.cut_both_surfaces`` con la topo tomada de una fuente.
 
-    Devuelve ``(perfil_diseño, perfil_topo)``. Con una :class:`MeshTopoSource` de
-    cortador por defecto delega en ``core.cut_both_surfaces`` (resuelto por nombre
-    en cada llamada, para respetar los monkeypatches de las pruebas existentes).
+    Devuelve ``(perfil_diseño, perfil_topo)``. Si ``topo_source.resolution`` no es ``None``
+    (``process.resolution``), el diseño se corta con ese paso y la topo con
+    ``topo_source.cut`` (que usa el mismo): ambos perfiles quedan al paso del pipeline. Con
+    ``None`` es exactamente lo de siempre: con una :class:`MeshTopoSource` de cortador por
+    defecto delega en ``core.cut_both_surfaces`` (resuelto por nombre en cada llamada, para
+    respetar los monkeypatches de las pruebas existentes) y el diseño se corta sin ``resolution``.
     """
     import core
 
+    resolution = getattr(topo_source, "resolution", None)
+    if resolution is not None:
+        topo_cut = topo_source.cut(section)  # si faltan perfiles, falla antes de cortar el diseño
+        return core.cut_mesh_with_section(design_mesh, section, resolution=resolution), topo_cut.profile
     if isinstance(topo_source, MeshTopoSource) and topo_source.uses_default_cutter:
         return core.cut_both_surfaces(design_mesh, topo_source.mesh, section)
     topo_cut = topo_source.cut(section)  # si faltan perfiles, falla antes de cortar el diseño
