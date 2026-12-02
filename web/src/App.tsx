@@ -31,6 +31,7 @@ import { FloatingChatButton, isChatUiEnabled } from './components/ai-chat/Floati
 import { useWorkspaceModeCoordinator } from './components/ai-chat/useWorkspaceModeCoordinator';
 import { useWorkspaceMode } from './stores/workspaceMode';
 import { LocalTopoGate, isLocalTopoGateOpen } from './components/session/LocalTopoGate';
+import { TopoStorageNotice, isTopoStorageNoticeOpen } from './components/session/TopoStorageNotice';
 import { useTopoSync } from './localTopo/useTopoSync';
 import { LocalMeshCachePurge } from './localTopo/hooks';
 import { useLocalTopo } from './stores/localTopo';
@@ -297,6 +298,7 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
   const aiFirst = isChatUiEnabled(import.meta.env.VITE_AI_CHAT) && import.meta.env.VITE_AI_FIRST === 'true';
   const [restoreNoticeDismissed, setRestoreNoticeDismissed] = useState(false);
   const topoGateOpen = useLocalTopo(isLocalTopoGateOpen);
+  const topoStorageNoticeOpen = useLocalTopo(isTopoStorageNoticeOpen);
 
   // Workspace view hotkeys
   useHotkeys(['1', '2', '3', '4', '5'], (e) => {
@@ -334,15 +336,17 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
   const workspace = (
     <AppLayout
       assistant={aiFirst}
-      banner={aiFirst && (restoreNotice || topoGateOpen) ? (
+      banner={aiFirst && (restoreNotice || topoGateOpen || topoStorageNoticeOpen) ? (
         <div className="flex flex-col gap-2">
           {restoreNotice}
           <LocalTopoGate />
+          <TopoStorageNotice />
         </div>
       ) : undefined}
     >
       {!aiFirst && restoreNotice}
       {!aiFirst && <LocalTopoGate className="mx-4 mt-3" />}
+      {!aiFirst && <TopoStorageNotice className="mx-4 mt-3" />}
       <ErrorBoundary>
         <WorkspaceFrame aiFirst={aiFirst} />
       </ErrorBoundary>

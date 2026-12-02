@@ -71,6 +71,22 @@ export type LoadFileResult =
 
 export type HeatmapSyncState = 'idle' | 'preparing' | 'error';
 
+/**
+ * ¿Sobrevivirá la topografía cargada a una recarga de la página? Lo fija el controlador
+ * con la escritura del catálogo, que corre en segundo plano (fuera del camino crítico):
+ *  - `pending`: `ready`, pero la escritura del catálogo aún no terminó. Una recarga en
+ *    este momento cae en `needs_reload` (el catálogo todavía no tiene los bytes). No se avisa.
+ *  - `stored`: los bytes están en un respaldo persistente (OPFS o IndexedDB).
+ *  - `memory_only`: la topografía solo vive en memoria (sin OPFS ni IndexedDB, cuota o
+ *    fallo de escritura): al recargar habrá que cargar el archivo de nuevo. Es el único
+ *    valor que la interfaz avisa; el motivo está en `persistReason`.
+ *  - `null`: sin topografía lista (`loading`, `needs_reload`, `error`, reposo…).
+ */
+export type TopoPersistence = 'pending' | 'stored' | 'memory_only';
+
+/** Motivo de `memory_only`: cuota agotada o el navegador no deja guardar (también errores internos). */
+export type TopoPersistReason = Extract<TopoStoreErrorCode, 'storage_quota' | 'storage_unavailable'>;
+
 export interface LocalTopoState {
   status: LocalTopoStatus;
   sha256: string | null;
@@ -94,6 +110,15 @@ export interface LocalTopoState {
    * lo escribe F4.11 (`heatmapStations.ts`) y lo lee F4.9.
    */
   heatmapSync: HeatmapSyncState;
+  /**
+   * Estado del guardado local de la topografía `ready` (ver `TopoPersistence`). Solo vale con
+   * `status === 'ready'`; cualquier otra transición lo deja en `null`. La escritura tardía
+   * de una corrida desplazada o limpiada nunca lo modifica. Opcional (como `candidate`) para no
+   * romper a quien construye un `LocalTopoState` a mano; el store siempre lo inicializa en `null`.
+   */
+  persisted?: TopoPersistence | null;
+  /** Por qué `persisted` es `memory_only`; `null` en cualquier otro caso. */
+  persistReason?: TopoPersistReason | null;
   /** Opción manual, persistida en localStorage `conciliacion.uploadTopoToServer`; por defecto `false`. */
   uploadToServer: boolean;
 }

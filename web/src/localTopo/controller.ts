@@ -17,6 +17,16 @@
  *    Los ids del servidor nunca se tocan.
  *  - Un fallo del catálogo (cuota, almacenamiento) no es fatal: la topografía
  *    sigue en memoria y tras recargar quedará en `needs_reload`.
+ *  - La escritura del catálogo (decenas de MB) NO está en el camino crítico: se
+ *    lanza al abrir el archivo y se solapa con el registro en el servidor; la
+ *    corrida llega a `markReady` sin esperarla (`persisted: 'pending'`). Al
+ *    terminar fija `persisted` (`stored` / `memory_only` + `persistReason`) solo
+ *    si la corrida sigue vigente (misma lógica `superseded` que el resto). Una
+ *    escritura huérfana (corrida desplazada, cancelada, fallida o limpiada por
+ *    `clear()`) que terminó dejando una entrada NUEVA en el catálogo se quita
+ *    (`discardOrphan`): el catálogo solo conserva por LRU archivos que fueron la
+ *    topografía vigente. `restore` lee del catálogo, así que recargar antes de
+ *    que termine la escritura cae en `needs_reload`, el aviso de recarga normal.
  *  - Entrar o salir del modo demostración llama `clear()` (M-07.5).
  */
 
@@ -33,10 +43,13 @@ import {
   isLocalMeshId,
   isTopoErrorCode,
   localMeshId,
+  TopoStoreError,
   type ExpectedTopo,
   type LoadFileResult,
   type LocalTopoState,
   type TopoCatalog,
+  type TopoPersistReason,
+  type TopoPersistence,
   type TopoLocalRegister,
   type TopoLocalRegisterResponse,
 } from './contract';
@@ -168,6 +181,25 @@ const INVALID_FILE_CODES: ReadonlySet<string> = new Set([
   'unsupported_format',
   'non_finite_coordinates',
 ]);
+
+interface SaveOutcome {
+  persisted: Exclude<TopoPersistence, 'pending'>;
+  reason: TopoPersistReason | null;
+  /** `save` terminó sin lanzar: hay una entrada en el catálogo (aunque sea en memoria). */
+  wrote: boolean;
+}
+
+/** Una escritura del catálogo en segundo plano, ligada a la corrida que la lanzó. */
+interface SaveJob {
+  run: Run;
+  sha256: string;
+  /** La huella ya estaba en el catálogo antes de esta escritura. */
+  existed: boolean;
+  outcome: SaveOutcome | null;
+  /** `adopted`: la corrida llegó a `markReady`; `abandoned`: salió por otro camino. */
+  fate: 'undecided' | 'adopted' | 'abandoned';
+  concluded: boolean;
+}
 
 export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): LocalTopoController {
   const store = deps.store ?? useLocalTopo;
@@ -427,9 +459,17 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     return { owned, info };
   }
 
-  async function saveToCatalog(file: File, info: LoadedTopo): Promise<void> {
+  // -- Persistencia en el catálogo (fuera del camino crítico) ----------------
+
+  const jobs = new Set<SaveJob>();
+
+  const SAVED: SaveOutcome = { persisted: 'stored', reason: null, wrote: true };
+
+  /** Escribe en el catálogo; nunca rechaza: el resultado describe si sobrevivirá a una recarga. */
+  async function writeToCatalog(file: File, info: LoadedTopo): Promise<SaveOutcome> {
     try {
-      await catalog().save(
+      const target = catalog();
+      await target.save(
         file,
         {
           sha256: info.sha256,
@@ -441,12 +481,114 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
         },
         info.sha256,
       );
-    } catch {
-      // Sin cuota o sin almacenamiento: la topografía sigue en memoria.
+      // Sin OPFS ni IndexedDB el catálogo guarda en memoria: no sobrevive a la recarga.
+      return target.backend === 'memory'
+        ? { persisted: 'memory_only', reason: 'storage_unavailable', wrote: true }
+        : SAVED;
+    } catch (error) {
+      const reason: TopoPersistReason =
+        error instanceof TopoStoreError && error.code === 'storage_quota'
+          ? 'storage_quota'
+          : 'storage_unavailable';
+      return { persisted: 'memory_only', reason, wrote: false };
     }
   }
 
-  function markReady(file: File, info: LoadedTopo, expected: ExpectedTopo | null): void {
+  /**
+   * Lanza la escritura sin esperarla. La corrida decide después su destino con
+   * `adoptSave` (llegó a `markReady`) o `abandonSave` (cualquier otra salida).
+   */
+  function startSave(run: Run, file: File, info: LoadedTopo): SaveJob {
+    const job: SaveJob = {
+      run,
+      sha256: info.sha256,
+      existed: true,
+      outcome: null,
+      fate: 'undecided',
+      concluded: false,
+    };
+    jobs.add(job);
+    void (async () => {
+      try {
+        // Una huella que el catálogo ya tenía (sesión anterior) nunca se quita como huérfana.
+        job.existed = (await catalog().get(info.sha256)) !== null;
+      } catch {
+        job.existed = true;
+      }
+      job.outcome = await writeToCatalog(file, info);
+      await concludeSave(job);
+    })();
+    return job;
+  }
+
+  /** Lo que `markReady` debe mostrar: el resultado si la escritura ya terminó, si no `pending`. */
+  function persistenceOf(job: SaveJob): Pick<LocalTopoState, 'persisted' | 'persistReason'> {
+    return job.outcome
+      ? { persisted: job.outcome.persisted, persistReason: job.outcome.reason }
+      : { persisted: 'pending', persistReason: null };
+  }
+
+  function adoptSave(job: SaveJob): Promise<void> {
+    job.fate = 'adopted';
+    return concludeSave(job);
+  }
+
+  function abandonSave(job: SaveJob): Promise<void> {
+    job.fate = 'abandoned';
+    return concludeSave(job);
+  }
+
+  /** La huella sigue siendo la topografía vigente, o la tiene otra escritura que aún cuenta. */
+  function sha256InUse(job: SaveJob): boolean {
+    if (registry?.sha256 === job.sha256 || store.getState().sha256 === job.sha256) return true;
+    for (const other of jobs) {
+      if (other !== job && other.sha256 === job.sha256 && !other.concluded) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Cierra una escritura cuando ya hay resultado Y destino. Adoptada y vigente: fija
+   * `persisted`. En cualquier otro caso (corrida desplazada, cancelada, fallida o
+   * limpiada) no toca el estado y, si dejó una entrada nueva, la quita del catálogo
+   * para que el LRU no conserve archivos que nunca fueron (o ya no son) la vigente.
+   */
+  async function concludeSave(job: SaveJob): Promise<void> {
+    if (job.concluded || !job.outcome || job.fate === 'undecided') return;
+    job.concluded = true;
+    try {
+      const current = store.getState();
+      if (
+        job.fate === 'adopted' &&
+        !superseded(job.run) &&
+        current.status === 'ready' &&
+        current.sha256 === job.sha256
+      ) {
+        if (
+          current.persisted !== job.outcome.persisted ||
+          current.persistReason !== job.outcome.reason
+        ) {
+          store.getState().patch({ persisted: job.outcome.persisted, persistReason: job.outcome.reason });
+        }
+        return;
+      }
+      if (!job.outcome.wrote || job.existed || sha256InUse(job)) return;
+      try {
+        await catalog().remove(job.sha256);
+      } catch {
+        // ignorado: el LRU del catálogo la expulsará con el resto.
+      }
+    } finally {
+      jobs.delete(job);
+    }
+  }
+
+  function markReady(
+    file: File,
+    info: LoadedTopo,
+    expected: ExpectedTopo | null,
+    persistence: Pick<LocalTopoState, 'persisted' | 'persistReason'>,
+  ): void {
     store.getState().patch({
       ...initialLocalTopoState,
       status: 'ready',
@@ -455,6 +597,7 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
       handle: info.handle,
       info,
       expected,
+      ...persistence,
     });
     holdRegistry(expected ?? expectedOf(file.name, info));
   }
@@ -492,11 +635,14 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     if (!opened) return stoppedResult(run);
     const { owned, info } = opened;
 
+    // La escritura (decenas de MB) corre en paralelo: no frena el registro ni `markReady`.
+    const job = startSave(run, file, info);
     try {
-      await saveToCatalog(file, info);
-      if (await shouldStop(run, owned)) return stoppedResult(run);
-
       const engineInfo = await owned.engine.info();
+      if (await shouldStop(run, owned)) {
+        void abandonSave(job);
+        return stoppedResult(run);
+      }
       const body: TopoLocalRegister = {
         sha256: info.sha256,
         filename: file.name,
@@ -514,12 +660,17 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
         registry = expectedOf(file.name, info);
         session.getState().setTopoMeshId(localMeshId(info.sha256));
       }
-      if (await shouldStop(run, owned)) return stoppedResult(run);
+      if (await shouldStop(run, owned)) {
+        void abandonSave(job);
+        return stoppedResult(run);
+      }
     } catch (error) {
+      void abandonSave(job);
       await fail(run, owned, error);
       return stoppedResult(run);
     }
-    markReady(file, info, null);
+    markReady(file, info, null, persistenceOf(job));
+    void adoptSave(job);
     return { status: 'ready', info };
   }
 
@@ -581,7 +732,12 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
       // ignorado
     }
     if (await shouldStop(run, owned)) return;
-    markReady(file, info, expected);
+    // Los bytes ya estaban en el catálogo: solo falta saber si ese respaldo sobrevive a la recarga.
+    const inMemory = catalog().backend === 'memory';
+    markReady(file, info, expected, {
+      persisted: inMemory ? 'memory_only' : 'stored',
+      persistReason: inMemory ? 'storage_unavailable' : null,
+    });
   }
 
   async function verifyAndAdopt(file: File, options: CallOptions = {}): Promise<void> {
@@ -590,6 +746,8 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
       store.getState().patch({
         status: 'error',
         candidate: null,
+        persisted: null,
+        persistReason: null,
         error: { code: 'internal', message: messageFor('internal') },
       });
       return;
@@ -627,9 +785,14 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
       return;
     }
 
-    await saveToCatalog(file, info);
-    if (await shouldStop(run, owned)) return;
-    markReady(file, info, expected);
+    // Igual que en `loadFile`: la escritura no frena la adopción.
+    const job = startSave(run, file, info);
+    if (await shouldStop(run, owned)) {
+      void abandonSave(job);
+      return;
+    }
+    markReady(file, info, expected, persistenceOf(job));
+    void adoptSave(job);
   }
 
   async function clear(): Promise<void> {

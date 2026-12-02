@@ -14,6 +14,7 @@ import type {
   ExpectedTopo,
   TopoCatalog,
   TopoLocalRegister,
+  TopoStoreBackend,
   TopoStoreEntry,
 } from '../contract';
 import {
@@ -57,16 +58,30 @@ class SpyEngine extends FakeEngine {
 }
 
 class FakeCatalog implements TopoCatalog {
-  readonly backend = 'memory' as const;
+  /** Por defecto un respaldo que sobrevive a la recarga; `'memory'` simula un navegador sin OPFS ni IndexedDB. */
+  backend: TopoStoreBackend = 'indexeddb';
   readonly files = new Map<string, File>();
+  /** Huellas que el catálogo ya tenía antes de la carga (de una sesión anterior). */
+  readonly known = new Set<string>();
   saveError: Error | null = null;
   constructor(private readonly log: Log) {}
 
   async list(): Promise<TopoStoreEntry[]> {
     return [];
   }
-  async get(): Promise<TopoStoreEntry | null> {
-    return null;
+  async get(sha256: string): Promise<TopoStoreEntry | null> {
+    if (!this.known.has(sha256) && !this.files.has(sha256)) return null;
+    return {
+      sha256,
+      filename: 'x',
+      size_bytes: 1,
+      n_vertices: 1,
+      n_faces: 1,
+      bounds: { xmin: 0, xmax: 0, ymin: 0, ymax: 0, zmin: 0, zmax: 0 },
+      saved_at: 'x',
+      last_used_at: 'x',
+      backend: this.backend,
+    };
   }
   async save(
     file: File,
@@ -76,7 +91,7 @@ class FakeCatalog implements TopoCatalog {
     this.log.push(`save:${meta.sha256.slice(0, 8)}${pin ? `:pin` : ''}`);
     if (this.saveError) throw this.saveError;
     this.files.set(meta.sha256, file);
-    return { ...meta, saved_at: 'x', last_used_at: 'x', backend: 'memory' };
+    return { ...meta, saved_at: 'x', last_used_at: 'x', backend: this.backend };
   }
   async restore(sha256: string): Promise<File | null> {
     this.log.push(`restore:${sha256.slice(0, 8)}`);
@@ -446,7 +461,7 @@ describe('loadFile: resultado de la corrida', () => {
     expect(await p).toEqual({ status: 'aborted' });
   });
 
-  it('aborted: por señal durante el catálogo (antes del PUT)', async () => {
+  it('aborted: por señal mientras la escritura del catálogo sigue en curso (antes del PUT)', async () => {
     const ac = new AbortController();
     catalog.save = async (_file, meta) => {
       ac.abort();
@@ -457,7 +472,7 @@ describe('loadFile: resultado de la corrida', () => {
     });
   });
 
-  it('aborted: por clear() mientras espera el catálogo', async () => {
+  it('aborted: por clear() con la escritura del catálogo en curso', async () => {
     const held = holdSave('topo.stl');
     const p = controller.loadFile(stlFile('topo.stl', 1));
     await held.reached;
@@ -486,7 +501,7 @@ describe('loadFile: resultado de la corrida', () => {
     expect(await p).toEqual({ status: 'aborted' });
   });
 
-  it('superseded: otra carga la desplaza mientras espera el catálogo', async () => {
+  it('superseded: otra carga la desplaza con la escritura del catálogo en curso', async () => {
     const held = holdSave('a.stl');
     const a = controller.loadFile(stlFile('a.stl', 1));
     await held.reached;
@@ -542,14 +557,22 @@ describe('loadFile: resultado de la corrida', () => {
   });
 
   it('superseded: restore() desplaza a una carga en curso', async () => {
-    const held = holdSave('a.stl');
+    let release!: () => void;
+    let reached!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const reachedPromise = new Promise<void>((resolve) => (reached = resolve));
+    register.mockImplementationOnce(async () => {
+      reached();
+      await gate;
+      return { registered: true, changed: true, invalidated: false };
+    });
     const a = controller.loadFile(stlFile('a.stl', 1));
-    await held.reached;
+    await reachedPromise;
     const other = stlFile('b.stl', 2);
     const known = await fingerprintOf(other);
     catalog.files.set(known.sha256, other);
     await controller.restore(expectedFrom(known, 'b.stl'));
-    held.release();
+    release();
 
     expect(await a).toEqual({ status: 'superseded' });
     expect(useLocalTopo.getState().filename).toBe('b.stl');
@@ -924,16 +947,13 @@ describe('C3c / W3-02 — estados sin salida', () => {
     expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
   });
 
-  it('(1) cancelar verifyAndAdopt tras el motor (al guardar en el catálogo) también vuelve a needs_reload', async () => {
+  it('(1) cancelar verifyAndAdopt tras el motor (antes de adoptar el archivo) también vuelve a needs_reload', async () => {
     const file = stlFile('topo.stl', 1);
     const known = await fingerprintOf(file);
     const expected = expectedFrom(known);
     await controller.restore(expected);
     const ac = new AbortController();
-    catalog.save = async (_f, meta) => {
-      ac.abort();
-      return { ...meta, saved_at: 'x', last_used_at: 'x', backend: 'memory' } satisfies TopoStoreEntry;
-    };
+    engine.afterLoad = () => ac.abort();
 
     await controller.verifyAndAdopt(file, { signal: ac.signal });
 
@@ -1577,5 +1597,348 @@ describe('C6c / W4-05 — releaseActive drena pendingRelease en bucle', () => {
     const cHandle = log.filter((l) => l.startsWith('loaded:'))[1].split(':')[1];
     expect(log.indexOf(`disposed:${cHandle}`)).toBeLessThan(log.indexOf('load:d.stl'));
     expect(useLocalTopo.getState().filename).toBe('d.stl');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Persistencia en segundo plano (F6.5: la escritura del catálogo sale del camino crítico)
+// ---------------------------------------------------------------------------
+
+describe('persistencia del catálogo fuera del camino crítico', () => {
+  /** Frena `catalog.save` del archivo indicado: `release()` lo completa, `fail(e)` lo rechaza. */
+  function gateSave(name: string): {
+    release: () => void;
+    fail: (error: Error) => void;
+    reached: Promise<void>;
+  } {
+    let release!: () => void;
+    let fail!: (error: Error) => void;
+    let reached!: () => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      release = resolve;
+      fail = reject;
+    });
+    gate.catch(() => undefined);
+    const reachedPromise = new Promise<void>((resolve) => (reached = resolve));
+    const original = catalog.save.bind(catalog);
+    catalog.save = async (file, meta, pin) => {
+      if (file.name === name) {
+        reached();
+        await gate;
+      }
+      return original(file, meta, pin);
+    };
+    return { release, fail, reached: reachedPromise };
+  }
+
+  const persisted = () => useLocalTopo.getState().persisted;
+  const reason = () => useLocalTopo.getState().persistReason;
+
+  it('el estado inicial no sabe nada del guardado', () => {
+    expect(initialLocalTopoState.persisted).toBeNull();
+    expect(initialLocalTopoState.persistReason).toBeNull();
+  });
+
+  it('guardado correcto → stored, sin motivo', async () => {
+    await controller.loadFile(stlFile('topo.stl', 1));
+    await settle();
+    expect(useLocalTopo.getState().status).toBe('ready');
+    expect(persisted()).toBe('stored');
+    expect(reason()).toBeNull();
+  });
+
+  it('catálogo sin respaldo persistente (memoria) → ready con memory_only / storage_unavailable', async () => {
+    catalog.backend = 'memory';
+    const result = await controller.loadFile(stlFile('topo.stl', 1));
+    await settle();
+
+    expect(result.status).toBe('ready');
+    expect(useLocalTopo.getState().status).toBe('ready');
+    expect(persisted()).toBe('memory_only');
+    expect(reason()).toBe('storage_unavailable');
+  });
+
+  it('storage_unavailable y storage_quota del catálogo → memory_only con su motivo', async () => {
+    catalog.saveError = new TopoStoreError('storage_unavailable');
+    await controller.loadFile(stlFile('a.stl', 1));
+    await settle();
+    expect(persisted()).toBe('memory_only');
+    expect(reason()).toBe('storage_unavailable');
+
+    catalog.saveError = new TopoStoreError('storage_quota');
+    await controller.loadFile(stlFile('b.stl', 2));
+    await settle();
+    expect(useLocalTopo.getState().filename).toBe('b.stl');
+    expect(persisted()).toBe('memory_only');
+    expect(reason()).toBe('storage_quota');
+  });
+
+  it('un error no tipado del catálogo también deja memory_only', async () => {
+    catalog.saveError = new Error('boom');
+    await controller.loadFile(stlFile('topo.stl', 1));
+    await settle();
+    expect(persisted()).toBe('memory_only');
+    expect(reason()).toBe('storage_unavailable');
+  });
+
+  it('markReady y el registro ocurren sin esperar a la escritura (queda pending)', async () => {
+    const held = gateSave('topo.stl');
+    const result = await controller.loadFile(stlFile('topo.stl', 1));
+
+    // La escritura sigue frenada y la carga ya llegó a ready.
+    expect(result.status).toBe('ready');
+    expect(useLocalTopo.getState().status).toBe('ready');
+    expect(register).toHaveBeenCalledTimes(1);
+    expect(persisted()).toBe('pending');
+    expect(useSession.getState().topoMeshId).toMatch(/^local:/);
+    await held.reached;
+
+    held.release();
+    await settle();
+    expect(persisted()).toBe('stored');
+    expect(useLocalTopo.getState().status).toBe('ready');
+  });
+
+  it('la escritura arranca antes del PUT y lo solapa (no lo espera)', async () => {
+    const held = gateSave('topo.stl');
+    const p = controller.loadFile(stlFile('topo.stl', 1));
+    await held.reached;
+    // `save` ya empezó; el PUT también llega aunque `save` siga frenada.
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(1));
+    expect(await p).toMatchObject({ status: 'ready' });
+    held.release();
+    await settle();
+  });
+
+  it('una escritura que falla tras ready deja la topo ready y pasa a memory_only', async () => {
+    const held = gateSave('topo.stl');
+    await controller.loadFile(stlFile('topo.stl', 1));
+    expect(persisted()).toBe('pending');
+
+    held.fail(new TopoStoreError('storage_quota'));
+    await settle();
+
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('ready');
+    expect(s.error).toBeNull();
+    expect(s.persisted).toBe('memory_only');
+    expect(s.persistReason).toBe('storage_quota');
+    expect(useSession.getState().topoMeshId).toMatch(/^local:/);
+  });
+
+  it('la escritura tardía de una corrida desplazada no pisa el estado de la nueva', async () => {
+    const heldA = gateSave('a.stl');
+    const a = await controller.loadFile(stlFile('a.stl', 1));
+    expect(a.status).toBe('ready');
+    const b = await controller.loadFile(stlFile('b.stl', 2));
+    await settle();
+    expect(b.status).toBe('ready');
+    expect(persisted()).toBe('stored');
+
+    heldA.fail(new TopoStoreError('storage_quota'));
+    await settle();
+
+    const s = useLocalTopo.getState();
+    expect(s.filename).toBe('b.stl');
+    expect(s.persisted).toBe('stored');
+    expect(s.persistReason).toBeNull();
+  });
+
+  it('la escritura tardía y correcta de una corrida desplazada tampoco pisa a la nueva (pending)', async () => {
+    const heldB = gateSave('b.stl');
+    const heldA = gateSave('a.stl');
+    await controller.loadFile(stlFile('a.stl', 1));
+    await controller.loadFile(stlFile('b.stl', 2));
+    expect(persisted()).toBe('pending');
+
+    heldA.release(); // termina la de A, la de B sigue frenada
+    await settle();
+    expect(useLocalTopo.getState().filename).toBe('b.stl');
+    expect(persisted()).toBe('pending');
+
+    heldB.release();
+    await settle();
+    expect(persisted()).toBe('stored');
+  });
+
+  it('la escritura huérfana de una corrida desplazada se quita del catálogo', async () => {
+    const heldA = gateSave('a.stl');
+    const fileA = stlFile('a.stl', 1);
+    const shaA = (await fingerprintOf(fileA)).sha256;
+    await controller.loadFile(fileA);
+    await controller.loadFile(stlFile('b.stl', 2));
+    await settle();
+
+    heldA.release();
+    await settle();
+
+    expect(catalog.files.has(shaA)).toBe(false);
+    expect(log).toContain(`remove:${shaA.slice(0, 8)}`);
+    expect(persisted()).toBe('stored');
+  });
+
+  it('la escritura huérfana de una corrida limpiada por clear() se quita y no escribe estado', async () => {
+    const held = gateSave('topo.stl');
+    const file = stlFile('topo.stl', 1);
+    const sha = (await fingerprintOf(file)).sha256;
+    await controller.loadFile(file);
+    await controller.clear();
+
+    held.release();
+    await settle();
+
+    expect(catalog.files.has(sha)).toBe(false);
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('idle');
+    expect(s.persisted).toBeNull();
+  });
+
+  it('una corrida cancelada antes de ready no deja su escritura en el catálogo', async () => {
+    const held = gateSave('topo.stl');
+    const ac = new AbortController();
+    const file = stlFile('topo.stl', 1);
+    const sha = (await fingerprintOf(file)).sha256;
+    const info = engine.info.bind(engine);
+    engine.info = async () => {
+      ac.abort(); // cancelada antes de registrar en el servidor
+      return info();
+    };
+
+    const result = await controller.loadFile(file, { signal: ac.signal });
+    expect(result).toEqual({ status: 'aborted' });
+    expect(register).not.toHaveBeenCalled();
+    held.release();
+    await settle();
+
+    expect(catalog.files.has(sha)).toBe(false);
+    expect(useLocalTopo.getState().persisted).toBeNull();
+  });
+
+  it('cancelada DESPUÉS del PUT aceptado: el registro es el vigente y su entrada se conserva', async () => {
+    const held = gateSave('topo.stl');
+    const ac = new AbortController();
+    const file = stlFile('topo.stl', 1);
+    const sha = (await fingerprintOf(file)).sha256;
+    register.mockImplementationOnce(async () => {
+      ac.abort();
+      return { registered: true, changed: true, invalidated: false };
+    });
+
+    expect(await controller.loadFile(file, { signal: ac.signal })).toEqual({ status: 'aborted' });
+    held.release();
+    await settle();
+
+    // El servidor ya tiene esta huella (needs_reload con expected): al recargar, restore debe encontrarla.
+    expect(useLocalTopo.getState().status).toBe('needs_reload');
+    expect(catalog.files.has(sha)).toBe(true);
+  });
+
+  it('una corrida con error del PUT no deja su escritura en el catálogo', async () => {
+    const held = gateSave('topo.stl');
+    const file = stlFile('topo.stl', 1);
+    const sha = (await fingerprintOf(file)).sha256;
+    register.mockRejectedValueOnce(new Error('boom'));
+
+    const result = await controller.loadFile(file);
+    expect(result.status).toBe('error');
+    held.release();
+    await settle();
+
+    expect(catalog.files.has(sha)).toBe(false);
+  });
+
+  it('no quita la entrada si la huella ya estaba en el catálogo antes de la carga', async () => {
+    const heldA = gateSave('a.stl');
+    const fileA = stlFile('a.stl', 1);
+    const shaA = (await fingerprintOf(fileA)).sha256;
+    catalog.known.add(shaA); // de una sesión anterior
+    await controller.loadFile(fileA);
+    await controller.loadFile(stlFile('b.stl', 2));
+    heldA.release();
+    await settle();
+
+    expect(log).not.toContain(`remove:${shaA.slice(0, 8)}`);
+  });
+
+  it('no quita la entrada si otra corrida vigente carga el mismo archivo', async () => {
+    const heldA = gateSave('same.stl');
+    const fileA = stlFile('same.stl', 1);
+    const sha = (await fingerprintOf(fileA)).sha256;
+    await controller.loadFile(fileA);
+    // Mismo contenido, otra corrida: queda vigente con la misma huella.
+    await controller.loadFile(stlFile('same.stl', 1));
+    await settle();
+    heldA.release();
+    await settle();
+
+    expect(catalog.files.has(sha)).toBe(true);
+    expect(log).not.toContain(`remove:${sha.slice(0, 8)}`);
+    expect(persisted()).toBe('stored');
+  });
+
+  it('recargar antes de que termine la escritura cae en el aviso de recarga normal (needs_reload)', async () => {
+    const held = gateSave('topo.stl');
+    const file = stlFile('topo.stl', 1);
+    const known = await fingerprintOf(file);
+    await controller.loadFile(file);
+    expect(persisted()).toBe('pending');
+
+    // «Recarga»: estado y controlador nuevos sobre el mismo catálogo (la escritura sigue en vuelo).
+    useLocalTopo.getState().reset();
+    useSession.getState().reset();
+    const reloaded = createLocalTopoController({ catalog, registerTopo: register });
+    await reloaded.restore(expectedFrom(known, 'topo.stl'));
+
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('needs_reload');
+    expect(s.expected?.sha256).toBe(known.sha256);
+    expect(s.persisted).toBeNull();
+    expect(useSession.getState().topoMeshId).toBe(localMeshId(known.sha256));
+    held.release();
+    await settle();
+  });
+
+  it('restore con la huella en el catálogo → stored; con catálogo en memoria → memory_only', async () => {
+    const file = stlFile('topo.stl', 1);
+    const known = await fingerprintOf(file);
+    catalog.files.set(known.sha256, file);
+
+    await controller.restore(expectedFrom(known));
+    expect(useLocalTopo.getState().status).toBe('ready');
+    expect(persisted()).toBe('stored');
+
+    catalog.backend = 'memory';
+    await controller.restore(expectedFrom(known));
+    expect(useLocalTopo.getState().status).toBe('ready');
+    expect(persisted()).toBe('memory_only');
+    expect(reason()).toBe('storage_unavailable');
+  });
+
+  it('verifyAndAdopt también adopta sin esperar la escritura y refleja su resultado', async () => {
+    const file = stlFile('topo.stl', 1);
+    const known = await fingerprintOf(file);
+    await controller.restore(expectedFrom(known)); // → needs_reload
+    const held = gateSave('topo.stl');
+
+    await controller.verifyAndAdopt(file);
+    expect(useLocalTopo.getState().status).toBe('ready');
+    expect(persisted()).toBe('pending');
+
+    held.fail(new TopoStoreError('storage_unavailable'));
+    await settle();
+    expect(useLocalTopo.getState().status).toBe('ready');
+    expect(persisted()).toBe('memory_only');
+    expect(reason()).toBe('storage_unavailable');
+  });
+
+  it('pasar de ready a otro estado limpia persisted', async () => {
+    catalog.saveError = new TopoStoreError('storage_quota');
+    await controller.loadFile(stlFile('topo.stl', 1));
+    await settle();
+    expect(persisted()).toBe('memory_only');
+
+    await controller.clear();
+    expect(persisted()).toBeNull();
+    expect(reason()).toBeNull();
   });
 });

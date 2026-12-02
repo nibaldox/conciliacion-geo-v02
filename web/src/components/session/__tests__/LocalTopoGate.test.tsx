@@ -650,6 +650,34 @@ describe('montaje en App', () => {
     expect(gateNode()).toBeNull();
   });
 
+  describe('aviso de topografía solo en memoria', () => {
+    const NOTICE = '[data-slot="topo-storage-notice"]';
+    const memoryOnly = () =>
+      useLocalTopo.setState({
+        status: 'ready',
+        persisted: 'memory_only',
+        persistReason: 'storage_unavailable',
+      });
+
+    it('con ready + memory_only se muestra el aviso (una sola vez) y la puerta sigue cerrada', () => {
+      memoryOnly();
+      renderApp();
+      expect(document.querySelectorAll(NOTICE)).toHaveLength(1);
+      expect(screen.getByText(es.localTopo.storage.unavailable)).toBeTruthy();
+      expect(gateNode()).toBeNull();
+    });
+
+    it('con la topografía guardada o aún escribiéndose no hay aviso', () => {
+      useLocalTopo.setState({ status: 'ready', persisted: 'stored' });
+      const { unmount } = renderApp();
+      expect(document.querySelector(NOTICE)).toBeNull();
+      unmount();
+      useLocalTopo.setState({ status: 'ready', persisted: 'pending' });
+      renderApp();
+      expect(document.querySelector(NOTICE)).toBeNull();
+    });
+  });
+
   describe('modo aiFirst', () => {
     beforeEach(() => {
       vi.stubEnv('VITE_AI_CHAT', 'true');
@@ -710,6 +738,19 @@ describe('montaje en App', () => {
         unsubscribe();
         appInvalidate.mockRestore();
       }
+    });
+
+    it('el aviso de solo memoria va en el banner, una sola vez', () => {
+      useLocalTopo.setState({
+        status: 'ready',
+        persisted: 'memory_only',
+        persistReason: 'storage_unavailable',
+      });
+      renderApp();
+      const slot = document.querySelector('[data-slot="app-banner"]');
+      expect(slot).not.toBeNull();
+      expect(slot!.querySelectorAll('[data-slot="topo-storage-notice"]')).toHaveLength(1);
+      expect(document.querySelectorAll('[data-slot="topo-storage-notice"]')).toHaveLength(1);
     });
 
     it('con la puerta abierta el banner la contiene en un contenedor con separación', async () => {

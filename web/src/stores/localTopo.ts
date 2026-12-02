@@ -43,6 +43,8 @@ export const initialLocalTopoState: Omit<LocalTopoState, 'uploadToServer'> = {
   error: null,
   sync: { state: 'idle', done: 0, total: 0 },
   heatmapSync: 'idle',
+  persisted: null,
+  persistReason: null,
 };
 
 export interface LocalTopoStore extends LocalTopoState {
