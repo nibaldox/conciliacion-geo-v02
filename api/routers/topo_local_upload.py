@@ -20,7 +20,7 @@ answers 413 with a text ``detail``).
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from fastapi import APIRouter, HTTPException, Request
@@ -108,12 +108,18 @@ def _authorised(batch, sections: List[Dict[str, Any]]) -> Dict[str, Tuple[str, f
     return stations
 
 
-def _check_window(item: TpfItem, lower: float, upper: float) -> None:
-    """Reject (422) an ``ok`` item whose nodes leave the window of its section (R27 F68B-02)."""
+def _check_window(
+    item: TpfItem, lower: float, upper: float, extremes: Optional[Tuple[float, float]] = None
+) -> None:
+    """Reject (422) an ``ok`` item whose nodes leave the window of its section (R27 F68B-02).
+
+    ``extremes`` is the ``(min, max)`` of ``item.distances`` when already computed.
+    """
     if item.status != "ok":
         return
-    d = np.asarray(item.distances, dtype=float)
-    if d.size and (float(d.min()) < lower - NODE_WINDOW_TOL_M or float(d.max()) > upper + NODE_WINDOW_TOL_M):
+    if extremes is None:
+        extremes = _distance_extremes(item)
+    if extremes is not None and (extremes[0] < lower - NODE_WINDOW_TOL_M or extremes[1] > upper + NODE_WINDOW_TOL_M):
         raise TopoLocalError(
             "profile_batch_invalid",
             reason=f"nodes of {item.section_key} fall outside the section window [{lower}, {upper}]",
@@ -121,27 +127,55 @@ def _check_window(item: TpfItem, lower: float, upper: float) -> None:
         )
 
 
+def _distance_extremes(item: TpfItem) -> Optional[Tuple[float, float]]:
+    """``(min, max)`` of the distances of an ``ok`` item (``None`` without nodes)."""
+    if item.status != "ok":
+        return None
+    d = np.asarray(item.distances, dtype=float)
+    return (float(d.min()), float(d.max())) if d.size else None
+
+
 def _store_profiles_sync(session_id: str, batch) -> Dict[str, Any]:
     record = require_topo_local(session_id)
     check_batch_identity(batch, topo_sha256=record["sha256"], cutter_version=CUTTER_VERSION)
     rejected: List[Dict[str, str]] = []
+    # R28 F68AC-05: everything that does not need the transaction is computed BEFORE it opens.
+    extremes = {id(item): _distance_extremes(item) for item in batch.items}
 
-    def authorize(sections: List[Dict[str, Any]]) -> Tuple[List[TpfItem], Dict[str, str]]:
-        # Runs inside the writing BEGIN IMMEDIATE with the sections read there (R27 F68A-02).
+    def evaluate(sections: List[Dict[str, Any]]):
         auth = _authorised(batch, sections)
         accepted: List[TpfItem] = []
-        rejected.clear()
+        refused: List[Dict[str, str]] = []
         for item in batch.items:
             entry = auth.get(item.section_key)
             if entry is None:
-                rejected.append({"section_key": item.section_key, "reason": _UNKNOWN_KEY})
+                refused.append({"section_key": item.section_key, "reason": _UNKNOWN_KEY})
                 continue
-            _check_window(item, entry[1], entry[2])
+            _check_window(item, entry[1], entry[2], extremes[id(item)])
             accepted.append(item)
-        return accepted, {key: value[0] for key, value in auth.items()}
+        return accepted, {key: value[0] for key, value in auth.items()}, refused
+
+    # The keys / station wires depend only on the configured sections: resolve them on a
+    # snapshot now and reuse the result inside the transaction when the sections read there
+    # are identical (otherwise it is recomputed there, so authorisation and write still see
+    # the same sections, R27 F68A-02).
+    snapshot = db.get_sections(session_id)
+    try:
+        precomputed: Any = evaluate(snapshot)
+    except TopoLocalError as exc:
+        precomputed = exc
+
+    def authorize(sections: List[Dict[str, Any]]) -> Tuple[List[TpfItem], Dict[str, str]]:
+        # Runs inside the writing BEGIN IMMEDIATE with the sections read there (R27 F68A-02).
+        outcome = precomputed if sections == snapshot else evaluate(sections)
+        if isinstance(outcome, TopoLocalError):
+            raise outcome
+        accepted, names, refused = outcome
+        rejected[:] = refused
+        return accepted, names
 
     stored = db.save_topo_profiles(
-        session_id, record["sha256"], batch.kind, [], CUTTER_VERSION,
+        session_id, record["sha256"], batch.kind, list(batch.items), CUTTER_VERSION,
         expected_sha256=record["sha256"], authorize=authorize,
     )
     return {"stored": stored, "rejected": list(rejected)}

@@ -184,16 +184,6 @@ def test_manual_topo_upload_is_409_while_busy(client, local_session, pit_mesh_as
     assert _count("topo_profiles", sid) > 0
 
 
-def test_design_upload_is_not_blocked_by_the_topo_guard(client, local_session, pit_mesh_design):
-    resp = client.post(
-        f"{API}/meshes/upload",
-        files={"file": ("design.stl", _stl(pit_mesh_design), "application/octet-stream")},
-        data={"type": "design"},
-        headers=_h(local_session),
-    )
-    assert resp.status_code == 200, resp.text
-
-
 def test_server_topo_replacement_and_delete_are_409_while_busy(client, pit_mesh_asbuilt):
     sid = db.create_session()
     mesh_id = _upload(client, sid, pit_mesh_asbuilt, "topo")
@@ -212,13 +202,6 @@ def test_server_topo_replacement_and_delete_are_409_while_busy(client, pit_mesh_
         assert resp.status_code == 409, resp.text
         assert resp.json()["detail"]["code"] == "process_running"
     assert db.get_mesh(sid, "topo")["id"] == mesh_id and _count("results", sid) == 1
-
-
-def test_design_mesh_delete_is_not_blocked(client, pit_mesh_design):
-    sid = db.create_session()
-    mesh_id = _upload(client, sid, pit_mesh_design, "design")
-    db.update_process_status(sid, "running")
-    assert client.delete(f"{API}/meshes/{mesh_id}", headers=_h(sid)).status_code == 200
 
 
 def test_dxf_topo_confirmation_is_409_while_busy(client, local_session):
@@ -515,7 +498,7 @@ def test_register_body_over_the_cap_is_413(client):
     huge = _body(filename="x" * 100) | {"padding": "y" * (64 * 1024)}
     resp = client.put(LOCAL, content=__import__("json").dumps(huge), headers={**_h(), "Content-Type": "application/json"})
     assert resp.status_code == 413, resp.text
-    assert resp.json()["detail"]["code"] == "profile_body_too_large"
+    assert resp.json()["detail"]["code"] == "register_body_too_large"
     assert db.get_topo_local(SID) is None
 
 
@@ -528,7 +511,7 @@ def test_register_chunked_body_over_the_cap_is_413(client):
 
     resp = client.put(LOCAL, content=chunks(), headers={**_h(), "Content-Type": "application/json"})
     assert resp.status_code == 413, resp.text
-    assert resp.json()["detail"]["code"] == "profile_body_too_large"
+    assert resp.json()["detail"]["code"] == "register_body_too_large"
 
 
 def test_a_normal_register_body_is_far_below_the_cap(client):

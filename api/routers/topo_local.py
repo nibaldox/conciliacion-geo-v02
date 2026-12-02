@@ -48,6 +48,9 @@ logger = logging.getLogger(__name__)
 #: well under 4 KiB in practice. ``api.main`` exempts only ``/topo/local/...`` from its
 #: global limit, so this route enforces its own.
 MAX_REGISTER_BODY_BYTES = 16 * 1024
+#: ``detail.code`` of the 413 over ``MAX_REGISTER_BODY_BYTES`` (R28 F68BC-03): not a TopoLocalError code,
+#: it never reaches the profile endpoints, which keep ``profile_body_too_large``.
+REGISTER_BODY_TOO_LARGE = "register_body_too_large"
 
 
 # ---------------------------------------------------------------------------
@@ -219,26 +222,45 @@ async def _read_limited(request: Request, limit: int) -> bytes:
     """Read the body in chunks and fail with 413 before holding more than ``limit`` bytes.
 
     (Routers never import each other, so this is not shared with ``topo_local_upload``.)
+    The code is ``register_body_too_large``: it is the 16 KiB cap of the registration, not
+    the profile-batch limit (``profile_body_too_large``, ``max_profile_body_mb``).
     """
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > limit:
-        raise TopoLocalError("profile_body_too_large", max_bytes=limit)
+        raise _register_too_large(limit)
     buf = bytearray()
     async for chunk in request.stream():
         if len(buf) + len(chunk) > limit:  # check BEFORE growing the buffer
-            raise TopoLocalError("profile_body_too_large", max_bytes=limit)
+            raise _register_too_large(limit)
         buf += chunk
     return bytes(buf)
 
 
+def _register_too_large(limit: int) -> HTTPException:
+    return HTTPException(413, detail={"code": REGISTER_BODY_TOO_LARGE, "max_bytes": limit})
+
+
 async def _read_register(request: Request) -> TopoLocalRegister:
     """Read the registration body under ``MAX_REGISTER_BODY_BYTES`` (413) and validate it (422)."""
+    raw = await _read_limited(request, MAX_REGISTER_BODY_BYTES)
     try:
-        raw = await _read_limited(request, MAX_REGISTER_BODY_BYTES)
-    except TopoLocalError as exc:
-        raise _http(exc) from None
+        # Decode first: ``model_validate_json`` on invalid UTF-8 raises ``UnicodeDecodeError``
+        # (a ``ValueError``, not a ``ValidationError``) which used to surface as a 500.
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "json_invalid",
+                    "loc": ("body", exc.start),
+                    "msg": "JSON decode error",
+                    "input": {},
+                    "ctx": {"error": "body is not valid UTF-8"},
+                }
+            ]
+        ) from None
     try:
-        return TopoLocalRegister.model_validate_json(raw)
+        return TopoLocalRegister.model_validate_json(text)
     except ValidationError as exc:  # same 422 shape FastAPI answers for a body model
         errors = [{**e, "loc": ("body", *e["loc"])} for e in exc.errors(include_url=False, include_context=False)]
         raise RequestValidationError(errors) from None
@@ -266,7 +288,8 @@ async def register_topo_local(
     """Register the fingerprint of the topography the browser holds.
 
     409 ``process_running`` while the pipeline runs on the session and the registration
-    would change something; 413 ``profile_body_too_large`` over ``MAX_REGISTER_BODY_BYTES``.
+    would change something; 413 ``register_body_too_large`` over ``MAX_REGISTER_BODY_BYTES``;
+    422 ``json_invalid`` for a body that is not UTF-8 / JSON.
     """
     body = await _read_register(request)
     return await _call(_register_sync, _session_id(request), body, replace)

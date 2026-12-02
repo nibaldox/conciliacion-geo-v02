@@ -28,10 +28,20 @@ _DATA_DIR = Path(
 DB_PATH = _DATA_DIR / "conciliacion.db"
 
 
+#: Seconds a connection waits for another writer before ``database is locked`` (sqlite3's
+#: own default is 5). The server is one process with a thread pool, and several write
+#: transactions are legitimately long (a mesh streamed into a blob, the one-shot results
+#: commit, VACUUM): 5 s turned a plain wait into a 500 on the progress/status writes of a
+#: running analysis, whose failure used to leave the session at ``running``. 30 s covers
+#: those without hiding a real deadlock for long; the write transactions that depend on
+#: the request payload (``save_topo_profiles``) were shortened instead of raising it more.
+SQLITE_BUSY_TIMEOUT_S = 30.0
+
+
 def get_connection() -> sqlite3.Connection:
     """Get a connection to the SQLite database."""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(DB_PATH), timeout=SQLITE_BUSY_TIMEOUT_S)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -194,7 +204,8 @@ def init_db():
             process_status TEXT DEFAULT 'idle',
             current_section INTEGER DEFAULT 0,
             total_sections INTEGER DEFAULT 0,
-            completed_sections INTEGER DEFAULT 0
+            completed_sections INTEGER DEFAULT 0,
+            process_run_id TEXT
         );
 
         CREATE TABLE IF NOT EXISTS meshes (
@@ -262,6 +273,7 @@ def init_db():
     if "import_report" not in mesh_columns:
         conn.execute("ALTER TABLE meshes ADD COLUMN import_report TEXT")
     _ensure_settings_version_column(conn)
+    _ensure_process_run_column(conn)
     _ensure_horizontal_deviation_results_table(conn)
     _ensure_topo_local_tables(conn)
     conn.commit()
@@ -344,6 +356,13 @@ def _ensure_settings_version_column(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE sessions ADD COLUMN settings_version INTEGER NOT NULL DEFAULT 0"
         )
+
+
+def _ensure_process_run_column(conn: sqlite3.Connection) -> None:
+    """Add ``sessions.process_run_id`` (token of the run that owns the lock) to old databases."""
+    session_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "process_run_id" not in session_columns:
+        conn.execute("ALTER TABLE sessions ADD COLUMN process_run_id TEXT")
 
 
 def create_session() -> str:
@@ -627,8 +646,8 @@ def save_mesh(
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        if mesh_type == "topo":
-            _ensure_not_busy_in(conn, session_id)  # R27 F68A-01: the running pipeline reads this surface
+        # R27 F68A-01 / R28 F68AC-03: the running pipeline reads both surfaces (design and topography).
+        _ensure_not_busy_in(conn, session_id)
         # Remove any existing mesh of same type for this session
         replaced = conn.execute(
             "DELETE FROM meshes WHERE session_id = ? AND type = ?", (session_id, mesh_type)
@@ -793,8 +812,8 @@ def delete_mesh(mesh_id: str) -> bool:
     try:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT session_id, type FROM meshes WHERE id = ?", (mesh_id,)).fetchone()
-        if row is not None and row["type"] == "topo" and row["session_id"] is not None:
-            _ensure_not_busy_in(conn, row["session_id"])  # R27 F68A-01
+        if row is not None and row["session_id"] is not None:
+            _ensure_not_busy_in(conn, row["session_id"])  # R27 F68A-01 / R28 F68AC-03: design and topo
         cursor = conn.execute("DELETE FROM meshes WHERE id = ?", (mesh_id,))
         deleted = cursor.rowcount > 0
         if deleted and row is not None and row["session_id"] is not None:
@@ -1018,16 +1037,20 @@ BUSY_STATUSES = ("running", "processing")
 #: ``detail`` of the 409 the routers answer on :class:`ProcessRunningError` (the web translates the code).
 PROCESS_RUNNING_DETAIL: Dict[str, str] = {
     "code": "process_running",
-    "message": "Analysis is running; wait for it to finish before changing the topography",
+    "message": "Analysis is running; wait for it to finish before changing the topography or the design mesh",
 }
 
 
 class ProcessRunningError(Exception):
-    """A topography change was refused because the pipeline owns the session (R27 F68A-01)."""
+    """A topography / design-mesh change was refused because the pipeline owns the session (R27 F68A-01, R28 F68AC-03)."""
 
 
 class TopoChangedDuringProcessError(Exception):
     """The topography a pipeline started with is no longer the session's current one."""
+
+
+class StaleProcessRunError(Exception):
+    """A newer run owns the session: the finished run must not save over it (R28 F68AC-03)."""
 
 
 def _ensure_not_busy_in(conn: sqlite3.Connection, session_id: str) -> None:
@@ -1065,6 +1088,7 @@ def commit_pipeline_results(
     extractions: List[Tuple[str, str, Dict]],
     results: List[Dict],
     total_sections: int,
+    run_id: Optional[str] = None,
 ) -> None:
     """Save a finished pipeline run if its topography is still the current one (R27 F68A-01).
 
@@ -1072,10 +1096,18 @@ def commit_pipeline_results(
     (``get_topo_identity``) is compared with the current one; on a mismatch nothing is
     written and :class:`TopoChangedDuringProcessError` is raised (the caller resets the
     status). Otherwise extraction cache, results and the ``complete`` status land together.
+
+    With ``run_id`` the run must also still be the session's current one (token of
+    :func:`begin_process_run`); a run superseded by a newer one raises
+    :class:`StaleProcessRunError` and writes nothing (R28 F68AC-03).
     """
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if run_id is not None:
+            current = conn.execute("SELECT process_run_id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if current is None or current["process_run_id"] != run_id:
+                raise StaleProcessRunError(session_id)
         if _topo_identity_in(conn, session_id) != expected_topo:
             raise TopoChangedDuringProcessError(session_id)
         for section_name, ext_type, data in extractions:
@@ -1104,16 +1136,38 @@ def commit_pipeline_results(
 
 
 def update_process_status(
-    session_id: str, status: str, current: int = 0, total: int = 0, completed: int = 0
+    session_id: str,
+    status: str,
+    current: int = 0,
+    total: int = 0,
+    completed: int = 0,
+    run_id: Optional[str] = None,
 ):
-    """Update processing status."""
-    conn = get_connection()
-    conn.execute(
-        "UPDATE sessions SET process_status = ?, current_section = ?, total_sections = ?, completed_sections = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-        (status, current, total, completed, session_id),
+    """Update processing status.
+
+    With ``run_id`` (token returned by :func:`begin_process_run`) the write only lands while
+    that run is still the session's current one (R28 F68AC-03): a stale run can neither
+    report progress over a newer run nor send the session back to ``idle`` under it.
+    Progress (a busy ``status``) additionally needs the session to still be busy, so a
+    run whose lock was released elsewhere (e.g. the sections changed) does not re-open it.
+    ``run_id=None`` is the unconditional write.
+    """
+    sql = (
+        "UPDATE sessions SET process_status = ?, current_section = ?, total_sections = ?, "
+        "completed_sections = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
     )
-    conn.commit()
-    conn.close()
+    params: List[Any] = [status, current, total, completed, session_id]
+    if run_id is not None:
+        sql += " AND process_run_id = ?"
+        params.append(run_id)
+        if status in BUSY_STATUSES:
+            sql += " AND process_status IN ('running', 'processing')"
+    conn = get_connection()
+    try:
+        conn.execute(sql, params)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def get_process_status(session_id: str) -> Dict:
@@ -1139,25 +1193,56 @@ def get_process_status(session_id: str) -> Dict:
     }
 
 
-def try_begin_process(session_id: str) -> bool:
-    """Atomically claim the session for a new pipeline run.
+def begin_process_run(session_id: str) -> Optional[str]:
+    """Atomically claim the session for a new pipeline run and return its token.
 
     Performs the conditional transition to ``'running'`` in a single
     UPDATE: the row only matches when the session is not currently busy
     (``process_status`` NULL on legacy rows, or any non-busy value), so
     exactly one of two concurrent callers wins and a check-then-run race
-    cannot launch the pipeline twice.
+    cannot launch the pipeline twice. The winner gets a fresh run id, stored on the
+    session: pass it to :func:`update_process_status` so only the current run writes
+    progress or returns the session to ``idle`` (R28 F68AC-03). ``None``: already busy.
+    """
+    run_id = uuid.uuid4().hex
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE sessions SET process_status = 'running', process_run_id = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND (process_status IS NULL OR process_status NOT IN ('running', 'processing'))",
+            (run_id, session_id),
+        )
+        claimed = cursor.rowcount > 0
+        conn.commit()
+    finally:
+        conn.close()
+    return run_id if claimed else None
+
+
+def try_begin_process(session_id: str) -> bool:
+    """:func:`begin_process_run` for callers that do not need the run token."""
+    return begin_process_run(session_id) is not None
+
+
+def reset_stale_process_runs() -> int:
+    """Return every ``running``/``processing`` session to ``idle``; how many were reset.
+
+    Called once at startup (R28 F68AC-02): a pipeline lives in a thread of this process, so
+    when the server starts none can be alive and any busy status is an orphan of a previous
+    process (crash, kill, restart) that would otherwise answer 409 ``process_running`` for
+    ever. Results, caches and the registration are untouched; only the lock is released.
     """
     conn = get_connection()
-    cursor = conn.execute(
-        "UPDATE sessions SET process_status = 'running', updated_at = CURRENT_TIMESTAMP "
-        "WHERE id = ? AND (process_status IS NULL OR process_status NOT IN ('running', 'processing'))",
-        (session_id,),
-    )
-    claimed = cursor.rowcount > 0
-    conn.commit()
-    conn.close()
-    return claimed
+    try:
+        cursor = conn.execute(
+            "UPDATE sessions SET process_status = 'idle', current_section = 0, total_sections = 0, "
+            "completed_sections = 0, process_run_id = NULL, updated_at = CURRENT_TIMESTAMP "
+            "WHERE process_status IN ('running', 'processing')"
+        )
+        conn.commit()
+        return cursor.rowcount
+    finally:
+        conn.close()
 
 
 # --- Results operations ---
@@ -1453,6 +1538,27 @@ def _profile_rows_change_existing(conn: sqlite3.Connection, rows: List[tuple]) -
     return False
 
 
+def _prepare_profile_payload(item: TpfItem) -> Tuple[str, str, int, Optional[bytes]]:
+    """``(status, warnings_json, n_nodes, nodes_blob)`` of one item; ``ValueError`` if malformed.
+
+    Pure CPU work that does not depend on the database (validation, ``tobytes``,
+    ``json.dumps``): ``save_topo_profiles`` runs it BEFORE ``BEGIN IMMEDIATE``.
+    """
+    if item.status == "failed":
+        n, blob = 0, None
+    elif item.status == "ok":
+        d = np.ascontiguousarray(item.distances, dtype="<f8")
+        z = np.ascontiguousarray(item.elevations, dtype="<f8")
+        if d.ndim != 1 or d.shape != z.shape or d.size < 2:
+            raise ValueError(f"profile {item.section_key}: distances/elevations must be 1-D, equal length, n >= 2")
+        if not (np.isfinite(d).all() and np.isfinite(z).all()):
+            raise ValueError(f"profile {item.section_key}: non-finite values")
+        n, blob = int(d.size), d.tobytes() + z.tobytes()
+    else:
+        raise ValueError(f"profile {item.section_key}: invalid status {item.status!r}")
+    return item.status, json.dumps(list(item.warnings)), n, blob
+
+
 def _profile_rows(
     session_id: str,
     topo_sha256: str,
@@ -1460,22 +1566,16 @@ def _profile_rows(
     items: List[TpfItem],
     cutter_version: str,
     names: Dict[str, str],
+    prepared: Optional[Dict[int, Tuple[str, str, int, Optional[bytes]]]] = None,
 ) -> List[tuple]:
-    """Parameter tuples of ``_PROFILE_UPSERT``; ``ValueError`` on a malformed item."""
+    """Parameter tuples of ``_PROFILE_UPSERT``; ``ValueError`` on a malformed item.
+
+    ``prepared`` maps ``id(item)`` to an already computed :func:`_prepare_profile_payload`.
+    """
     rows = []
     for item in items:
-        if item.status == "failed":
-            n, blob = 0, None
-        elif item.status == "ok":
-            d = np.ascontiguousarray(item.distances, dtype="<f8")
-            z = np.ascontiguousarray(item.elevations, dtype="<f8")
-            if d.ndim != 1 or d.shape != z.shape or d.size < 2:
-                raise ValueError(f"profile {item.section_key}: distances/elevations must be 1-D, equal length, n >= 2")
-            if not (np.isfinite(d).all() and np.isfinite(z).all()):
-                raise ValueError(f"profile {item.section_key}: non-finite values")
-            n, blob = int(d.size), d.tobytes() + z.tobytes()
-        else:
-            raise ValueError(f"profile {item.section_key}: invalid status {item.status!r}")
+        payload = prepared.get(id(item)) if prepared is not None else None
+        status, warnings_json, n, blob = payload if payload is not None else _prepare_profile_payload(item)
         rows.append(
             (
                 session_id,
@@ -1483,8 +1583,8 @@ def _profile_rows(
                 item.section_key,
                 kind,
                 names.get(item.section_key),
-                item.status,
-                json.dumps(list(item.warnings)),
+                status,
+                warnings_json,
                 n,
                 blob,
                 cutter_version,
@@ -1544,14 +1644,28 @@ def save_topo_profiles(
     in the same transaction (W5-C1): their key carries no profile signature, so
     a stale payload would otherwise be served to an export. Re-saving identical
     profiles, or adding new keys, keeps them.
+
+    Lock time (R28 F68AC-05): with ``authorize`` every item of ``items`` is validated and
+    serialised (``tobytes``, ``json.dumps``) BEFORE ``BEGIN IMMEDIATE`` (a malformed item
+    that ``authorize`` does not accept is never an error, as before); inside the
+    transaction only the registration check, ``authorize`` (it may reuse a computation made
+    on a snapshot of the sections, see ``topo_local_upload``), the comparison with the stored
+    rows and the SQL run. ``authorize`` must return items of ``items`` (the objects given).
     """
     if kind not in _TOPO_KINDS:
         raise ValueError(f"kind must be one of {_TOPO_KINDS}, got {kind!r}")
     rows: List[tuple] = []
+    prepared: Dict[int, Tuple[str, str, int, Optional[bytes]]] = {}
     if authorize is None:
         rows = _profile_rows(session_id, topo_sha256, kind, items, cutter_version, section_names or {})
         if not rows and expected_sha256 is None:
             return 0
+    else:
+        for item in items:
+            try:
+                prepared[id(item)] = _prepare_profile_payload(item)
+            except ValueError:
+                pass  # only an error if ``authorize`` accepts the item (raised again below)
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -1559,7 +1673,7 @@ def save_topo_profiles(
             _require_registered_in(conn, session_id, expected_sha256)
         if authorize is not None:
             accepted, names = authorize(_sections_in(conn, session_id))
-            rows = _profile_rows(session_id, topo_sha256, kind, accepted, cutter_version, names)
+            rows = _profile_rows(session_id, topo_sha256, kind, accepted, cutter_version, names, prepared)
         if not rows:
             conn.commit()
             return 0

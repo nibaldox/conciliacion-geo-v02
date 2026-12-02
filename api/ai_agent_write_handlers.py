@@ -29,10 +29,11 @@ Section semantics mirror the REST router (``api.routers.sections``):
   (``db.invalidate_analysis``). Mutations are rejected with
   ``process_running`` while the session is ``running`` or ``processing``.
 - ``run_reconciliation`` reuses ``_run_pipeline_sync`` off the event
-  loop, claims the session atomically via ``db.try_begin_process``
-  (losing callers get a clean ``process_running`` observation), and
-  resets the status to ``idle`` whenever the pipeline does not complete
-  so the session can never stay stuck at ``running``.
+  loop through ``claim_and_run_pipeline_sync``, which claims the session
+  atomically (losing callers get a clean ``process_running`` observation)
+  and resets the status to ``idle`` in the worker thread whenever the
+  pipeline does not complete, so the session can never stay stuck at
+  ``running`` (not even if the awaiting coroutine is cancelled).
 - ``export_report`` returns download METADATA only — never binary. Its
   ``sector``/``levels_by_sector`` filters are checked against the session's
   real sectors and nominal levels before they reach the router.
@@ -497,35 +498,32 @@ async def run_reconciliation(
 ) -> Dict[str, Any]:
     """Run the full pipeline via the router's own sync helper.
 
-    Guarded against concurrent runs with an atomic claim
-    (``db.try_begin_process``): the conditional UPDATE lets exactly one
-    caller transition the session to ``running``, so the expensive
-    pipeline is never launched twice. Whenever the pipeline does not
-    complete (rejection or unexpected failure) the status is reset to
-    ``idle`` so the session is never left stuck at ``running``.
+    Guarded against concurrent runs with an atomic claim: the conditional UPDATE lets
+    exactly one caller transition the session to ``running``, so the expensive pipeline
+    is never launched twice. The claim, the run and the return to ``idle`` on any
+    failure (rejection, error or a cancelled coroutine) all happen in the worker thread
+    (``claim_and_run_pipeline_sync``), so the session is never left stuck at ``running``.
     """
-    claimed = await run_db(db.try_begin_process, session_id)
-    if not claimed:
+    try:
+        result = await asyncio.to_thread(
+            claim_and_run_pipeline_sync,
+            session_id,
+            {"process": args.model_dump(exclude_none=True)},
+            _run_pipeline_sync,
+        )
+    except ProcessAlreadyRunning:
         return {
             "ok": False,
             "error": "process_running",
             "message": _MSG_PROCESS_RUNNING,
         }
-    sections_raw = await run_db(db.get_sections, session_id)
-    if not sections_raw:
-        await run_db(db.update_process_status, session_id, "idle")
+    except NoSectionsToProcess:
         return {
             "ok": False,
             "error": "no_sections",
             "message": _MSG_NO_SECTIONS,
         }
-    body_overrides = {"process": args.model_dump(exclude_none=True)}
-    try:
-        result = await asyncio.to_thread(
-            _run_pipeline_sync, session_id, sections_raw, body_overrides
-        )
     except HTTPException as exc:
-        await run_db(db.update_process_status, session_id, "idle")
         detail = exc.detail
         if isinstance(detail, dict) and detail.get("code") == "topo_profiles_missing":
             missing = [str(name) for name in detail.get("missing") or []]
@@ -542,9 +540,6 @@ async def run_reconciliation(
             "error": "pipeline_rejected",
             "message": str(exc.detail)[:200],
         }
-    except Exception:
-        await run_db(db.update_process_status, session_id, "idle")
-        raise
     warnings = result.get("profile_warnings") or {}
     n_sections_with_warnings = sum(
         1
@@ -795,7 +790,12 @@ __all__ = [
 ]
 
 
-from api.routers.process import _run_pipeline_sync
+from api.routers.process import (
+    NoSectionsToProcess,
+    ProcessAlreadyRunning,
+    _run_pipeline_sync,
+    claim_and_run_pipeline_sync,
+)
 from api.routers.sections import (
     SectionNameTakenError,
     _append_sections,

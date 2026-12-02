@@ -13,7 +13,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 import api.database as db
-from api.database import init_db, cleanup_old_sessions, open_sentinel, close_sentinel, vacuum_if_fragmented
+from api.database import init_db, reset_stale_process_runs, cleanup_old_sessions, open_sentinel, close_sentinel, vacuum_if_fragmented
 from api import dxf_uploads
 from api._async_db import run_db
 from api.ai_agent_conversations import CONVERSATION_TTL_HOURS
@@ -129,6 +129,16 @@ async def _run_startup_vacuum() -> None:
         logger.info("Startup VACUUM: %s", result)
 
 
+def _reset_orphan_process_runs() -> None:
+    """No pipeline thread survives a restart: release the sessions a previous process left busy."""
+    try:
+        count = reset_stale_process_runs()
+        if count:
+            logger.warning("Startup reset %d orphan running/processing session(s) to idle", count)
+    except Exception:
+        logger.exception("Startup process-status reset failed; continuing startup")
+
+
 async def _run_startup_session_cleanup() -> None:
     try:
         count = await run_db(cleanup_old_sessions)
@@ -140,6 +150,7 @@ async def _run_startup_session_cleanup() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    _reset_orphan_process_runs()
     await _run_startup_session_cleanup()
     await _run_startup_vacuum()
     stop_cleanup = asyncio.Event()

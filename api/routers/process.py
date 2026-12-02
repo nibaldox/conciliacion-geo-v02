@@ -9,6 +9,7 @@ Endpoints:
 """
 
 import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -17,7 +18,7 @@ import tempfile
 import warnings
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -376,18 +377,62 @@ def _run_pipeline_sync(
 ) -> dict:
     """Thin stable alias around :func:`_execute_pipeline_sync`.
 
-    Synchronous helper invoked via ``run_in_executor`` from
-    :func:`run_process` and via ``asyncio.to_thread`` from the agent's
-    ``run_reconciliation`` handler.
-
-    CALLERS OWN THE FAILURE RESET: every caller must reset
-    ``process_status`` to ``idle`` on failure (:func:`run_process` does;
-    the agent's ``run_reconciliation`` handler does). Never add a
-    defensive reset here: a second idle-write after another request
-    claimed the session would clobber its ``running`` state and re-open
-    the concurrent-run hole this wrapper exists to close.
+    Synchronous helper run by :func:`claim_and_run_pipeline_sync`, which owns the
+    failure reset in the worker thread (so this alias needs none).
     """
     return _execute_pipeline_sync(session_id, sections_raw, body_overrides)
+
+
+class ProcessAlreadyRunning(Exception):
+    """The session is already ``running``/``processing``: the claim was refused."""
+
+
+class NoSectionsToProcess(Exception):
+    """The session has no sections; the claim was released."""
+
+
+#: Token of the run executing in this worker thread (set by :func:`claim_and_run_pipeline_sync`).
+_CURRENT_RUN_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "pipeline_run_id", default=None
+)
+
+
+def claim_and_run_pipeline_sync(
+    session_id: str,
+    body_overrides: dict,
+    pipeline: Optional[Callable[[str, list, dict], dict]] = None,
+) -> dict:
+    """Claim the session, run the pipeline and release it on ANY failure, in the worker thread.
+
+    The whole life cycle of the ``running`` status lives here, in the thread that does the
+    work, so it never depends on the ASGI coroutine awaiting it: a cancelled coroutine
+    (client gone, shutdown; ``asyncio.CancelledError`` is not an ``Exception``) used to skip
+    the caller's ``except`` and leave the session ``running`` for ever, answering 409
+    ``process_running`` to every topography / mesh change (R28 F68AC-02). Claiming here
+    also closes the window between the claim and the start of the thread.
+
+    The return to ``idle`` carries the run token (R28 F68AC-03): if the lock was released
+    elsewhere and a newer run claimed the session, this one cannot touch its state.
+
+    Raises :class:`ProcessAlreadyRunning`, :class:`NoSectionsToProcess` or whatever the
+    pipeline raises (``HTTPException`` included), after the reset. ``pipeline`` is the
+    callable to run (default :func:`_run_pipeline_sync`; the agent handler passes its own
+    reference).
+    """
+    run_id = db.begin_process_run(session_id)
+    if run_id is None:
+        raise ProcessAlreadyRunning(session_id)
+    token = _CURRENT_RUN_ID.set(run_id)
+    try:
+        sections_raw = db.get_sections(session_id)
+        if not sections_raw:
+            raise NoSectionsToProcess(session_id)
+        return (pipeline or _run_pipeline_sync)(session_id, sections_raw, body_overrides)
+    except BaseException:
+        db.update_process_status(session_id, "idle", 0, 0, 0, run_id)
+        raise
+    finally:
+        _CURRENT_RUN_ID.reset(token)
 
 
 def _merge_process_cfg(settings: dict, body_overrides: dict) -> dict:
@@ -416,6 +461,7 @@ def _execute_pipeline_sync(
     # Topography the run starts with (local fingerprint / topo mesh id): the results are only
     # saved if it is still the current one (R27 F68A-01). Taken BEFORE loading the source.
     topo_identity = db.get_topo_identity(session_id)
+    run_id = _CURRENT_RUN_ID.get()  # token of this run: progress is only written while it is current
 
     # Load the design mesh and the topography source (raise 400 if missing)
     try:
@@ -455,7 +501,7 @@ def _execute_pipeline_sync(
     topo_source.require_sections(sections)
 
     # Mark processing started
-    db.update_process_status(session_id, "processing", 0, len(sections))
+    db.update_process_status(session_id, "processing", 0, len(sections), 0, run_id)
 
     # Allocate result containers
     params_design_list: List[Optional[ExtractionResult]] = [None] * len(sections)
@@ -529,7 +575,7 @@ def _execute_pipeline_sync(
             section_profile_warnings[sec.name] = profile_warnings
             completed += 1
             db.update_process_status(
-                session_id, "processing", completed, len(sections), completed
+                session_id, "processing", completed, len(sections), completed, run_id
             )
 
     # Persist results: extraction cache, results and the ``complete`` status in ONE
@@ -548,7 +594,18 @@ def _execute_pipeline_sync(
         safe_results.append(safe_c)
 
     try:
-        db.commit_pipeline_results(session_id, topo_identity, extractions, safe_results, len(sections))
+        db.commit_pipeline_results(
+            session_id, topo_identity, extractions, safe_results, len(sections), run_id=run_id
+        )
+    except db.StaleProcessRunError:
+        logger.warning("Pipeline of session %s discarded: a newer run owns the session", session_id)
+        raise HTTPException(
+            409,
+            detail={
+                "code": "process_superseded",
+                "message": "A newer analysis run took over the session; this run's results were discarded",
+            },
+        )
     except db.TopoChangedDuringProcessError:
         logger.warning("Pipeline of session %s discarded: the topography changed while it ran", session_id)
         raise HTTPException(
@@ -591,32 +648,22 @@ async def run_process(request: Request, body: Optional[schemas.ProcessSettings] 
     try:
         session_id = db.get_or_create_session(request.state.session_id)
 
-        claimed = db.try_begin_process(session_id)
-        if not claimed:
-            logger.warning(
-                "Process rejected: status=409 detail=%s", _MSG_PROCESS_RUNNING
-            )
-            raise HTTPException(409, detail=_MSG_PROCESS_RUNNING)
+        body_overrides: dict = {}
+        if body is not None:
+            body_dict = body.model_dump() if hasattr(body, "model_dump") else body.dict()
+            body_overrides = body_dict
 
-        try:
-            sections_raw = db.get_sections(session_id)
-            if not sections_raw:
-                raise HTTPException(400, "Load sections first")
-
-            body_overrides: dict = {}
-            if body is not None:
-                body_dict = body.model_dump() if hasattr(body, "model_dump") else body.dict()
-                body_overrides = body_dict
-
-            return await _run_in_executor(
-                _run_pipeline_sync, session_id, sections_raw, body_overrides
-            )
-        except HTTPException:
-            db.update_process_status(session_id, "idle")
-            raise
-        except Exception:
-            db.update_process_status(session_id, "idle")
-            raise
+        # The claim, the run and the return to ``idle`` on any failure all happen in the
+        # worker thread (``claim_and_run_pipeline_sync``): the reset survives a cancelled request.
+        return await _run_in_executor(
+            claim_and_run_pipeline_sync, session_id, body_overrides, _run_pipeline_sync
+        )
+    except ProcessAlreadyRunning:
+        logger.warning("Process rejected: status=409 detail=%s", _MSG_PROCESS_RUNNING)
+        raise HTTPException(409, detail=_MSG_PROCESS_RUNNING)
+    except NoSectionsToProcess:
+        logger.warning("Process rejected: status=400 detail=Load sections first")
+        raise HTTPException(400, "Load sections first")
     except HTTPException as exc:
         logger.warning("Process rejected: status=%s detail=%s", exc.status_code, exc.detail)
         raise
