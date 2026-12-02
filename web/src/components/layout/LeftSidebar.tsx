@@ -152,10 +152,16 @@ export function LeftSidebar() {
     berm_threshold: DEFAULT_SETTINGS.berm_threshold,
   });
 
+  // Último bloque `process` sincronizado desde el servidor. Un refetch que devuelve un objeto
+  // `settings` nuevo pero el mismo `process` (p. ej. tras autoguardar tolerancias) no debe
+  // pisar un borrador local de resolución/umbrales; un cambio real del servidor sí se refleja.
+  const serverProcessRef = useRef<ProcessSettings | null>(null);
   useEffect(() => {
-    if (settings?.process) {
-      setProcessSettings(settings.process);
-    }
+    const serverProcess = settings?.process;
+    if (!serverProcess) return;
+    if (serverProcessRef.current && sameSettingsBlock(serverProcessRef.current, serverProcess)) return;
+    serverProcessRef.current = serverProcess;
+    setProcessSettings(serverProcess);
   }, [settings]);
 
   const handleProcessChange = <K extends keyof ProcessSettings>(key: K, value: number) => {
@@ -174,6 +180,7 @@ export function LeftSidebar() {
   const saveTolerances = (tolerances: Tolerances) => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
       updateSettings.mutate({ tolerances });
     }, 400);
   };
@@ -418,13 +425,17 @@ export function LeftSidebar() {
           fullWidth
           onClick={() => {
             if (!settings) return;
+            const hadPendingToleranceTimer = saveTimerRef.current !== null;
             if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
             // Confirmar envía solo los bloques que difieren de lo guardado. El timer de
             // tolerancias se cancela arriba, así que un borrador pendiente va en este mismo PUT.
             const pending: SettingsUpdate = {};
             if (!sameSettingsBlock(processSettings, settings.process)) pending.process = processSettings;
             const tolerances = tolerancesDraftRef.current ?? settings.tolerances;
-            if (!sameSettingsBlock(tolerances, settings.tolerances)) pending.tolerances = tolerances;
+            if (hadPendingToleranceTimer || !sameSettingsBlock(tolerances, settings.tolerances)) {
+              pending.tolerances = tolerances;
+            }
             updateSettings.mutate(pending, {
               onSuccess: () => {
                 setParametersConfirmed(true);
