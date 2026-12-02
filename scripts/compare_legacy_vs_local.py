@@ -18,7 +18,7 @@ en las dos sesiones y compara:
 ``results``            mismas filas; estados idénticos; numéricos con |Δ| <= 1e-6
 ``extraction_cache``   92 + 92 extracciones; |Δ| <= 1e-6
 Excel                  celda a celda (valores, fórmulas, hojas, dimensiones)
-Word / PDF             texto extraído igual
+Word / PDF             texto extraído igual (fecha/hora impresa distinta: informativa)
 imágenes               mismos nombres y cantidad (píxeles: solo informativo)
 DXF                    entidad a entidad, |Δ| <= 1e-6
 mapa de calor          ``cells`` con |Δ| <= 1e-6
@@ -34,7 +34,10 @@ Gravedad:
 * **BLOQUEANTE**: cualquier diferencia de estado de cumplimiento, de estructura (filas, claves,
   nombres o cantidad de imágenes, entidades) o de valor fuera de tolerancia en ``results``,
   ``extraction_cache``, Excel, Word, PDF, DXF y ``cells``; y cualquier error de ejecución.
-* **INFORMATIVA**: píxeles de imágenes, grilla de planta, resto del payload del mapa de calor.
+* **INFORMATIVA**: píxeles de imágenes, grilla de planta, resto del payload del mapa de calor, y
+  en Word/PDF un bloque o página que solo difiere en fecha/hora impresa (cruce de minuto o de día).
+  Antes de comparar Word/PDF se normalizan ``dd/mm/aaaa HH:MM[:SS]``, ``dd/mm/aaaa`` y ``HH:MM``
+  sueltas solo tras una palabra de generación (ver ``normalize_fecha_hora``).
 
 Salida: informe Markdown (``--report``) y código de salida 0 sin discrepancias bloqueantes, 1 con
 ellas, 2 si el script no pudo completar la comparación.
@@ -56,6 +59,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -330,6 +334,45 @@ def png_array(data: bytes):
         return np.asarray(im.convert("RGBA"), dtype=np.int16)
 
 
+# --------------------------------------------------------------------------- fechas y horas impresas
+
+# Las dos corridas pueden cruzar un cambio de minuto o de día: la hora de «calculado en la vista 3D»
+# y la fecha de portada no son datos. Solo se normalizan estas formas: ``dd/mm/aaaa HH:MM[:SS]``,
+# ``dd/mm/aaaa`` y ``HH:MM`` sueltas cuando van tras una palabra de generación («Generado a las
+# 08:15»). Una ``HH:MM`` suelta en cualquier otro contexto es un dato y se compara tal cual.
+FH_MARK, F_MARK, H_MARK = "<FECHA-HORA>", "<FECHA>", "<HORA>"
+_TIEMPO_RE = re.compile(
+    r"(?P<fh>\b\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?\b)"
+    r"|(?P<f>\b\d{2}/\d{2}/\d{4}\b)"
+    r"|(?i:(?P<kw>\b(?:generad[oa]s?|calculad[oa]s?|emitid[oa]s?|impres[oa]s?)\b)"
+    r"(?P<sep>[^\n\d]{0,20}?)\d{1,2}:\d{2}(?::\d{2})?\b)"
+)
+
+
+def fecha_hora_tokens(text: str) -> List[str]:
+    """Fechas y horas impresas en ``text``, tal como aparecen (para los mensajes)."""
+    return [m.group(0) for m in _TIEMPO_RE.finditer(text)]
+
+
+def normalize_fecha_hora(text: str) -> str:
+    """Sustituye fechas y horas impresas por marcadores: textos que solo difieren en ellas quedan iguales."""
+
+    def repl(m: "re.Match[str]") -> str:
+        if m.group("fh"):
+            return FH_MARK
+        if m.group("f"):
+            return F_MARK
+        return f"{m.group('kw')}{m.group('sep')}{H_MARK}"
+
+    return _TIEMPO_RE.sub(repl, text)
+
+
+def first_diff(x: str, y: str) -> Tuple[int, str, str]:
+    """Posición de la primera diferencia y un extracto alrededor de ella en cada texto."""
+    k = next((j for j in range(min(len(x), len(y))) if x[j] != y[j]), min(len(x), len(y)))
+    return k, x[max(0, k - 30):k + 50], y[max(0, k - 30):k + 50]
+
+
 # --------------------------------------------------------------------------- comparadores
 
 
@@ -402,16 +445,28 @@ def compare_word(a: bytes, b: bytes) -> Artifact:
     )
     if len(la) != len(lb):
         art.add(BLOCKING, f"nº de bloques de texto: {len(la)} vs {len(lb)}")
-    shown = 0
-    n_diff = 0
+    shown = n_diff = n_time = 0
     for i, (x, y) in enumerate(zip(la, lb)):
-        if x != y:
-            n_diff += 1
-            if shown < 25:
-                shown += 1
-                art.add(BLOCKING, f"bloque {i}: heredado={fmt(x, 120)} local={fmt(y, 120)}")
+        if x == y:
+            continue
+        nx, ny = normalize_fecha_hora(x), normalize_fecha_hora(y)
+        if nx == ny:  # solo cambió la fecha/hora impresa
+            n_time += 1
+            if n_time <= 25:
+                art.add(INFO, f"bloque {i}: solo difiere la fecha/hora impresa; "
+                              f"heredado={fecha_hora_tokens(x)} local={fecha_hora_tokens(y)}")
+            continue
+        n_diff += 1
+        if shown < 25:
+            shown += 1
+            k, ex, ey = first_diff(nx, ny)
+            art.add(BLOCKING, f"bloque {i}: primera diferencia en el carácter {k} (texto normalizado): "
+                              f"heredado=…{ex!r} local=…{ey!r}")
     if n_diff > shown:
         art.add(BLOCKING, f"…{n_diff - shown} bloques de texto distintos más")
+    if n_time > 25:
+        art.add(INFO, f"…{n_time - 25} bloques más con solo fecha/hora impresa distinta")
+    art.notes.append(f"bloques con solo fecha/hora impresa distinta (informativos): {n_time}")
     if len(ma) != len(mb):
         art.add(BLOCKING, f"imágenes incrustadas: {len(ma)} vs {len(mb)}")
     return art
@@ -427,18 +482,28 @@ def compare_pdf(a: bytes, b: bytes) -> Artifact:
     )
     if len(pa) != len(pb):
         art.add(BLOCKING, f"nº de páginas: {len(pa)} vs {len(pb)}")
-    shown = 0
-    n_diff = 0
+    shown = n_diff = n_time = 0
     for i, (x, y) in enumerate(zip(pa, pb)):
-        if x != y:
-            n_diff += 1
-            if shown < 10:
-                shown += 1
-                k = next((j for j in range(min(len(x), len(y))) if x[j] != y[j]), min(len(x), len(y)))
-                art.add(BLOCKING, f"página {i + 1}: primera diferencia en el carácter {k}: "
-                                  f"heredado=…{x[max(0, k - 30):k + 50]!r} local=…{y[max(0, k - 30):k + 50]!r}")
+        if x == y:
+            continue
+        nx, ny = normalize_fecha_hora(x), normalize_fecha_hora(y)
+        if nx == ny:  # solo cambió la fecha/hora impresa
+            n_time += 1
+            if n_time <= 10:
+                art.add(INFO, f"página {i + 1}: solo difiere la fecha/hora impresa; "
+                              f"heredado={fecha_hora_tokens(x)} local={fecha_hora_tokens(y)}")
+            continue
+        n_diff += 1
+        if shown < 10:
+            shown += 1
+            k, ex, ey = first_diff(nx, ny)
+            art.add(BLOCKING, f"página {i + 1}: primera diferencia en el carácter {k} (texto normalizado): "
+                              f"heredado=…{ex!r} local=…{ey!r}")
     if n_diff > shown:
         art.add(BLOCKING, f"…{n_diff - shown} páginas distintas más")
+    if n_time > 10:
+        art.add(INFO, f"…{n_time - 10} páginas más con solo fecha/hora impresa distinta")
+    art.notes.append(f"páginas con solo fecha/hora impresa distinta (informativas): {n_time}")
     if ia != ib:
         art.add(INFO, f"imágenes por página: {ia} vs {ib}")
     return art
@@ -598,6 +663,47 @@ def self_test() -> List[Tuple[str, bool, str]]:
 
     check("PDF idéntico", compare_pdf(pdf("Cumple 3"), pdf("Cumple 3")), False)
     check("PDF: texto distinto", compare_pdf(pdf("Cumple 3"), pdf("No cumple 3")), True)
+
+    # Fecha/hora impresa (cruce de minuto o de día): no bloquea y queda INFORMATIVA; otra diferencia sí bloquea.
+    def celdas(n: str, stamp: str) -> str:
+        return (f"Celdas por clase — Dentro de tolerancia (≤1 m): {n}, Faltante leve (1–1,8 m): 90. "
+                f"Resultado calculado en la vista 3D ({stamp}).")
+
+    t1, t2 = "02/12/2026 08:15", "02/12/2026 08:16"
+    w_hora = compare_word(word(celdas("2\u202f717", t1)), word(celdas("2\u202f717", t2)))
+    check("Word: mismo texto con distinta hora → 0 bloqueantes", w_hora, False)
+    out.append(("Word: la hora distinta queda INFORMATIVA", w_hora.blocking == 0 and w_hora.info >= 1,
+                f"informativas={w_hora.info}"))
+    check("Word: mismo texto con distinto nº de celdas → bloqueante",
+          compare_word(word(celdas("2\u202f717", t1)), word(celdas("2\u202f716", t1))), True)
+    check("Word: distinto nº de celdas y otra hora → bloqueante",
+          compare_word(word(celdas("2\u202f717", t1)), word(celdas("2\u202f716", t2))), True)
+    check("Word: cambio de día en la portada → 0 bloqueantes",
+          compare_word(word("Fecha 01/12/2026"), word("Fecha 02/12/2026")), False)
+    check("Word: «Generado a las» HH:MM → 0 bloqueantes",
+          compare_word(word("Generado a las 08:15"), word("Generado a las 08:16")), False)
+    check("Word: HH:MM de dato (sin palabra de generación) → bloqueante",
+          compare_word(word("Voladura a las 08:15"), word("Voladura a las 08:16")), True)
+
+    p_t1 = "Resultado calculado en la vista 3D (02/12/2026 08:15); celdas 2717."
+    p_t2 = p_t1.replace("08:15", "08:16")
+    p_hora = compare_pdf(pdf(p_t1), pdf(p_t2))
+    check("PDF: mismo texto con distinta hora → 0 bloqueantes", p_hora, False)
+    out.append(("PDF: la hora distinta queda INFORMATIVA", p_hora.blocking == 0 and p_hora.info >= 1,
+                f"informativas={p_hora.info}"))
+    check("PDF: mismo texto con distinto nº de celdas → bloqueante",
+          compare_pdf(pdf(p_t1), pdf(p_t1.replace("2717", "2716"))), True)
+    check("PDF: distinto nº de celdas y otra hora → bloqueante",
+          compare_pdf(pdf(p_t1), pdf(p_t2.replace("2717", "2716"))), True)
+
+    out.append(("normalización: dd/mm/aaaa HH:MM → <FECHA-HORA>",
+                normalize_fecha_hora("(02/12/2026 08:15)") == "(<FECHA-HORA>)", ""))
+    out.append(("normalización: dd/mm/aaaa → <FECHA>",
+                normalize_fecha_hora("Fecha 02/12/2026") == "Fecha <FECHA>", ""))
+    out.append(("normalización: HH:MM tras «Generado» → <HORA>",
+                normalize_fecha_hora("Generado a las 08:15") == "Generado a las <HORA>", ""))
+    out.append(("normalización: HH:MM de dato no se toca",
+                normalize_fecha_hora("Voladura a las 08:15") == "Voladura a las 08:15", ""))
 
     from PIL import Image
 
@@ -1163,7 +1269,7 @@ class Runner:
         L.append("")
         L.append("## Criterios de gravedad\n")
         L.append("- **Bloqueante**: diferencia de estado de cumplimiento; de estructura (filas, claves, hojas, nombres o cantidad de imágenes, entidades); o de valor fuera de tolerancia en results, extraction_cache, Excel, Word, PDF, DXF y `cells`; o error de ejecución.")
-        L.append("- **Informativa**: píxeles de imágenes (la planta sale de la grilla TPG1, decisión ya tomada), diferencias de la grilla en metros, vértices del parche del mapa de calor (`drape_source=client`) y resto del payload del mapa.")
+        L.append("- **Informativa**: píxeles de imágenes (la planta sale de la grilla TPG1, decisión ya tomada), diferencias de la grilla en metros, vértices del parche del mapa de calor (`drape_source=client`), resto del payload del mapa, y en Word/PDF los bloques o páginas que solo difieren en fecha/hora impresa (`dd/mm/aaaa HH:MM`, `dd/mm/aaaa`, o `HH:MM` tras «generado»/«calculado»).")
         text = "\n".join(L) + "\n"
         Path(a.report).parent.mkdir(parents=True, exist_ok=True)
         Path(a.report).write_text(text, encoding="utf-8")
