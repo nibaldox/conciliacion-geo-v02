@@ -573,12 +573,13 @@ def _rejected_by_pipeline(exc: HTTPException) -> Dict[str, Any]:
 
 
 def _with_saved_settings(observation: Dict[str, Any], to_save: Any) -> Dict[str, Any]:
-    """Add ``saved_settings`` to a failed run only when its overrides were already saved.
+    """Add ``saved_settings`` to a failed run only when its overrides really were saved.
 
-    The run is accepted (and the overrides saved) before the results are written, so a late
-    failure (``process_superseded``, ``topo_changed_during_process``) can leave them saved; the
-    model must know. A run rejected before it started has nothing to report.
+    The overrides are written in the same transaction as the results, so a failed run never has
+    any (``to_save.saved`` is empty); the check stays so the observation can never claim a save
+    that did not happen.
     """
+
     if to_save.saved:
         observation["saved_settings"] = dict(to_save.saved)
     return observation

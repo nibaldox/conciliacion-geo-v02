@@ -963,6 +963,8 @@ def _copy_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     child dicts), so those are copied. The multi-megabyte blast-row lists are
     shared read-only: no audited caller mutates a hole record in place.
     """
+    if not isinstance(settings, dict):  # a corrupt root (null, text, number, list) is "no settings"
+        return {}
     copied = dict(settings)
     for name in ("process", "tolerances", "blast"):
         branch = copied.get(name)
@@ -972,6 +974,14 @@ def _copy_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
                 for key, value in branch.items()
             }
     return copied
+
+
+def _parse_settings_blob(raw: Any) -> Dict[str, Any]:
+    """``sessions.settings`` as a dict; a root that is not a JSON object is ``{}`` (O12C-03)."""
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def save_settings(session_id: str, settings: Dict):
@@ -1026,7 +1036,7 @@ def get_settings(session_id: str) -> Dict:
         if not row or not row["settings"]:
             parsed: Dict[str, Any] = {}
         else:
-            parsed = json.loads(row["settings"])
+            parsed = _parse_settings_blob(row["settings"])
         _SETTINGS_CACHE[key] = (version, parsed)
         _SETTINGS_CACHE.move_to_end(key)
         while len(_SETTINGS_CACHE) > _SETTINGS_CACHE_MAX:
@@ -1094,7 +1104,9 @@ def commit_pipeline_results(
     results: List[Dict],
     total_sections: int,
     run_id: Optional[str] = None,
-) -> None:
+    process_overrides: Optional[Dict[str, Any]] = None,
+    expected_detection: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Save a finished pipeline run if its topography is still the current one (R27 F68A-01).
 
     One ``BEGIN IMMEDIATE`` transaction: the identity taken when the run started
@@ -1107,9 +1119,27 @@ def commit_pipeline_results(
     newer one, or whose lock was released (sections changed, restart) with nobody taking
     over, raises :class:`StaleProcessRunError` and writes nothing (R28 F68AC-03, R29 F68D-02).
     ``complete`` clears the token, so the same run cannot commit twice.
+
+    ``expected_detection`` (the normalised detection options of the SAVED ``process`` block the
+    run started from) is compared, inside the transaction, with the options the stored block
+    gives now: if someone changed the process
+    settings while the run was working the results no longer match them, so the run raises
+    :class:`StaleProcessRunError` and writes nothing. Tolerance / blast edits do not count.
+    ``process_overrides`` (the AI agent's) are merged into ``settings.process`` in the SAME
+    transaction as the results, with one ``settings_version`` bump (the one of ``PUT /settings``);
+    a run that fails or is discarded leaves the settings untouched. Returns the overrides saved
+    (``{}`` when there were none).
     """
+    from fastapi import HTTPException
+
+    from api.detection_options import detection_options_from_settings, saved_process_settings
+
+    overrides = dict(process_overrides or {})
     conn = get_connection()
     try:
+        if overrides:
+            # Old databases: add the version column BEFORE the write transaction (DDL commits).
+            _read_settings_version(conn, session_id)
         conn.execute("BEGIN IMMEDIATE")
         if run_id is not None:
             current = conn.execute(
@@ -1123,6 +1153,31 @@ def commit_pipeline_results(
                 raise StaleProcessRunError(session_id)
         if _topo_identity_in(conn, session_id) != expected_topo:
             raise TopoChangedDuringProcessError(session_id)
+        new_settings: Optional[Dict[str, Any]] = None
+        if overrides or expected_detection is not None:
+            row = conn.execute("SELECT settings FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            try:
+                stored = _parse_settings_blob(row["settings"] if row else None)
+            except ValueError:
+                stored = {}
+            new_settings = dict(stored)
+            try:
+                block = saved_process_settings(stored)
+            except HTTPException:  # a corrupt block: nothing of the run's options can be compared with it
+                block = {}
+                if expected_detection is not None:
+                    raise StaleProcessRunError(session_id) from None
+            merged_block = {**block, **overrides}
+            if expected_detection is not None:
+                # The stored block as it is NOW (not with the overrides on top: they would hide a
+                # concurrent edit of the very keys they replace) against what the run started from.
+                try:
+                    now_detection = detection_options_from_settings(block)
+                except HTTPException:
+                    raise StaleProcessRunError(session_id) from None
+                if now_detection != expected_detection:
+                    raise StaleProcessRunError(session_id)
+            new_settings["process"] = merged_block
         for section_name, ext_type, data in extractions:
             conn.execute(
                 "INSERT OR REPLACE INTO extraction_cache (session_id, section_name, type, data) VALUES (?, ?, ?, ?)",
@@ -1133,6 +1188,12 @@ def commit_pipeline_results(
             conn.execute(
                 "INSERT INTO results (session_id, section_name, data) VALUES (?, ?, ?)",
                 (session_id, row.get("section", ""), json.dumps(row)),
+            )
+        if overrides and new_settings is not None:
+            conn.execute(
+                "UPDATE sessions SET settings = ?, settings_version = COALESCE(settings_version, 0) + 1 "
+                "WHERE id = ?",
+                (json.dumps(new_settings), session_id),
             )
         conn.execute(
             "UPDATE sessions SET process_status = 'complete', current_section = ?, total_sections = ?, "
@@ -1145,6 +1206,9 @@ def commit_pipeline_results(
         raise
     finally:
         conn.close()
+    if overrides:
+        _drop_settings_cache_entry(session_id)
+    return overrides
 
 
 

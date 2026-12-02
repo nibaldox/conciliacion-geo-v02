@@ -1,12 +1,14 @@
-"""O12-02: the overrides of ``run_reconciliation`` are saved when (and only when) the run is accepted.
+"""O12-02 / O12C-01: the overrides of ``run_reconciliation`` are saved WITH the run's results, atomically.
 
 A run launched by the agent with ``resolution`` / ``face_threshold`` / ``berm_threshold`` used those
 values without saving them, so profiles, heatmap, exports and ``PUT .../reconciled`` read other
 settings than the results. Now the EXPLICIT (non-``None``) overrides go to ``settings.process``
-through ``db.save_settings`` (one ``settings_version`` bump) once the run is accepted: claim won,
-sections present, the merged settings valid and the topography available. A run rejected before it
-starts (``process_running``, invalid setting, no sections, missing meshes or local profiles)
-changes nothing. The tool result lists what was saved under ``saved_settings``.
+in the ``BEGIN IMMEDIATE`` transaction of ``db.commit_pipeline_results`` (one ``settings_version``
+bump), after the run id, busy status, topography and detection settings were checked. A run that is
+rejected (``process_running``, invalid setting, no sections, missing meshes or local profiles) or
+fails late (``process_superseded``, ``topo_changed_during_process``, error) changes nothing; a
+process-settings change made while it ran supersedes it. The tool result lists what was saved under
+``saved_settings`` only when it really was.
 """
 
 from __future__ import annotations
@@ -167,3 +169,197 @@ async def test_an_override_replaces_an_invalid_saved_value_and_is_saved(world) -
     result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
     assert result["ok"] is True and result["saved_settings"] == {"resolution": 0.5}
     assert db.get_settings(sid)["process"] == {"resolution": 0.5}
+
+
+# ----------------------------------------------------------------------------- O12C-01: atomic with the results
+
+
+def _during_run(monkeypatch, action) -> None:
+    """Run ``action()`` once, from the pipeline's first cut (the run is then accepted and busy)."""
+    import api.routers.process as process
+
+    real, fired = process._cut_design, []
+
+    def hooked(mesh, section, resolution):
+        if not fired:
+            fired.append(True)
+            action()
+        return real(mesh, section, resolution)
+
+    monkeypatch.setattr(process, "_cut_design", hooked)
+
+
+@pytest.mark.asyncio
+async def test_overrides_are_not_saved_while_the_run_is_in_flight(world, monkeypatch) -> None:
+    sid = world["a"]
+    db.save_settings(sid, {"process": {"face_threshold": 30.0}})
+    seen = []
+    _during_run(monkeypatch, lambda: seen.append(_snapshot(sid)))
+    before = _snapshot(sid)
+    result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert result["ok"] is True and seen == [before]
+
+
+@pytest.mark.asyncio
+async def test_happy_path_saves_results_and_settings_together_with_one_version_bump(world) -> None:
+    sid = world["a"]
+    db.save_settings(sid, {"process": {"face_threshold": 30.0}})
+    version = db.read_settings_version(sid)
+    result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert result["ok"] is True and result["saved_settings"] == {"resolution": 0.5}
+    assert db.get_settings(sid)["process"] == {"face_threshold": 30.0, "resolution": 0.5}
+    assert db.read_settings_version(sid) == version + 1
+    assert db.get_process_status(sid)["status"] == "complete"
+    assert db.get_results(sid)
+
+
+@pytest.mark.asyncio
+async def test_a_late_superseded_run_leaves_the_settings_untouched(world, monkeypatch) -> None:
+    sid = world["a"]
+    db.save_settings(sid, {"process": {"face_threshold": 30.0}})
+    _during_run(monkeypatch, lambda: db.update_process_status(sid, "idle", 0, 0, 0))  # lock released elsewhere
+    before = _snapshot(sid)
+    result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert result["ok"] is False and result["error"] == "process_superseded"
+    assert "saved_settings" not in result
+    assert _snapshot(sid) == before
+    assert not db.get_results(sid)
+
+
+@pytest.mark.asyncio
+async def test_a_topo_change_during_the_run_leaves_the_settings_untouched(world, monkeypatch) -> None:
+    import api.routers.process as process
+
+    sid = world["a"]
+    real = db.commit_pipeline_results
+    monkeypatch.setattr(
+        process.db, "commit_pipeline_results",
+        lambda s, topo, *rest, **kw: real(s, {"local_sha256": "other", "mesh_id": None}, *rest, **kw),
+    )
+    before = _snapshot(sid)
+    result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert result["error"] == "topo_changed_during_process"
+    assert "saved_settings" not in result
+    assert _snapshot(sid) == before
+
+
+@pytest.mark.asyncio
+async def test_an_in_flight_error_leaves_the_settings_untouched(world, monkeypatch) -> None:
+    import api.routers.process as process
+
+    sid = world["a"]
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(process.db, "commit_pipeline_results", boom)
+    before = _snapshot(sid)
+    with pytest.raises(RuntimeError):
+        await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert _snapshot(sid) == before
+    assert db.get_process_status(sid)["status"] == "idle"
+
+
+@pytest.mark.parametrize("which", ["a", "b"])
+@pytest.mark.parametrize("change", [{"resolution": 0.2}, {"face_threshold": 40.0}])
+@pytest.mark.asyncio
+async def test_a_process_settings_put_during_the_agent_run_supersedes_it(world, monkeypatch, which, change) -> None:
+    """Even a PUT of the very key the agent overrides: the user changed the settings mid-run."""
+    sid, client_ = world[which], world["client"]
+    db.save_settings(sid, {"process": {"resolution": 0.1, "face_threshold": 30.0}})
+
+    def put():
+        body = {"resolution": 0.1, "face_threshold": 30.0, **change}  # the panel sends the whole block
+        resp = client_.put(f"{API}/settings", json={"process": body}, headers=_h(sid))
+        assert resp.status_code == 200, resp.text
+
+    _during_run(monkeypatch, put)
+    result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert result["ok"] is False and result["error"] == "process_superseded"
+    assert "saved_settings" not in result
+    stored = db.get_settings(sid)["process"]
+    assert stored["resolution"] == change.get("resolution", 0.1) and stored["resolution"] != 0.5  # only the PUT's
+    assert not db.get_results(sid)
+    assert db.get_process_status(sid)["status"] == "idle"
+
+
+@pytest.mark.asyncio
+async def test_a_panel_put_that_resends_the_same_process_block_does_not_supersede_the_agent_run(
+    world, monkeypatch
+) -> None:
+    """O12C-01 (2): tolerance edit from the side panel re-sends the old process block; the run wins."""
+    sid, client_ = world["a"], world["client"]
+    db.save_settings(sid, {"process": {"resolution": 0.1, "face_threshold": 30.0}})
+
+    def put():
+        resp = client_.put(
+            f"{API}/settings",
+            json={"process": {"resolution": 0.1, "face_threshold": 30.0}, "tolerances": {"bench_height": {"neg": 1.0, "pos": 1.0}}},
+            headers=_h(sid),
+        )
+        assert resp.status_code == 200, resp.text
+
+    _during_run(monkeypatch, put)
+    result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert result["ok"] is True and result["saved_settings"] == {"resolution": 0.5}
+    assert db.get_settings(sid)["process"]["resolution"] == 0.5  # results and settings agree
+    assert db.get_results(sid)
+
+
+@pytest.mark.asyncio
+async def test_a_tolerances_only_put_during_the_agent_run_does_not_invalidate_it(world, monkeypatch) -> None:
+    sid, client_ = world["a"], world["client"]
+
+    def put():
+        resp = client_.put(
+            f"{API}/settings", json={"tolerances": {"bench_height": {"neg": 1.0, "pos": 1.0}}}, headers=_h(sid)
+        )
+        assert resp.status_code == 200, resp.text
+
+    _during_run(monkeypatch, put)
+    result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert result["ok"] is True and result["saved_settings"] == {"resolution": 0.5}
+    stored = db.get_settings(sid)
+    # (A PUT on a session without saved settings stores the defaults of every block, ``process`` too.)
+    assert stored["process"]["resolution"] == 0.5 and stored["tolerances"]["bench_height"] == {"neg": 1.0, "pos": 1.0}
+    assert db.get_results(sid)
+
+
+@pytest.mark.parametrize("which", ["a", "b"])
+def test_a_process_settings_put_during_post_process_supersedes_it(world, monkeypatch, which) -> None:
+    sid, client_ = world[which], world["client"]
+
+    def put():
+        resp = client_.put(f"{API}/settings", json={"process": {"resolution": 0.2}}, headers=_h(sid))
+        assert resp.status_code == 200, resp.text
+
+    _during_run(monkeypatch, put)
+    resp = client_.post(f"{API}/process", headers=_h(sid))
+    assert resp.status_code == 409 and resp.json()["detail"]["code"] == "process_superseded", resp.text
+    assert not db.get_results(sid)
+    assert db.get_settings(sid)["process"]["resolution"] == 0.2
+
+
+def test_a_blast_or_tolerance_put_during_post_process_does_not_supersede_it(world, monkeypatch) -> None:
+    sid, client_ = world["a"], world["client"]
+
+    def put():
+        resp = client_.put(
+            f"{API}/settings",
+            json={"tolerances": {"bench_height": {"neg": 1.0, "pos": 1.0}}, "blast": {"rock_density_tm3": 2.9}},
+            headers=_h(sid),
+        )
+        assert resp.status_code == 200, resp.text
+
+    _during_run(monkeypatch, put)
+    resp = client_.post(f"{API}/process", headers=_h(sid))
+    assert resp.status_code == 200, resp.text
+    assert db.get_results(sid)
+
+
+def test_post_process_body_overrides_are_not_a_settings_change(world) -> None:
+    """The web's per-run body overrides are never saved, so they must not look like a stale run."""
+    sid, client_ = world["a"], world["client"]
+    resp = client_.post(f"{API}/process", json={"resolution": 0.5}, headers=_h(sid))
+    assert resp.status_code == 200, resp.text
+    assert db.get_settings(sid) == {}

@@ -421,32 +421,23 @@ _CURRENT_RUN_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
 
 
 class ProcessOverridesToSave:
-    """Per-run ``process`` overrides that must become the session's settings once the run starts.
+    """Per-run ``process`` overrides that must become the session's settings WITH the run's results.
 
     Handed to :func:`claim_and_run_pipeline_sync` (the AI agent does it, ``POST /process`` does
-    not). The pipeline calls :meth:`commit` at the point where the run is accepted: the claim is
-    won, the sections exist, the merged settings are valid and the topography is available, right
-    before the status becomes ``processing``. ``saved`` stays empty until then, so a run rejected
-    before it starts leaves the settings (and ``settings_version``) untouched.
+    not). Nothing is written when the run starts: the pipeline passes :attr:`values` to
+    :func:`api.database.commit_pipeline_results`, which merges them into ``settings.process`` in
+    the same ``BEGIN IMMEDIATE`` transaction as the results (after the run id, the busy status, the
+    topography and the detection settings were checked) and bumps ``settings_version`` once.
+    ``saved`` stays empty until that transaction commits, so a run that is rejected, superseded or
+    fails leaves the settings untouched (O12C-01).
     """
 
     def __init__(self, values: Dict[str, Any]) -> None:
         self.values: Dict[str, Any] = dict(values)
         self.saved: Dict[str, Any] = {}
 
-    def commit(self, session_id: str) -> None:
-        if not self.values or self.saved:
-            return
-        # Fresh read (not the snapshot the run started with): only ``process`` keys change.
-        current = db.get_settings(session_id)
-        settings = dict(current) if isinstance(current, dict) else {}
-        block = settings.get("process")
-        settings["process"] = {**(block if isinstance(block, dict) else {}), **self.values}
-        db.save_settings(session_id, settings)  # same path as PUT /settings: bumps settings_version
-        self.saved = dict(self.values)
 
-
-#: Overrides to save when the run in this worker thread is accepted (see :class:`ProcessOverridesToSave`).
+#: Overrides to save with the results of the run in this worker thread (see :class:`ProcessOverridesToSave`).
 _PENDING_PROCESS_SAVE: contextvars.ContextVar[Optional[ProcessOverridesToSave]] = contextvars.ContextVar(
     "pipeline_pending_process_save", default=None
 )
@@ -474,7 +465,7 @@ def claim_and_run_pipeline_sync(
     pipeline raises (``HTTPException`` included), after the reset. ``pipeline`` is the
     callable to run (default :func:`_run_pipeline_sync`; the agent handler passes its own
     reference). ``save_overrides`` (optional) is saved into ``settings.process`` only if the run is
-    accepted, see :class:`ProcessOverridesToSave`.
+    committed with the results, see :class:`ProcessOverridesToSave`.
     """
     run_id = db.begin_process_run(session_id)
     if run_id is None:
@@ -562,11 +553,16 @@ def _execute_pipeline_sync(
     # status (run_process then leaves the session at ``idle``).
     topo_source.require_sections(sections)
 
-    # The run is accepted: settings valid, topography available. Per-run overrides that the caller
-    # wants kept (the AI agent's) become the session's settings now, never earlier.
+    # Per-run overrides that the caller wants kept (the AI agent's) are saved together with the
+    # results, never earlier. ``baseline_detection`` is what the SAVED settings the run started from
+    # mean for the detection: ``commit_pipeline_results`` compares it with the stored settings at
+    # commit time, so a process-settings change made while the run worked supersedes it.
     pending_save = _PENDING_PROCESS_SAVE.get()
-    if pending_save is not None:
-        pending_save.commit(session_id)
+    pending_values: Dict[str, Any] = dict(pending_save.values) if pending_save is not None else {}
+    try:
+        baseline_detection: Optional[dict] = detection_options_from_settings(saved_process_settings(settings))
+    except HTTPException:  # the saved value is invalid and a per-run override masks it: nothing to compare
+        baseline_detection = None
 
     # Mark processing started
     db.update_process_status(session_id, "processing", 0, len(sections), 0, run_id)
@@ -658,9 +654,18 @@ def _execute_pipeline_sync(
         safe_results.append(safe_c)
 
     try:
-        db.commit_pipeline_results(
-            session_id, topo_identity, extractions, safe_results, len(sections), run_id=run_id
+        saved = db.commit_pipeline_results(
+            session_id,
+            topo_identity,
+            extractions,
+            safe_results,
+            len(sections),
+            run_id=run_id,
+            process_overrides=pending_values,
+            expected_detection=baseline_detection,
         )
+        if pending_save is not None:
+            pending_save.saved = dict(saved or {})
     except db.StaleProcessRunError:
         logger.warning("Pipeline of session %s discarded: a newer run owns the session", session_id)
         raise HTTPException(

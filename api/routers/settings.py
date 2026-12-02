@@ -104,8 +104,11 @@ def _merged_settings_sync(session_id: str) -> Dict[str, Any]:
     merged: Dict[str, Any] = {}
     for key in defaults:
         if key in stored:
-            if isinstance(defaults[key], dict) and isinstance(stored[key], dict):
-                merged[key] = {**defaults[key], **stored[key]}
+            if isinstance(defaults[key], dict):
+                # A corrupt (null / non-mapping) stored block is not exposed: the defaults stand.
+                merged[key] = (
+                    {**defaults[key], **stored[key]} if isinstance(stored[key], dict) else defaults[key]
+                )
             else:
                 merged[key] = stored[key]
         else:
@@ -157,12 +160,12 @@ async def update_settings(request: Request, body: schemas.SettingsUpdate):
     )
 
     if "process" in body_dict and body_dict["process"] is not None:
-        if "process" not in existing:
+        if not isinstance(existing.get("process"), dict):  # missing, null or corrupt: start over
             existing["process"] = {}
         existing["process"].update(body_dict["process"])
 
     if "tolerances" in body_dict and body_dict["tolerances"] is not None:
-        if "tolerances" not in existing:
+        if not isinstance(existing.get("tolerances"), dict):  # missing, null or corrupt: start over
             existing["tolerances"] = {}
         incoming_tolerances = body_dict["tolerances"]
         incoming_crest_toe = incoming_tolerances.get("crest_toe_deviation")
@@ -186,7 +189,7 @@ async def update_settings(request: Request, body: schemas.SettingsUpdate):
         existing["tolerances"].update(incoming_tolerances)
 
     if "blast" in body_dict and body_dict["blast"] is not None:
-        if "blast" not in existing:
+        if not isinstance(existing.get("blast"), dict):  # missing, null or corrupt: start over
             existing["blast"] = {}
         # Reject non-positive sector densities up front: a ρ of 0/negative
         # would divide-by-zero inside compute_powder_factor. Keep the merge
