@@ -95,3 +95,90 @@ def test_copy_settings_tolerates_a_non_dict() -> None:
     for value in (None, "abc", 123, [1, 2]):
         assert db._copy_settings(value) == {}
     assert json.loads(json.dumps(db._copy_settings({"process": {"a": {"b": 1}}}))) == {"process": {"a": {"b": 1}}}
+
+
+# ----------------------------------------------------------------------------- O12D-03
+
+from .test_process_detection_params import SECTIONS, world  # noqa: E402,F401  (fixture)
+
+BAD_TOLERANCE_BLOCKS = [None, "abc", 5, [1, 2], True]
+MALFORMED_BLOBS = ["{", "{'a': 1}", "not json", '{"process": {"resolution": 0.1}', "\x00\x01"]
+
+
+@pytest.mark.parametrize("block", ["tolerances", "blast"])
+@pytest.mark.parametrize("bad", BAD_TOLERANCE_BLOCKS)
+def test_db_get_settings_hands_out_dict_blocks_or_nothing(client, block, bad) -> None:
+    sid = db.create_session()
+    db.save_settings(sid, {block: bad, "process": {"resolution": 0.2}})
+    stored = db.get_settings(sid)
+    assert isinstance(stored.get(block, {}), dict)
+    assert stored["process"] == {"resolution": 0.2}  # an invalid ``process`` block stays visible (422), not this
+
+
+@pytest.mark.parametrize("which", ["a", "b"])
+@pytest.mark.parametrize("bad", BAD_TOLERANCE_BLOCKS)
+def test_process_and_reconciled_survive_corrupt_tolerances_and_blast(world, which, bad) -> None:
+    sid, client_ = world[which], world["client"]
+    db.save_settings(sid, {"tolerances": bad, "blast": bad})
+    resp = client_.post(f"{API}/process", headers=_h(sid))
+    assert resp.status_code == 200, resp.text
+    assert db.get_results(sid)
+    body = client_.get(f"{API}/process/profiles/0", headers=_h(sid)).json()["benches_topo"]
+    put = client_.put(f"{API}/process/results/0/reconciled", json=body, headers=_h(sid))
+    assert put.status_code == 200, put.text
+    for route in ("blast-correlation", "design-achievement", "proposed-compliance"):
+        got = client_.get(f"{API}/process/{route}", headers=_h(sid))
+        assert got.status_code < 500, (route, got.text)
+
+
+@pytest.mark.parametrize("bad", BAD_TOLERANCE_BLOCKS)
+def test_exports_survive_corrupt_tolerances_and_blast(world, bad) -> None:
+    sid, client_ = world["a"], world["client"]
+    assert client_.post(f"{API}/process", headers=_h(sid)).status_code == 200
+    db.save_settings(sid, {"tolerances": bad, "blast": bad})
+    for route in ("excel", "word", "pdf"):
+        got = client_.get(f"{API}/export/{route}", headers=_h(sid))
+        assert got.status_code == 200, (route, got.text[:300])
+
+
+def test_post_process_body_tolerances_that_are_not_a_mapping_do_not_500(world) -> None:
+    sid, client_ = world["a"], world["client"]
+    for bad in (None, "abc", 5):
+        db.save_settings(sid, {"tolerances": {"bench_height": {"neg": 1.0, "pos": 1.0}}})
+        resp = client_.post(f"{API}/process", json={"tolerances": bad}, headers=_h(sid))
+        assert resp.status_code < 500, resp.text
+
+
+@pytest.mark.parametrize("raw", MALFORMED_BLOBS)
+def test_parse_settings_blob_of_malformed_json_is_empty(raw) -> None:
+    assert db._parse_settings_blob(raw) == {}
+
+
+@pytest.mark.parametrize("raw", MALFORMED_BLOBS)
+def test_every_route_survives_malformed_json_in_the_settings_column(world, raw) -> None:
+    sid, client_ = world["a"], world["client"]
+    _put_raw(sid, raw)
+    assert db.get_settings(sid) == {}
+    assert db.get_settings(sid) == {}  # second read: from the cache
+    got = client_.get(f"{API}/settings", headers=_h(sid))
+    assert got.status_code == 200 and got.json() == _get_default_settings()
+    assert client_.post(f"{API}/process", headers=_h(sid)).status_code == 200
+    assert client_.get(f"{API}/process/profiles/0", headers=_h(sid)).status_code == 200
+    assert client_.get(f"{API}/process/blast-correlation", headers=_h(sid)).status_code < 500
+    from .test_process_detection_params import heatmap
+
+    assert heatmap(world, "a").status_code == 200
+    _put_raw(sid, raw)
+    put = client_.put(f"{API}/settings", json={"process": {"resolution": 0.2}}, headers=_h(sid))
+    assert put.status_code == 200, put.text
+    assert db.get_settings(sid)["process"]["resolution"] == 0.2
+
+
+def test_malformed_settings_during_a_run_do_not_break_the_commit(world, monkeypatch) -> None:
+    """The commit reads the column inside its transaction: unparsable text is ``{}`` there too."""
+    from .test_agent_overrides_persisted import _during_run
+
+    sid, client_ = world["a"], world["client"]
+    _during_run(monkeypatch, lambda: _put_raw(sid, "{"))
+    resp = client_.post(f"{API}/process", headers=_h(sid))
+    assert resp.status_code == 200, resp.text

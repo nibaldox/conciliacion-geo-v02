@@ -966,6 +966,11 @@ def _copy_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(settings, dict):  # a corrupt root (null, text, number, list) is "no settings"
         return {}
     copied = dict(settings)
+    for name in ("tolerances", "blast"):
+        # A null / non-mapping branch is corrupt (O12D-03): nobody reads it, the defaults stand.
+        # (``process`` stays as stored: the detection options answer it with a 422.)
+        if name in copied and not isinstance(copied[name], dict):
+            del copied[name]
     for name in ("process", "tolerances", "blast"):
         branch = copied.get(name)
         if isinstance(branch, dict):
@@ -977,11 +982,42 @@ def _copy_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _parse_settings_blob(raw: Any) -> Dict[str, Any]:
-    """``sessions.settings`` as a dict; a root that is not a JSON object is ``{}`` (O12C-03)."""
+    """``sessions.settings`` as a dict; a root that is not a JSON object, or text that is not JSON, is ``{}``.
+
+    O12C-03 (non-object root) and O12D-03 (malformed text): every reader gets ``{}``, none a 500.
+    """
     if not raw:
         return {}
-    parsed = json.loads(raw)
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):  # JSONDecodeError and bad bytes (UnicodeDecodeError) are ValueErrors
+        return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _stable_json_value(value: Any) -> Any:
+    """``value`` with every number as a float: ``1`` / ``1.0`` / ``0.10`` / ``0.1`` are one value."""
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict):
+        return {str(k): _stable_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_stable_json_value(v) for v in value]
+    return repr(value)
+
+
+def process_block_snapshot(block: Any) -> str:
+    """Stable text of a raw ``process`` block, to detect ANY change of it (O12D-02).
+
+    Key order and number spelling do not matter; a missing block and ``null`` are the same
+    (both mean "defaults"); a corrupt block (text, number, list) keeps its value, so it differs
+    from ``{}``.
+    """
+    return json.dumps(
+        _stable_json_value({} if block is None else block), sort_keys=True, separators=(",", ":"), allow_nan=True
+    )
 
 
 def save_settings(session_id: str, settings: Dict):
@@ -1106,6 +1142,7 @@ def commit_pipeline_results(
     run_id: Optional[str] = None,
     process_overrides: Optional[Dict[str, Any]] = None,
     expected_detection: Optional[Dict[str, Any]] = None,
+    expected_process: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Save a finished pipeline run if its topography is still the current one (R27 F68A-01).
 
@@ -1125,6 +1162,10 @@ def commit_pipeline_results(
     gives now: if someone changed the process
     settings while the run was working the results no longer match them, so the run raises
     :class:`StaleProcessRunError` and writes nothing. Tolerance / blast edits do not count.
+    ``expected_process`` (:func:`process_block_snapshot` of the RAW stored ``process`` block when the
+    run started) is stricter and does not need the block to be valid: any change of the stored block
+    since then, whatever the keys, raises :class:`StaleProcessRunError` (O12D-02). It also covers a run
+    that started over an invalid block that the agent's overrides made valid.
     ``process_overrides`` (the AI agent's) are merged into ``settings.process`` in the SAME
     transaction as the results, with one ``settings_version`` bump (the one of ``PUT /settings``);
     a run that fails or is discarded leaves the settings untouched. Returns the overrides saved
@@ -1154,12 +1195,11 @@ def commit_pipeline_results(
         if _topo_identity_in(conn, session_id) != expected_topo:
             raise TopoChangedDuringProcessError(session_id)
         new_settings: Optional[Dict[str, Any]] = None
-        if overrides or expected_detection is not None:
+        if overrides or expected_detection is not None or expected_process is not None:
             row = conn.execute("SELECT settings FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            try:
-                stored = _parse_settings_blob(row["settings"] if row else None)
-            except ValueError:
-                stored = {}
+            stored = _parse_settings_blob(row["settings"] if row else None)
+            if expected_process is not None and process_block_snapshot(stored.get("process")) != expected_process:
+                raise StaleProcessRunError(session_id)
             new_settings = dict(stored)
             try:
                 block = saved_process_settings(stored)

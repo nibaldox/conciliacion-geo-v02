@@ -485,6 +485,12 @@ def claim_and_run_pipeline_sync(
         _CURRENT_RUN_ID.reset(token)
 
 
+def _tolerances_of(settings: Any) -> dict:
+    """Copy of the saved ``tolerances`` block; a missing, null or non-mapping one is empty (defaults)."""
+    raw = settings.get("tolerances") if isinstance(settings, dict) else None
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
 def _merge_process_cfg(settings: dict, body_overrides: dict) -> dict:
     """Return the saved process settings with per-run overrides applied.
 
@@ -532,9 +538,10 @@ def _execute_pipeline_sync(
     except Exception as exc:
         raise HTTPException(400, f"Error loading meshes: {exc}")
 
-    tolerances = settings.get("tolerances", {})
-
-    tolerances.update(body_overrides.get("tolerances", {}))
+    tolerances = _tolerances_of(settings)
+    override_tolerances = body_overrides.get("tolerances")
+    if isinstance(override_tolerances, dict):
+        tolerances.update(override_tolerances)
 
     # Fall back to DEFAULT_TOLERANCES if no tolerances were provided
     if not tolerances:
@@ -554,15 +561,21 @@ def _execute_pipeline_sync(
     topo_source.require_sections(sections)
 
     # Per-run overrides that the caller wants kept (the AI agent's) are saved together with the
-    # results, never earlier. ``baseline_detection`` is what the SAVED settings the run started from
-    # mean for the detection: ``commit_pipeline_results`` compares it with the stored settings at
-    # commit time, so a process-settings change made while the run worked supersedes it.
+    # results, never earlier. ``baseline_process`` is the SAVED ``process`` block the run started
+    # from: ``commit_pipeline_results`` compares it with the stored block at commit time, so a
+    # process-settings change made while the run worked supersedes it.
     pending_save = _PENDING_PROCESS_SAVE.get()
     pending_values: Dict[str, Any] = dict(pending_save.values) if pending_save is not None else {}
+    # A valid saved block is compared by the options it gives (a PUT that only materialises the
+    # defaults, or re-orders / re-spells the same values, is not a change). An INVALID one, masked by
+    # a per-run override, has no options to compare: its RAW snapshot is (O12D-02), so any change of
+    # the stored block during the run supersedes it.
+    baseline_detection: Optional[dict] = None
+    baseline_process: Optional[str] = None
     try:
-        baseline_detection: Optional[dict] = detection_options_from_settings(saved_process_settings(settings))
-    except HTTPException:  # the saved value is invalid and a per-run override masks it: nothing to compare
-        baseline_detection = None
+        baseline_detection = detection_options_from_settings(saved_process_settings(settings))
+    except HTTPException:
+        baseline_process = db.process_block_snapshot(settings.get("process"))
 
     # Mark processing started
     db.update_process_status(session_id, "processing", 0, len(sections), 0, run_id)
@@ -663,6 +676,7 @@ def _execute_pipeline_sync(
             run_id=run_id,
             process_overrides=pending_values,
             expected_detection=baseline_detection,
+            expected_process=baseline_process,
         )
         if pending_save is not None:
             pending_save.saved = dict(saved or {})
@@ -1080,7 +1094,7 @@ def _update_reconciled_sync(
 
     # Re-run comparison for this section
     settings = db.get_settings(session_id) or {}
-    tolerances = settings.get("tolerances", {})
+    tolerances = _tolerances_of(settings)
     if not tolerances:
         tolerances = {
             "bench_height": DEFAULT_TOLERANCES.bench_height,
@@ -1556,7 +1570,7 @@ def _resolve_blast_correlation_rows(
         return [], sections_raw, resolved_tolerance, temporal_filter, _blast_histogram_values(df_holes)
 
     settings = db.get_settings(session_id) or {}
-    blast = settings.get("blast") or {}
+    blast = settings.get("blast") if isinstance(settings.get("blast"), dict) else {}
     rock_density_tm3 = blast.get("rock_density_tm3")
     height_fallback_m = blast.get("height_fallback_m")
     sector_density = blast.get("sector_density")
@@ -2037,7 +2051,7 @@ def _build_design_achievement_sync(
     rows = _filter_comparisons(unfiltered, sectors, sections, levels, benches)
 
     settings = db.get_settings(session_id) or {}
-    session_tol = (settings.get("tolerances") or {}).get("crest_toe_deviation")
+    session_tol = _tolerances_of(settings).get("crest_toe_deviation")
 
     warnings: List[str] = []
     tolerances_source = "core_default"

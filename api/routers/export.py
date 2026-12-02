@@ -819,7 +819,9 @@ def _legacy_report_inputs(
                 (settings.get("blast_upload_meta") or {}).get("consolidation_report")
                 if holes else None
             ),
-            "crest_toe_tolerance": (settings.get("tolerances") or {}).get("crest_toe_deviation"),
+            "crest_toe_tolerance": (
+                settings["tolerances"] if isinstance(settings.get("tolerances"), dict) else {}
+            ).get("crest_toe_deviation"),
             "sections": plan_inputs.get("sections") or [],
             "mesh_topo": mesh_topo,
             "grid_ref": plan_inputs.get("grid_ref", 0.0),
@@ -885,7 +887,9 @@ def _build_legacy_excel_payload_sync(
     level_selection = _level_bench_selection(results, report_filters)
 
     settings = db.get_settings(session_id) or {}
-    tolerances = settings.get("tolerances", {})
+    tolerances = settings.get("tolerances")
+    if not isinstance(tolerances, dict):  # null / corrupt block: the defaults stand
+        tolerances = {}
 
     # Reconstruct ExtractionResult objects from extraction cache
     sections_raw = db.get_sections(session_id)

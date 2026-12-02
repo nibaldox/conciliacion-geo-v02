@@ -363,3 +363,93 @@ def test_post_process_body_overrides_are_not_a_settings_change(world) -> None:
     resp = client_.post(f"{API}/process", json={"resolution": 0.5}, headers=_h(sid))
     assert resp.status_code == 200, resp.text
     assert db.get_settings(sid) == {}
+
+
+# ----------------------------------------------------------------------------- O12D-02: invalid saved block at the start
+
+
+def _put_raw_settings(sid: str, raw: str) -> None:
+    conn = db.get_connection()
+    try:
+        conn.execute(
+            "UPDATE sessions SET settings = ?, settings_version = COALESCE(settings_version, 0) + 1 WHERE id = ?",
+            (raw, sid),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    db._drop_settings_cache_entry(sid)
+
+
+@pytest.mark.parametrize("which", ["a", "b"])
+@pytest.mark.parametrize("change", [{"resolution": 0.2}, {"resolution": 0.02}, {"face_threshold": 40.0}, {"note": "x"}])
+@pytest.mark.asyncio
+async def test_a_put_during_a_run_started_over_an_invalid_block_supersedes_it(world, monkeypatch, which, change) -> None:
+    """The saved block was invalid but the agent's override made the merge valid: no baseline to compare."""
+    sid, client_ = world[which], world["client"]
+    db.save_settings(sid, {"process": {"resolution": 0.01, "face_threshold": 30.0}})  # 0.01 m: out of range
+
+    def put():
+        stored = dict(db.get_settings(sid)["process"])
+        stored.update(change)
+        db.save_settings(sid, {**db.get_settings(sid), "process": stored})  # any write of the process block
+
+    _during_run(monkeypatch, put)
+    result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert result["ok"] is False and result["error"] == "process_superseded"
+    assert "saved_settings" not in result
+    assert db.get_settings(sid)["process"]["resolution"] == change.get("resolution", 0.01)  # never the agent's 0.5
+    assert not db.get_results(sid)
+    assert db.get_process_status(sid)["status"] == "idle"
+
+
+@pytest.mark.asyncio
+async def test_a_put_through_the_api_during_a_run_over_an_invalid_block_supersedes_it(world, monkeypatch) -> None:
+    sid, client_ = world["a"], world["client"]
+    db.save_settings(sid, {"process": {"resolution": 0.01}})
+
+    def put():
+        resp = client_.put(f"{API}/settings", json={"process": {"face_threshold": 40.0}}, headers=_h(sid))
+        assert resp.status_code == 200, resp.text
+
+    _during_run(monkeypatch, put)
+    result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert result["ok"] is False and result["error"] == "process_superseded"
+    assert not db.get_results(sid)
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_block_that_nobody_touches_still_commits_with_the_override(world, monkeypatch) -> None:
+    sid = world["a"]
+    db.save_settings(sid, {"process": {"resolution": 0.01, "face_threshold": 30.0}})
+    seen = []
+    _during_run(monkeypatch, lambda: seen.append(True))
+    result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+    assert result["ok"] is True and result["saved_settings"] == {"resolution": 0.5}
+    assert db.get_settings(sid)["process"] == {"resolution": 0.5, "face_threshold": 30.0}
+
+
+@pytest.mark.parametrize("which", ["a", "b"])
+@pytest.mark.asyncio
+async def test_reordering_keys_or_rewriting_numbers_is_not_a_change(world, monkeypatch, which) -> None:
+    """Same block with other key order and ``0.10`` for ``0.1``: no false positive (valid and invalid baseline)."""
+    sid = world[which]
+    for start, resend in (
+        ('{"process": {"resolution": 0.1, "face_threshold": 30.0}}', '{"process": {"face_threshold": 30.00, "resolution": 0.10}}'),
+        ('{"process": {"resolution": 0.01, "face_threshold": 30}}', '{"process": {"face_threshold": 30.0, "resolution": 0.010}}'),
+    ):
+        _put_raw_settings(sid, start)
+        with monkeypatch.context() as mp:
+            _during_run(mp, lambda r=resend: _put_raw_settings(sid, r))
+            result = await run_reconciliation(sid, RunReconciliationArgs(resolution=0.5))
+        assert result["ok"] is True, (start, result)
+        assert db.get_settings(sid)["process"]["resolution"] == 0.5
+
+
+def test_process_snapshot_is_stable() -> None:
+    snap = db.process_block_snapshot
+    assert snap({"a": 1, "b": {"x": 0.1, "y": [1, 2.0]}}) == snap({"b": {"y": [1.0, 2], "x": 0.10}, "a": 1.0})
+    assert snap({"a": 1}) != snap({"a": 2})
+    assert snap(None) == snap({}) == snap(None)
+    assert snap("abc") != snap({}) and snap([1]) != snap({})
+    assert snap(True) != snap(1)
