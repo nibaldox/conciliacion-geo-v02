@@ -64,9 +64,9 @@ El archivo no sale del equipo salvo que se active la subida manual (más abajo).
 
 ## Límites conocidos
 
-- **Visor 3D: 600 000 caras.** Si la topografía tiene más caras, el visor dibuja una malla simplificada de 600 000 caras. Los cálculos (cortes, perfiles, estaciones y grilla) usan siempre la malla completa; la simplificada solo sirve para dibujar y para el apoyo visual del mapa de calor. La prueba de fotogramas por segundo (≥ 30 FPS en Chrome y Firefox con GPU) **aún no se ha hecho**. Si no se cumple, el límite baja a 300 000 caras.
-- **Memoria.** El motor wasm no devuelve su memoria al navegador. Por eso cada archivo usa un Worker nuevo, que se termina al cambiar o borrar la topografía. Medido: 95 MiB de wasm para un STL de 41 MB. Un STL de 160 MB no se ha medido. Si el navegador no puede con el archivo, aparece «Memoria insuficiente en este equipo» y la subida manual queda disponible.
-- **Formato.** Solo STL binario. Lo medido llega a 41 MB (829 677 caras). Los archivos mayores no están medidos.
+- **Visor 3D: 600 000 caras.** Si la topografía tiene más caras, el visor dibuja una malla simplificada de 600 000 caras. Los cálculos (cortes, perfiles, estaciones y grilla) usan siempre la malla completa; la simplificada solo sirve para dibujar y para el apoyo visual del mapa de calor. La prueba de fotogramas por segundo se hizo: ≈110 FPS en Chrome y ≈92 en Firefox (órbita, 599 994 caras), por encima de 30. No hace falta bajar a 300 000 caras.
+- **Memoria.** El motor wasm no devuelve su memoria al navegador. Por eso cada archivo usa un Worker nuevo, que se termina al cambiar o borrar la topografía. Medido: 63,75 MiB de wasm con la topografía real de 41 MB, y hasta 227 MiB con un STL de 160 MB. El de 160 MB se midió de forma sintética (cada triángulo del real dividido en 4; 158 MiB), solo en Chrome: con el navegador limitado a 3 GB (todo el navegador, sin swap) carga sin caerse, con pico de ≈1 360 MiB (1 354–1 379). Sobrevive con 1 200 MiB y muere con 1 100 MiB. Si falla al reservar la memoria, aparece «Memoria insuficiente en este equipo»; si falla a mitad de la carga, aparece un error genérico (pendiente de corregir). En ambos casos la subida manual queda disponible.
+- **Formato.** Solo STL binario. Medido con la topografía real de 41 MB (829 677 caras) y con el STL sintético de 160 MB (3 318 708 caras). Los archivos mayores de 160 MB no están medidos.
 - **Tamaños de cuerpo hacia el servidor.**
   - Cada petición de perfiles admite hasta `CONCILIACION_MAX_PROFILE_BODY_MB` (32 MB por defecto). Los lotes grandes se parten solos.
   - Hasta 2 000 secciones por lote y 200 000 nodos por sección. La grilla admite hasta 250 000 nodos.
@@ -74,22 +74,34 @@ El archivo no sale del equipo salvo que se active la subida manual (más abajo).
   - La subida manual de la topografía completa usa el límite general, `CONCILIACION_MAX_UPLOAD_MB` (500 MB por defecto en `core/config.py`).
 - **Almacenamiento bloqueado.** Si el navegador no deja guardar (por ejemplo, con el almacenamiento bloqueado o sin espacio), la topografía queda solo en memoria y hay que cargarla otra vez al recargar la página.
 - **Firefox de Playwright (versión 148).** Ejecuta el wasm unas 7 veces más lento que el Firefox 160 del sistema. La causa no está verificada. Afecta solo a las pruebas automáticas, no al uso normal.
+- **Rendimiento en equipos lentos.** Medido con el STL real de 41 MB (sin contar la pantalla: leer el archivo, calcular su huella y cortar las 92 secciones):
+  - Equipo de referencia (Ryzen 9 9900X), con la app por `https` o `localhost`: 0,40 s en Chrome y 0,49 s en Firefox.
+  - PC lento (el navegador limitado a medio núcleo de CPU): Chrome por `https` o `localhost` tarda 1,13 s. Chrome por `http` con IP de la red y Firefox tardan entre 2,0 y 2,5 s.
+  - El objetivo inicial era 1,5 s. Se aceptó la diferencia porque no cambia ningún resultado.
+  - Recomendación: usar la app por `https` o `localhost`.
+  - Con el flujo completo de la app (desde elegir el archivo hasta ver las 92 secciones en pantalla) el tiempo es mayor: ≈1,0–1,2 s en el equipo de referencia y ≈3,1–3,8 s en el PC lento.
 
 ## Estado de la validación
 
 | Qué | Estado | Fuente |
 |---|---|---|
-| Lectura y corte en el navegador (Chrome, Chromium y Firefox; sin pantalla) | Medido: ≈0,30 s para 41 MB y 92 cortes | Informe F0 (fuera del repositorio) |
-| Paridad de los cortes con Python | Medido: 184/184 bit a bit en el oráculo de F0 | Informe F0 |
-| Huella con `crypto.subtle` | Medido: ≈19 ms para 41 MB | Informe F0 |
-| Equipo lento (cuota de CPU al 50 %) | Medido: 1,12 s para 41 MB (objetivo ≤ 1,5 s) | Informe F0 |
-| Fotogramas del visor con GPU, Chrome y Firefox del sistema | **No medido** (F6.5a) | — |
-| Prueba de extremo a extremo en Chrome y Firefox | **Pendiente** (F6.2) | — |
-| Exportes idénticos antes y después (Excel, Word, PDF, DXF, mapa de calor) | **Pendiente** (F6.3) | — |
-| Lectura desde un archivo real, contexto no seguro (`sha2`), cargas repetidas | **Pendiente** (F6.5b) | — |
-| STL de 160 MB | **Pendiente** (F6.6) | — |
-| Escritorio y versión portable | **Pendiente** (F6.7) | — |
+| Cargar el STL real de 41 MB, calcular la huella y cortar las 92 secciones (sin contar la pantalla), equipo de referencia | **Medido:** 0,40 s en Chrome y 0,49 s en Firefox, con `https` o `localhost`. Por IP de red (sin `https`): 0,71 s en Chrome y 0,50 s en Firefox. Cumple el presupuesto de 0,8 s | F6-rendimiento |
+| Lo mismo en PC lento (el navegador limitado a medio núcleo de CPU) | **Medido:** Chrome con `https` o `localhost`, 1,13 s (cumple el objetivo de 1,5 s). Chrome por IP de red, 1,99 s; Firefox, 2,13 s con `https` y 2,50 s por IP de red. **Límite aceptado** (ver «Límites conocidos») | F6-rendimiento |
+| Flujo completo de la app (desde elegir el archivo hasta ver las 92 secciones) | **Medido:** ≈1,0–1,2 s en el equipo de referencia y ≈3,1–3,8 s en PC lento. No cumple 0,8 s (referencia) ni 1,5 s (PC lento) | F6-rendimiento, F6-remedicion (r2) |
+| Paridad con datos reales (resultados, perfiles, caché de extracción, mapa de calor, Excel, Word, PDF, DXF) | **Cumple:** 0 discrepancias bloqueantes y 1 informativa (una imagen del plano con 0,41 % de píxeles distintos). Diferencia máxima 0 en resultados, perfiles, caché y mapa de calor. Excel idéntico byte a byte; Word, PDF y DXF con el mismo contenido, pero no idénticos byte a byte | F6-paridad |
+| Motor en el navegador: 92 secciones y 459 estaciones del mapa de calor; grilla de planta | **Cumple:** 92 de 92 secciones y 459 de 459 estaciones sin fallos. La grilla tiene la misma forma y máscara que la de referencia; diferencia de altura máxima 0,12 mm (ninguna por encima de 1 mm) | F6-paridad |
+| Visor 3D con 599 994 caras (órbita de 10 s, con ventana) | **Cumple (≥ 30 FPS):** ≈110 FPS en Chrome y ≈92 en Firefox. No hace falta bajar a 300 000 caras | F6-rendimiento |
+| Huella del archivo | **Cumple:** 19 ms con `crypto.subtle` (contexto seguro). Con `sha2` (contexto no seguro): 69 ms en Chrome y 74 ms en Firefox, al 100 %. Igual a `sha256sum` en las 8 corridas | F6-rendimiento |
+| Pausas > 100 ms por la planta del Dashboard | **Cumple:** 0 en la rasterización general y en los 5 zooms (3 corridas, Chrome con contexto seguro). Tarea más larga: 18,5 ms (general) y 26,9 ms (zoom). Las pausas que quedan vienen del arranque, la carga de la topografía, el montaje del Dashboard y la Vista 3D | F6-remedicion (r5) |
+| Memoria con un STL de 160 MB (sintético: cada triángulo del real dividido en 4; 3,3 M de caras, 158 MiB) | **Cumple** con un límite de 3 GiB para todo el navegador, sin swap: carga correcta en ambos contextos, sin cierre por falta de memoria. Pico: 1 354–1 379 MiB. Sobrevive con 1 200 MiB; con 1 100 MiB el sistema cierra el navegador. Solo Chrome | F6-memoria160 |
+| Memoria con un STL de 160 MB si se agota a mitad de la carga | **Pendiente:** la pestaña sigue viva, pero el mensaje es «No se pudo procesar la topografía», no «Memoria insuficiente». Si falla al reservar la memoria, el mensaje es el correcto. Corrección propuesta, no aplicada | F6-memoria160 |
+| Memoria en cargas repetidas (con GC forzado) | **Sin acumulación tras la corrección.** Chrome (contexto seguro, 6 cargas): el proceso renderer se mantiene en ≈373 MiB desde la carga 4. Firefox (contexto seguro): 1050 ± 5 MiB de la carga 5 a la 12. Antes de la corrección, Chrome crecía +31 a +39 MiB por carga. Un solo Worker vivo; 63,75 MiB de wasm constantes | F6-remedicion (r2), F6-rendimiento; Chrome: repeat-chrome-secure-cpu100-gc-after-fix.json |
+| Errores de consola | **Sin errores de la topografía ni del motor.** Quedan 404 de sesión de la app (sin investigar) y avisos del visor 3D | F6-rendimiento, F6-remedicion (r5) |
+| Almacenamiento del navegador bloqueado (sin OPFS ni IndexedDB) | **Cumple:** sin OPFS, la topografía se restaura desde IndexedDB (4 de 4 combinaciones). Sin OPFS ni IndexedDB, la recarga pide el archivo (4 de 4); el aviso se comprobó después de la corrección, solo en Chrome con contexto seguro | F6-rendimiento, F6-remedicion (r2) |
+| Lectura de un archivo real: selector y arrastre | **Medido:** 1,07–1,26 s hasta las 92 secciones, con huella correcta en todas. El arrastre real desde el explorador del sistema **no medido** (se simuló) | F6-rendimiento |
+| Edge | **No medido** (no está instalado en el equipo de pruebas) | F6-rendimiento |
 | Safari | **Sin validar** | — |
+| Escritorio (Electron) y versión portable | **No medido** | F6-rendimiento |
 
 ## Qué hacer si aparece…
 
