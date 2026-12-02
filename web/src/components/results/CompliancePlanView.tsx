@@ -15,7 +15,7 @@ import { planColor, planStatusStrokeDash, sectionParameterPassRate, sectionScore
 export type { PlanColorBy, PlanStatusKey } from './planColors';
 
 import { PlanSurfaceImage } from './PlanSurfaceImage';
-import { PLAN_VIEW_MAX_FACES, createPlanProjection, useSurfaceRaster, projectPlanPoint, sectionPlanPoints, planBounds, type Projection } from './planGeometry';
+import { PLAN_VIEW_MAX_FACES, createPlanProjection, useSurfaceRaster, projectPlanPoint, sectionPlanPoints, planBounds, type PlanViewFrame, type Projection } from './planGeometry';
 
 export { createPlanProjection, projectPlanPoint } from './planGeometry';
 
@@ -97,8 +97,18 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const suppressClick = useRef(false);
   const selectSection = useCallback((name: string, enabled: boolean, keyboard: boolean) => { if (enabled && (keyboard || !suppressClick.current)) onSelectSection?.(name); if (!keyboard) suppressClick.current = false; }, [onSelectSection]);
+  // Píxeles de pantalla (× devicePixelRatio) por unidad del viewBox sin zoom: define la resolución de la imagen de detalle.
+  const [pixelsPerUnit, setPixelsPerUnit] = useState(1);
   const svgRef = useCallback((node: SVGSVGElement | null) => {
     if (!node) return;
+    const measure = () => {
+      const rect = node.getBoundingClientRect();
+      const scale = Math.min(rect.width / 1000, rect.height / 600);
+      if (scale > 0) setPixelsPerUnit(Math.round(scale * (window.devicePixelRatio || 1) * 100) / 100);
+    };
+    measure();
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+    observer?.observe(node);
     const handleWheel = (event: WheelEvent) => {
       event.preventDefault();
       const rect = node.getBoundingClientRect();
@@ -111,7 +121,7 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
       });
     };
     node.addEventListener('wheel', handleWheel, { passive: false });
-    return () => node.removeEventListener('wheel', handleWheel);
+    return () => { node.removeEventListener('wheel', handleWheel); observer?.disconnect(); };
   }, []);
   const topoMeshId = useSession((state) => state.topoMeshId);
   const guideCurve = useSession((state) => state.guideCurve);
@@ -128,7 +138,9 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
   const frameBounds = planBounds(frameLines.flatMap((line) => line.points));
   const [xMin, yMin, xMax, yMax] = frameBounds ?? [];
   const projection = useMemo(() => vertices ? createPlanProjection(vertices, !fullSurface && xMin !== undefined && yMin !== undefined && xMax !== undefined && yMax !== undefined ? [[xMin, yMin], [xMax, yMax]] : [], variant === 'panel') : null, [vertices, fullSurface, xMin, yMin, xMax, yMax, variant]);
-  const raster = useSurfaceRaster(vertices, projection);
+  // Solo la variante hero tiene zoom: con zoom > PLAN_DETAIL_MIN_ZOOM la imagen de detalle cubre el área visible.
+  const detailFrame = useMemo<PlanViewFrame | null>(() => variant === 'hero' ? { x: view.x, y: view.y, width: 1000 / view.zoom, height: 600 / view.zoom, zoom: view.zoom, pixelsPerUnit } : null, [variant, view, pixelsPerUnit]);
+  const raster = useSurfaceRaster(vertices, projection, detailFrame);
   // Section/profile hooks may return fresh wrapper arrays on every render; the
   // coordinate key preserves the cached projections until actual geometry changes.
   const geometryKey = JSON.stringify(lines.map(({ section, points }) => [section.id, points]), (_key, value: unknown) => typeof value === 'number' && !Number.isFinite(value) ? String(value) : value);
