@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Callable, Optional, List, Dict, Any, Tuple
 
 import numpy as np
 import trimesh
@@ -627,6 +627,8 @@ def save_mesh(
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if mesh_type == "topo":
+            _ensure_not_busy_in(conn, session_id)  # R27 F68A-01: the running pipeline reads this surface
         # Remove any existing mesh of same type for this session
         replaced = conn.execute(
             "DELETE FROM meshes WHERE session_id = ? AND type = ?", (session_id, mesh_type)
@@ -790,7 +792,9 @@ def delete_mesh(mesh_id: str) -> bool:
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT session_id FROM meshes WHERE id = ?", (mesh_id,)).fetchone()
+        row = conn.execute("SELECT session_id, type FROM meshes WHERE id = ?", (mesh_id,)).fetchone()
+        if row is not None and row["type"] == "topo" and row["session_id"] is not None:
+            _ensure_not_busy_in(conn, row["session_id"])  # R27 F68A-01
         cursor = conn.execute("DELETE FROM meshes WHERE id = ?", (mesh_id,))
         deleted = cursor.rowcount > 0
         if deleted and row is not None and row["session_id"] is not None:
@@ -1007,6 +1011,96 @@ def get_settings(session_id: str) -> Dict:
 
 
 # --- Process status operations ---
+
+BUSY_STATUSES = ("running", "processing")
+
+
+#: ``detail`` of the 409 the routers answer on :class:`ProcessRunningError` (the web translates the code).
+PROCESS_RUNNING_DETAIL: Dict[str, str] = {
+    "code": "process_running",
+    "message": "Analysis is running; wait for it to finish before changing the topography",
+}
+
+
+class ProcessRunningError(Exception):
+    """A topography change was refused because the pipeline owns the session (R27 F68A-01)."""
+
+
+class TopoChangedDuringProcessError(Exception):
+    """The topography a pipeline started with is no longer the session's current one."""
+
+
+def _ensure_not_busy_in(conn: sqlite3.Connection, session_id: str) -> None:
+    """Raise :class:`ProcessRunningError` while the session is running/processing.
+
+    Always called inside the ``BEGIN IMMEDIATE`` transaction that performs the change,
+    so a pipeline claimed (``try_begin_process``) before the lock is seen here and one
+    claimed after waits for the lock.
+    """
+    row = conn.execute("SELECT process_status FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if row is not None and row["process_status"] in BUSY_STATUSES:
+        raise ProcessRunningError(session_id)
+
+
+def _topo_identity_in(conn: sqlite3.Connection, session_id: str) -> Dict[str, Optional[str]]:
+    local = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
+    mesh = conn.execute(
+        "SELECT id FROM meshes WHERE session_id = ? AND type = 'topo' ORDER BY rowid LIMIT 1", (session_id,)
+    ).fetchone()
+    return {"local_sha256": None if local is None else local["sha256"], "mesh_id": None if mesh is None else mesh["id"]}
+
+
+def get_topo_identity(session_id: str) -> Dict[str, Optional[str]]:
+    """Identity of the session's topography: fingerprint of the local record and id of the server mesh."""
+    conn = get_connection()
+    try:
+        return _topo_identity_in(conn, session_id)
+    finally:
+        conn.close()
+
+
+def commit_pipeline_results(
+    session_id: str,
+    expected_topo: Dict[str, Optional[str]],
+    extractions: List[Tuple[str, str, Dict]],
+    results: List[Dict],
+    total_sections: int,
+) -> None:
+    """Save a finished pipeline run if its topography is still the current one (R27 F68A-01).
+
+    One ``BEGIN IMMEDIATE`` transaction: the identity taken when the run started
+    (``get_topo_identity``) is compared with the current one; on a mismatch nothing is
+    written and :class:`TopoChangedDuringProcessError` is raised (the caller resets the
+    status). Otherwise extraction cache, results and the ``complete`` status land together.
+    """
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if _topo_identity_in(conn, session_id) != expected_topo:
+            raise TopoChangedDuringProcessError(session_id)
+        for section_name, ext_type, data in extractions:
+            conn.execute(
+                "INSERT OR REPLACE INTO extraction_cache (session_id, section_name, type, data) VALUES (?, ?, ?, ?)",
+                (session_id, section_name, ext_type, json.dumps(data)),
+            )
+        conn.execute("DELETE FROM results WHERE session_id = ?", (session_id,))
+        for row in results:
+            conn.execute(
+                "INSERT INTO results (session_id, section_name, data) VALUES (?, ?, ?)",
+                (session_id, row.get("section", ""), json.dumps(row)),
+            )
+        conn.execute(
+            "UPDATE sessions SET process_status = 'complete', current_section = ?, total_sections = ?, "
+            "completed_sections = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (total_sections, total_sections, total_sections, session_id),
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
 
 
 def update_process_status(
@@ -1242,6 +1336,7 @@ def register_topo_local(
         if server_mesh is None and row is not None and row["sha256"] == reg.sha256:
             conn.commit()
             return {"registered": True, "changed": False, "invalidated": False}
+        _ensure_not_busy_in(conn, session_id)  # R27 F68A-01: a real change under a running pipeline
         if server_mesh is not None:
             conn.execute("DELETE FROM meshes WHERE session_id = ? AND type = 'topo'", (session_id,))
         _clear_topo_derived_in(conn, session_id)
@@ -1308,6 +1403,8 @@ def delete_topo_local(session_id: str) -> bool:
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone() is not None:
+            _ensure_not_busy_in(conn, session_id)  # R27 F68A-01
         cursor = conn.execute("DELETE FROM topo_local WHERE session_id = ?", (session_id,))
         existed = cursor.rowcount > 0
         if existed:
@@ -1356,32 +1453,15 @@ def _profile_rows_change_existing(conn: sqlite3.Connection, rows: List[tuple]) -
     return False
 
 
-def save_topo_profiles(
+def _profile_rows(
     session_id: str,
     topo_sha256: str,
     kind: str,
     items: List[TpfItem],
     cutter_version: str,
-    section_names: Optional[Dict[str, str]] = None,
-) -> int:
-    """Upsert raw stage-A profiles (all-or-nothing) and return how many were stored.
-
-    The unique key ignores ``kind``: a ``section`` is never downgraded to
-    ``station`` and a ``station`` is promoted when its ``section`` arrives
-    (C5, rule of ``kind``). ``section_names`` maps ``section_key`` to a display
-    name. ``nodes`` is ``distances ‖ elevations`` as float64 little-endian;
-    ``failed`` items store ``n_nodes = 0`` and no blob. Raises ``ValueError``
-    on a bad ``kind`` or malformed item before touching the database.
-
-    If the upsert really changes the nodes or state of an existing row, the
-    session's persisted heatmaps (``horizontal_deviation_results``) are deleted
-    in the same transaction (W5-C1): their key carries no profile signature, so
-    a stale payload would otherwise be served to an export. Re-saving identical
-    profiles, or adding new keys, keeps them.
-    """
-    if kind not in _TOPO_KINDS:
-        raise ValueError(f"kind must be one of {_TOPO_KINDS}, got {kind!r}")
-    names = section_names or {}
+    names: Dict[str, str],
+) -> List[tuple]:
+    """Parameter tuples of ``_PROFILE_UPSERT``; ``ValueError`` on a malformed item."""
     rows = []
     for item in items:
         if item.status == "failed":
@@ -1410,11 +1490,79 @@ def save_topo_profiles(
                 cutter_version,
             )
         )
-    if not rows:
-        return 0
+    return rows
+
+
+def _require_registered_in(conn: sqlite3.Connection, session_id: str, expected_sha256: str) -> None:
+    """Raise 404/409 unless ``expected_sha256`` is the fingerprint registered right now (caller's transaction)."""
+    row = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
+    if row is None:
+        raise TopoLocalError("topo_local_not_registered")
+    if row["sha256"] != expected_sha256:
+        raise TopoLocalError("topo_fingerprint_mismatch")
+
+
+def _sections_in(conn: sqlite3.Connection, session_id: str) -> List[Dict[str, Any]]:
+    """Configured sections as ``get_sections`` returns them, read on the caller's transaction."""
+    row = conn.execute("SELECT sections FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if not row or not row["sections"]:
+        return []
+    return json.loads(row["sections"])
+
+
+def save_topo_profiles(
+    session_id: str,
+    topo_sha256: str,
+    kind: str,
+    items: List[TpfItem],
+    cutter_version: str,
+    section_names: Optional[Dict[str, str]] = None,
+    *,
+    expected_sha256: Optional[str] = None,
+    authorize: Optional[Callable[[List[Dict[str, Any]]], Tuple[List[TpfItem], Dict[str, str]]]] = None,
+) -> int:
+    """Upsert raw stage-A profiles (all-or-nothing) and return how many were stored.
+
+    The unique key ignores ``kind``: a ``section`` is never downgraded to
+    ``station`` and a ``station`` is promoted when its ``section`` arrives
+    (C5, rule of ``kind``). ``section_names`` maps ``section_key`` to a display
+    name. ``nodes`` is ``distances ‖ elevations`` as float64 little-endian;
+    ``failed`` items store ``n_nodes = 0`` and no blob. Raises ``ValueError``
+    on a bad ``kind`` or malformed item before touching the database.
+
+    ``expected_sha256`` (R27 F68A-02) makes the write conditional, in the same
+    ``BEGIN IMMEDIATE`` transaction, on that being the registered fingerprint:
+    ``TopoLocalError`` ``topo_local_not_registered`` (404) when the record is gone,
+    ``topo_fingerprint_mismatch`` (409) when it changed; nothing is written then, so a
+    stale upload neither overwrites the new fingerprint's rows nor resurrects deleted ones.
+    ``authorize(sections)`` runs in that transaction with the sections read there and
+    returns ``(items, section_names)`` to store (it may raise ``TopoLocalError``): the
+    key authorisation and the write see the same sections.
+
+    If the upsert really changes the nodes or state of an existing row, the
+    session's persisted heatmaps (``horizontal_deviation_results``) are deleted
+    in the same transaction (W5-C1): their key carries no profile signature, so
+    a stale payload would otherwise be served to an export. Re-saving identical
+    profiles, or adding new keys, keeps them.
+    """
+    if kind not in _TOPO_KINDS:
+        raise ValueError(f"kind must be one of {_TOPO_KINDS}, got {kind!r}")
+    rows: List[tuple] = []
+    if authorize is None:
+        rows = _profile_rows(session_id, topo_sha256, kind, items, cutter_version, section_names or {})
+        if not rows and expected_sha256 is None:
+            return 0
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if expected_sha256 is not None:
+            _require_registered_in(conn, session_id, expected_sha256)
+        if authorize is not None:
+            accepted, names = authorize(_sections_in(conn, session_id))
+            rows = _profile_rows(session_id, topo_sha256, kind, accepted, cutter_version, names)
+        if not rows:
+            conn.commit()
+            return 0
         if _profile_rows_change_existing(conn, rows):
             # W5-C1: persisted heatmaps carry no profile signature; stale ones must not be exported.
             conn.execute("DELETE FROM horizontal_deviation_results WHERE session_id = ?", (session_id,))
@@ -1609,13 +1757,31 @@ def count_topo_profiles(
     return total
 
 
-def save_plan_grid(session_id: str, grid: PlanGrid) -> None:
-    """Replace the session's plan grid (one per session; ``z`` stored as float32 LE)."""
+def save_plan_grid(
+    session_id: str,
+    grid: PlanGrid,
+    *,
+    expected_sha256: Optional[str] = None,
+    authorize: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+) -> None:
+    """Replace the session's plan grid (one per session; ``z`` stored as float32 LE).
+
+    ``expected_sha256`` (R27 F68A-02) verifies in the writing ``BEGIN IMMEDIATE`` transaction
+    that it is the registered fingerprint (``topo_local_not_registered`` 404 /
+    ``topo_fingerprint_mismatch`` 409). ``authorize(sections)`` then runs in that same
+    transaction with the sections read there: it checks the grid against the spec the
+    server expects for them (``plan_grid_spec_mismatch`` 409) and may normalise ``grid``.
+    """
     z = np.ascontiguousarray(grid.z, dtype="<f4")
     if z.shape != (grid.ny, grid.nx):
         raise ValueError(f"plan grid z has shape {z.shape}, expected {(grid.ny, grid.nx)}")
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        if expected_sha256 is not None:
+            _require_registered_in(conn, session_id, expected_sha256)
+        if authorize is not None:
+            authorize(_sections_in(conn, session_id))
         conn.execute(
             "INSERT INTO topo_plan_grid (session_id, topo_sha256, grid_key, x0, y0, cell_m, nx, ny, z) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
@@ -1625,6 +1791,9 @@ def save_plan_grid(session_id: str, grid: PlanGrid) -> None:
             (session_id, grid.topo_sha256, grid.grid_key, grid.x0, grid.y0, grid.cell_m, grid.nx, grid.ny, z.tobytes()),
         )
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 

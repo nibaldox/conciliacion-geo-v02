@@ -413,6 +413,10 @@ def _execute_pipeline_sync(
     run per-section work in a ``ThreadPoolExecutor``, persist extractions,
     and return a result dict ready for JSON encoding.
     """
+    # Topography the run starts with (local fingerprint / topo mesh id): the results are only
+    # saved if it is still the current one (R27 F68A-01). Taken BEFORE loading the source.
+    topo_identity = db.get_topo_identity(session_id)
+
     # Load the design mesh and the topography source (raise 400 if missing)
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
@@ -528,23 +532,14 @@ def _execute_pipeline_sync(
                 session_id, "processing", completed, len(sections), completed
             )
 
-    # Persist results
-    # Save extraction cache for each section
+    # Persist results: extraction cache, results and the ``complete`` status in ONE
+    # transaction that first checks the topography is still the one the run started with.
+    extractions: List[tuple] = []
     for idx, sec in enumerate(sections):
         if params_design_list[idx] is not None:
-            db.save_extraction(
-                session_id,
-                sec.name,
-                "design",
-                _extraction_to_dict(params_design_list[idx]),
-            )
+            extractions.append((sec.name, "design", _extraction_to_dict(params_design_list[idx])))
         if params_topo_list[idx] is not None:
-            db.save_extraction(
-                session_id,
-                sec.name,
-                "topo",
-                _extraction_to_dict(params_topo_list[idx]),
-            )
+            extractions.append((sec.name, "topo", _extraction_to_dict(params_topo_list[idx])))
 
     # Make comparison results JSON-safe before saving
     safe_results = []
@@ -552,10 +547,17 @@ def _execute_pipeline_sync(
         safe_c = {k: v for k, v in c.items() if k not in ("bench_design", "bench_real")}
         safe_results.append(safe_c)
 
-    db.save_results(session_id, safe_results)
-    db.update_process_status(
-        session_id, "complete", len(sections), len(sections), len(sections)
-    )
+    try:
+        db.commit_pipeline_results(session_id, topo_identity, extractions, safe_results, len(sections))
+    except db.TopoChangedDuringProcessError:
+        logger.warning("Pipeline of session %s discarded: the topography changed while it ran", session_id)
+        raise HTTPException(
+            409,
+            detail={
+                "code": "topo_changed_during_process",
+                "message": "The topography changed while the analysis was running; run it again",
+            },
+        )
 
     return {
         "status": "complete",

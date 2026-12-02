@@ -26,7 +26,8 @@ import logging
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ValidationError
 
 import api.database as db
 from api._async_db import run_db
@@ -41,6 +42,12 @@ from api.topo_local_service import (
 
 router = APIRouter(prefix="/topo/local", tags=["topo-local"])
 logger = logging.getLogger(__name__)
+
+#: Cap of the ``PUT /topo/local`` body (R27 F68B-04). The registration is a small JSON
+#: (fingerprint, a file name of at most 255 characters, counters, bounds and engine):
+#: well under 4 KiB in practice. ``api.main`` exempts only ``/topo/local/...`` from its
+#: global limit, so this route enforces its own.
+MAX_REGISTER_BODY_BYTES = 16 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +211,37 @@ async def _call(fn, *args):
         return await run_db(fn, *args)
     except TopoLocalError as exc:
         raise _http(exc) from None
+    except db.ProcessRunningError:  # R27 F68A-01: raised inside the writing transaction
+        raise HTTPException(409, detail=db.PROCESS_RUNNING_DETAIL) from None
+
+
+async def _read_limited(request: Request, limit: int) -> bytes:
+    """Read the body in chunks and fail with 413 before holding more than ``limit`` bytes.
+
+    (Routers never import each other, so this is not shared with ``topo_local_upload``.)
+    """
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > limit:
+        raise TopoLocalError("profile_body_too_large", max_bytes=limit)
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > limit:  # check BEFORE growing the buffer
+            raise TopoLocalError("profile_body_too_large", max_bytes=limit)
+        buf += chunk
+    return bytes(buf)
+
+
+async def _read_register(request: Request) -> TopoLocalRegister:
+    """Read the registration body under ``MAX_REGISTER_BODY_BYTES`` (413) and validate it (422)."""
+    try:
+        raw = await _read_limited(request, MAX_REGISTER_BODY_BYTES)
+    except TopoLocalError as exc:
+        raise _http(exc) from None
+    try:
+        return TopoLocalRegister.model_validate_json(raw)
+    except ValidationError as exc:  # same 422 shape FastAPI answers for a body model
+        errors = [{**e, "loc": ("body", *e["loc"])} for e in exc.errors(include_url=False, include_context=False)]
+        raise RequestValidationError(errors) from None
 
 
 # ---------------------------------------------------------------------------
@@ -211,13 +249,26 @@ async def _call(fn, *args):
 # ---------------------------------------------------------------------------
 
 
-@router.put("", response_model=TopoLocalRegisterResponse)
+@router.put(
+    "",
+    response_model=TopoLocalRegisterResponse,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": TopoLocalRegister.model_json_schema()}},
+        }
+    },
+)
 async def register_topo_local(
     request: Request,
-    body: TopoLocalRegister,
     replace: bool = Query(False),
 ) -> Dict[str, bool]:
-    """Register the fingerprint of the topography the browser holds."""
+    """Register the fingerprint of the topography the browser holds.
+
+    409 ``process_running`` while the pipeline runs on the session and the registration
+    would change something; 413 ``profile_body_too_large`` over ``MAX_REGISTER_BODY_BYTES``.
+    """
+    body = await _read_register(request)
     return await _call(_register_sync, _session_id(request), body, replace)
 
 
@@ -262,5 +313,5 @@ async def get_topo_local(request: Request) -> Dict[str, Any]:
 @router.delete("", response_model=TopoLocalDeleteResponse)
 async def delete_topo_local(request: Request) -> Dict[str, bool]:
     """Drop the registration and everything derived from it."""
-    deleted = await run_db(db.delete_topo_local, _session_id(request))
+    deleted = await _call(db.delete_topo_local, _session_id(request))
     return {"deleted": deleted}

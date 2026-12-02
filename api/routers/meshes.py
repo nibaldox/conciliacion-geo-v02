@@ -1331,6 +1331,8 @@ async def upload_mesh(
         )
     except HTTPException:
         raise
+    except db.ProcessRunningError:
+        raise HTTPException(409, detail=db.PROCESS_RUNNING_DETAIL) from None
     except Exception as exc:
         raise HTTPException(400, f"Error loading mesh: {exc}")
     finally:
@@ -1448,6 +1450,9 @@ async def confirm_dxf(request: Request, body: DxfImportConfirmation):
     except HTTPException:
         dxf_uploads.release(body.upload_id, session_id)
         raise
+    except db.ProcessRunningError:
+        dxf_uploads.release(body.upload_id, session_id)
+        raise HTTPException(409, detail=db.PROCESS_RUNNING_DETAIL) from None
     except Exception as exc:
         dxf_uploads.release(body.upload_id, session_id)
         raise HTTPException(422, str(exc))
@@ -1726,7 +1731,10 @@ async def mesh_horizontal_deviation(
 async def delete_mesh(request: Request, mesh_id: str):
     """Delete a stored mesh."""
     await _require_owned_mesh(request, mesh_id)
-    deleted = await run_db(db.delete_mesh, mesh_id)
+    try:
+        deleted = await run_db(db.delete_mesh, mesh_id)
+    except db.ProcessRunningError:
+        raise HTTPException(409, detail=db.PROCESS_RUNNING_DETAIL) from None
     if not deleted:
         raise HTTPException(404, "Mesh not found")
     return {"message": "Mesh deleted"}
