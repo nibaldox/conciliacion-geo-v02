@@ -1,6 +1,6 @@
 import { renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PLAN_RASTER_FACES_PER_SLICE, PLAN_RASTER_MAX_SIDE, createMeshRaster, placeMeshRaster, surfaceFaceColor, useSurfaceRaster, type Projection } from '../planGeometry';
+import { PLAN_DETAIL_CACHE_SIZE, PLAN_RASTER_FACES_PER_SLICE, PLAN_RASTER_MAX_SIDE, createDetailRaster, createMeshRaster, placeMeshRaster, surfaceFaceColor, useSurfaceRaster, yieldToMain, type Projection } from '../planGeometry';
 
 // Subconjunto determinista de la malla real (semilla 71, 5000 caras).
 // eslint-disable-next-line no-loss-of-precision
@@ -337,5 +337,94 @@ describe('plan raster with flat faces', () => {
     expect(withNeither.filter((call) => call.startsWith('fillRect('))).toHaveLength(4);
     const withEmpty = await rasterCalls({ x, y, z, flatFaces: new Uint32Array(0), faces: [] });
     expect(withEmpty.filter((call) => call.startsWith('fillRect('))).toHaveLength(4);
+  });
+});
+
+// --- F68B-07: limpieza del rasterizador (señal ya abortada, canvas, puertos, registro) ---------
+
+/** `scheduler.yield` que ejecuta `onYield(n)` en la n-ésima cesión (n = 1 tras el primer tramo). */
+function yieldHookFor(onYield: (n: number) => void) {
+  let n = 0;
+  vi.stubGlobal('scheduler', { yield: () => { onYield(++n); return Promise.resolve(); } });
+}
+
+describe('limpieza del rasterizador (F68B-07)', () => {
+  it('una señal ya abortada no suma consumidor a una malla en curso: cancelar al dueño la detiene', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const mesh = bigMesh(10 * PLAN_RASTER_FACES_PER_SLICE);
+      const owner = new AbortController();
+      const dead = new AbortController();
+      dead.abort();
+      let late: Promise<unknown> | undefined;
+      yieldHookFor((n) => { if (n === 1) { late = createMeshRaster(mesh, dead.signal); owner.abort(); } });
+      const first = createMeshRaster(mesh, owner.signal);
+      expect(await first).toBeNull();
+      expect(await late).toBeNull();
+      expect(stats.toBlob).toBe(0);
+    } finally { restore(); }
+  });
+
+  it('lo mismo para el detalle: una señal ya abortada no suma consumidor a un detalle en curso', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const mesh = bigMesh(10 * PLAN_RASTER_FACES_PER_SLICE);
+      const request = { bounds: [0, 0, 100, 100] as [number, number, number, number], width: 100, height: 100 };
+      const owner = new AbortController();
+      const dead = new AbortController();
+      dead.abort();
+      let late: Promise<unknown> | undefined;
+      yieldHookFor((n) => { if (n === 1) { late = createDetailRaster(mesh, request, dead.signal); owner.abort(); } });
+      const first = createDetailRaster(mesh, request, owner.signal);
+      expect(await first).toBeNull();
+      expect(await late).toBeNull();
+      expect(stats.toBlob).toBe(0);
+    } finally { restore(); }
+  });
+
+  it('al cancelar libera el canvas (width = height = 0) igual que al terminar', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const controller = new AbortController();
+      yieldHookFor((n) => { if (n === 2) controller.abort(); });
+      expect(await createMeshRaster(bigMesh(10 * PLAN_RASTER_FACES_PER_SLICE), controller.signal)).toBeNull();
+      expect(stats.canvases).toHaveLength(1);
+      expect(stats.canvases[0]).toMatchObject({ width: 0, height: 0 });
+    } finally { restore(); }
+  });
+
+  it('yieldToMain cierra los dos puertos de su MessageChannel', async () => {
+    vi.stubGlobal('scheduler', undefined);
+    const closed: string[] = [];
+    class FakeChannel {
+      readonly port1 = { onmessage: null as null | (() => void), close: () => { closed.push('port1'); } };
+      readonly port2 = { postMessage: () => { queueMicrotask(() => this.port1.onmessage?.()); }, close: () => { closed.push('port2'); } };
+    }
+    vi.stubGlobal('MessageChannel', FakeChannel);
+    await yieldToMain();
+    expect(closed.sort()).toEqual(['port1', 'port2']);
+  });
+
+  it('evictDetails desregistra la URL del detalle desalojado del FinalizationRegistry', async () => {
+    const registered: { token: unknown }[] = [];
+    const unregistered: unknown[] = [];
+    class FakeRegistry {
+      register(_target: object, _held: string, token?: unknown) { registered.push({ token }); }
+      unregister(token: unknown) { unregistered.push(token); return true; }
+    }
+    vi.stubGlobal('FinalizationRegistry', FakeRegistry);
+    // El módulo fija el registro al cargarse: se recarga con el registro falso.
+    vi.resetModules();
+    const fresh = await import('../planGeometry');
+    const { restore } = installFakeCanvas();
+    try {
+      const mesh = bigMesh(5);
+      for (let i = 0; i <= PLAN_DETAIL_CACHE_SIZE; i++) {
+        expect(await fresh.createDetailRaster(mesh, { bounds: [0, 0, 100, 100], width: 50 + i, height: 50 + i })).not.toBeNull();
+      }
+      expect(registered).toHaveLength(PLAN_DETAIL_CACHE_SIZE + 1);
+      expect(unregistered).toHaveLength(1);
+      expect(unregistered[0]).toBe(registered[0]!.token);
+    } finally { restore(); }
   });
 });

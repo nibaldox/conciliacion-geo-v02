@@ -160,7 +160,7 @@ export function yieldToMain(): Promise<void> {
   if (typeof MessageChannel === 'function') {
     return new Promise((resolve) => {
       const channel = new MessageChannel();
-      channel.port1.onmessage = () => { channel.port1.close(); resolve(); };
+      channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
       channel.port2.postMessage(null);
     });
   }
@@ -274,13 +274,15 @@ async function drawRaster(vertices: VerticesResponse, entry: RasterEntry, reques
       context.fillRect(points[2 * i]!, points[2 * i + 1]!, 2, 2);
     });
   }
-  if (!completed) return null;
+  if (!completed) { canvas.width = 0; canvas.height = 0; return null; } // cancelado: libera el bitmap como al terminar
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   canvas.width = 0; canvas.height = 0; // libera la memoria del bitmap
   if (!blob || entry.cancelled) return null;
   const url = URL.createObjectURL(blob);
-  rasterUrls?.register(vertices, url);
-  return { url, bounds: [bx0, by0, bx1, by1], width, height };
+  const raster: MeshRaster = { url, bounds: [bx0, by0, bx1, by1], width, height };
+  // El objeto `raster` es el token de desregistro: `evictDetails` lo usa al revocar la URL.
+  rasterUrls?.register(vertices, url, raster);
+  return raster;
 }
 
 /** Un consumidor más de `entry`: cancela el trabajo cuando todos los que pueden cancelar abortan. */
@@ -317,7 +319,7 @@ function startEntry(vertices: VerticesResponse, request: RasterRequest, forget: 
 export function createMeshRaster(vertices: VerticesResponse, signal?: AbortSignal): Promise<MeshRaster | null> {
   let entry = rasterCache.get(vertices);
   if (entry?.done) return entry.promise;
-  if (signal?.aborted && (!entry || entry.refs === 0)) return Promise.resolve(null);
+  if (signal?.aborted) return Promise.resolve(null); // ya cancelada: no suma consumidor (ni `refs`)
   if (!entry) {
     const extent = meshExtent(vertices);
     if (!extent) return Promise.resolve(null);
@@ -349,7 +351,7 @@ function evictDetails(cache: Map<string, RasterEntry>): void {
     const oldest = [...cache.entries()].find(([, entry]) => entry.done);
     if (!oldest) return;
     cache.delete(oldest[0]);
-    if (oldest[1].raster) { revokedRasters.add(oldest[1].raster); URL.revokeObjectURL(oldest[1].raster.url); }
+    if (oldest[1].raster) { revokedRasters.add(oldest[1].raster); rasterUrls?.unregister(oldest[1].raster); URL.revokeObjectURL(oldest[1].raster.url); }
   }
 }
 
@@ -366,7 +368,7 @@ export function createDetailRaster(vertices: VerticesResponse, request: RasterRe
   const key = detailKey(request);
   let entry = store.get(key);
   if (entry?.done && entry.raster && !revokedRasters.has(entry.raster)) { peekDetailRaster(vertices, request); return entry.promise; }
-  if (signal?.aborted && (!entry || entry.refs === 0)) return Promise.resolve(null);
+  if (signal?.aborted) return Promise.resolve(null); // ya cancelado: no suma consumidor (ni `refs`)
   if (!entry) {
     entry = startEntry(vertices, request, (created) => { if (store.get(key) === created) store.delete(key); }, () => evictDetails(store));
     store.set(key, entry);

@@ -312,7 +312,13 @@ export function setupEngineWorker(scope: EngineWorkerScope, deps: EngineWorkerDe
           /* ya liberada */
         }
       }
-      if (stream && !streamDone) stream.free();
+      if (stream && !streamDone) {
+        try {
+          stream.free();
+        } catch {
+          /* ya liberada: no enmascara el error original */
+        }
+      }
     }
   }
 
