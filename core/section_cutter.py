@@ -272,6 +272,17 @@ def cut_section_nodes(
     return NodeCut(distances=profile_distances, elevations=profile_elevations)
 
 
+#: Tope de puntos densos de la etapa B. El contrato acota la ventana de una sección
+#: a 2 × 10 000 m (``length_up``/``length_down`` ≤ 10 000 m) y la densificación usa
+#: 0,1 m: ≤ 200 000 pasos más 1 punto por nodo (≤ 200 000 nodos, C3). 1 000 000
+#: deja un margen de 2,5× sobre el peor caso legítimo (≈ 400 000).
+MAX_DENSE_POINTS = 1_000_000
+
+
+class ProfileDensificationError(ValueError):
+    """La densificación de la etapa B es imposible o desmesurada (span no finito/gigante)."""
+
+
 def finish_profile_from_nodes(
     distances,
     elevations,
@@ -283,7 +294,9 @@ def finish_profile_from_nodes(
 
     Inputs are copied (read-only arrays, e.g. ``np.frombuffer`` of a BLOB, are
     accepted and never mutated). Raises ``ValueError`` if there are fewer than
-    two nodes, the lengths differ, or any value is not finite.
+    two nodes, the lengths differ, or any value is not finite, and its subclass
+    :class:`ProfileDensificationError` if a span is not finite or the dense
+    profile would exceed :data:`MAX_DENSE_POINTS` points.
     """
     profile_distances = np.array(distances, dtype=float, copy=True)
     profile_elevations = np.array(elevations, dtype=float, copy=True)
@@ -319,6 +332,21 @@ def finish_profile_from_nodes(
             reversal_normalized = reversal_normalized or excursion > endpoint_tolerance + 1.0e-9
         else:
             highest_distance = current_distance
+
+    # Antes de iterar: spans finitos y número total de puntos acotado (nunca un bucle
+    # de 1e10 pasos ni un ``OverflowError`` por ``d1 - d0`` = inf).
+    with np.errstate(over="ignore", invalid="ignore"):
+        spans = np.diff(profile_distances)
+        if not np.all(np.isfinite(spans)):
+            raise ProfileDensificationError("profile span is not finite")
+        if resolution > 0:
+            planned = np.maximum(1.0, np.ceil(spans / resolution)).sum() + 1.0
+        else:
+            planned = float(len(profile_distances))
+    if not np.isfinite(planned) or planned > MAX_DENSE_POINTS:
+        raise ProfileDensificationError(
+            f"densified profile would exceed {MAX_DENSE_POINTS} points"
+        )
 
     dense_distances = [float(profile_distances[0])]
     dense_elevations = [float(profile_elevations[0])]

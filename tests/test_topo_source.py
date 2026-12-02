@@ -422,3 +422,19 @@ def test_resolve_reraises_other_errors_and_missing_record(api_isolated_db, sessi
     with pytest.raises(HTTPException) as err2:
         resolve_topo_source("vacia", not_uploaded)
     assert err2.value.status_code == 400 and err2.value.detail == "topo mesh not uploaded"
+
+
+@pytest.mark.parametrize("dist", [[0.0, 1.0e9], [-1.0e308, 1.0e308]])
+def test_stored_source_turns_absurd_spans_into_a_failed_cut(session, dist):
+    from api.topo_source import StoredTopoSource
+
+    sec = SectionLine("ABS", np.array([200.0, 200.0]), 0.0, 100.0, "X")
+    key = section_wire(sec)["section_key"]
+    db.save_topo_profiles(
+        SID, SHA, "section",
+        [TpfItem(section_key=key, status="ok", warnings=[], distances=np.array(dist), elevations=np.array([0.0, 1.0]))],
+        CUTTER_VERSION, section_names={key: "ABS"},
+    )
+    out = StoredTopoSource(session).cut(sec)  # no lanza ni cuelga
+    assert out.profile is None
+    assert out.warnings == ("section_cut_error",)

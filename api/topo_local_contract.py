@@ -48,10 +48,10 @@ import math
 import re
 import struct
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional, Sequence
+from typing import Annotated, Any, Literal, Optional, Sequence
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 # --------------------------------------------------------------------------- C1
 
@@ -66,6 +66,14 @@ PLAN_GRID_MAX_NODES = 250_000  # report_surface.py
 MAX_PROFILE_ITEMS = 2000  # = heatmap_max_cuts 1600 + secciones
 MAX_NODES_PER_ITEM = 200_000
 MAX_PROFILE_BODY_MB = 32  # CONCILIACION_MAX_PROFILE_BODY_MB
+#: Cota superior de los enteros del registro (``size_bytes``, ``n_vertices``,
+#: ``n_faces``): el mayor entero exacto en JavaScript (``Number.MAX_SAFE_INTEGER``).
+#: Está muy por encima de cualquier malla real (STL de cientos de MB, decenas de
+#: millones de caras) y muy por debajo del ``INTEGER`` de SQLite (2**63 - 1).
+MAX_REGISTER_INT = 2**53 - 1
+MAX_ENGINE_VERSION_CHARS = 64
+MAX_FILENAME_CHARS = 255
+MAX_WARNING_CHARS = 64  # el aviso más largo de la etapa A mide < 40
 ENGINE_FP_MODE = 26  # modo de coma flotante del motor (congelado por F0)
 
 CONTRACT_NAME = "section-nodes.v1"  # cabecera TPF1 ``contract``
@@ -129,21 +137,31 @@ class TopoBounds(BaseModel):
     zmin: float
     zmax: float
 
+    @model_validator(mode="after")
+    def _ordered(self) -> "TopoBounds":
+        for axis in "xyz":
+            if getattr(self, f"{axis}min") > getattr(self, f"{axis}max"):
+                raise ValueError(f"bounds: {axis}min must be <= {axis}max")
+        return self
+
 
 class EngineInfo(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     kind: Literal["wasm"]
-    version: str = Field(min_length=1)
+    version: str = Field(min_length=1, max_length=MAX_ENGINE_VERSION_CHARS)
     fp_mode: int = ENGINE_FP_MODE
 
 
 class TopoLocalRegister(BaseModel):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    filename: str = Field(min_length=1, max_length=255)
-    size_bytes: int = Field(gt=0)
-    n_vertices: int = Field(gt=0)
-    n_faces: int = Field(gt=0)
+    # Sin caracteres de control (``\x00``-``\x1f``, ``\x7f``): rompen Excel/Word (XML).
+    filename: Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f]+$")] = Field(
+        min_length=1, max_length=MAX_FILENAME_CHARS
+    )
+    size_bytes: int = Field(gt=0, le=MAX_REGISTER_INT)
+    n_vertices: int = Field(gt=0, le=MAX_REGISTER_INT)
+    n_faces: int = Field(gt=0, le=MAX_REGISTER_INT)
     bounds: TopoBounds
     engine: EngineInfo
 
@@ -309,6 +327,8 @@ def validate_batch(batch: TpfBatch) -> None:
         seen.add(it.section_key)
         if not isinstance(it.warnings, list) or not all(isinstance(w, str) for w in it.warnings):
             raise _bad("warnings must be a list of strings")
+        if len(it.warnings) > len(STAGE_A_FAILURE_WARNINGS) or any(len(w) > MAX_WARNING_CHARS for w in it.warnings):
+            raise _bad("item carries too many or too long warnings")
         d, z = it.distances, it.elevations
         if d.ndim != 1 or z.ndim != 1 or len(d) != len(z):
             raise _bad("distances and elevations must be 1-D arrays of equal length")
@@ -319,6 +339,8 @@ def validate_batch(batch: TpfBatch) -> None:
             if not set(it.warnings) <= set(STAGE_A_FAILURE_WARNINGS):
                 raise _bad("failed item carries a warning that is not a stage A failure")
         elif it.status == "ok":
+            if it.warnings:
+                raise _bad("ok item must not carry warnings (stage A emits none)")
             if n < 2:
                 raise _bad("ok item needs n >= 2")
             if n > MAX_NODES_PER_ITEM:
@@ -363,6 +385,11 @@ def parse_tpf1(body, *, max_body_bytes: Optional[int] = None) -> TpfBatch:
     block = np.frombuffer(buf, dtype="<f8", offset=start) if block_bytes else np.empty(0, "<f8")
 
     items: list[TpfItem] = []
+    # Los ítems ``ok`` ocupan intervalos [off, off + 2n) disjuntos y crecientes (como
+    # emiten ``encode_tpf1`` y ``encodeTpf1``): así sum(2n) <= block.size y ningún
+    # ítem reutiliza el rango de otro (amplificación de memoria con offsets solapados).
+    # Se comprueba ANTES de copiar (``astype``) para fallar sin reservar memoria.
+    cursor = 0
     for raw in header["items"]:
         if not isinstance(raw, dict):
             raise _bad("each item must be an object")
@@ -372,11 +399,16 @@ def parse_tpf1(body, *, max_body_bytes: Optional[int] = None) -> TpfBatch:
             raise _bad("item n and offset must be non-negative integers")
         if not isinstance(raw["warnings"], list):
             raise _bad("item warnings must be a list")
+        if len(raw["warnings"]) > len(STAGE_A_FAILURE_WARNINGS):
+            raise _bad("item carries too many warnings")
         if raw["status"] == "ok":
             if n > MAX_NODES_PER_ITEM:
                 raise _bad(f"item has too many nodes (max {MAX_NODES_PER_ITEM})")
             if off + 2 * n > block.size:
                 raise _bad("item offset + 2n falls outside the f64 block")
+            if off < cursor:
+                raise _bad("ok items must use disjoint f64 ranges in increasing offset order")
+            cursor = off + 2 * n
             dist = block[off : off + n].astype(np.float64)
             elev = block[off + n : off + 2 * n].astype(np.float64)
         elif raw["status"] == "failed":
@@ -545,7 +577,7 @@ def encode_tpg1(grid: PlanGrid) -> bytes:
 __all__: Sequence[str] = [
     "CUTTER_VERSION", "TPF1_MAGIC", "TPG1_MAGIC", "ENDPOINT_TOLERANCE_M", "NODE_DISTANCE_DECIMALS",
     "MERGE_SCALE", "PROFILE_RESOLUTION_M", "PLAN_GRID_MAX_NODES", "MAX_PROFILE_ITEMS",
-    "MAX_NODES_PER_ITEM", "MAX_PROFILE_BODY_MB", "ENGINE_FP_MODE", "CONTRACT_NAME",
+    "MAX_NODES_PER_ITEM", "MAX_REGISTER_INT", "MAX_ENGINE_VERSION_CHARS", "MAX_PROFILE_BODY_MB", "ENGINE_FP_MODE", "CONTRACT_NAME",
     "PLAN_GRID_CONTRACT_NAME", "DEFAULT_MAX_PROFILE_BODY_BYTES", "STAGE_A_FAILURE_WARNINGS",
     "ERROR_CODES", "ERROR_STATUS", "TopoLocalError", "TopoBounds", "EngineInfo", "TopoLocalRegister",
     "section_key", "plan_grid_key", "TpfItem", "TpfBatch", "PlanGrid", "validate_batch", "parse_tpf1",

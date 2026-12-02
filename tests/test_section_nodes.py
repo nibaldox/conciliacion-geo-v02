@@ -478,3 +478,40 @@ def test_real_stage_b_counts_and_legacy_parity(real_data):
     for section, composed in zip(sections, finished):
         _assert_same_diagnostics(composed, legacy_cut_mesh_with_section_diagnostics(mesh, section))
         _assert_same_diagnostics(composed, cut_mesh_with_section_diagnostics(mesh, section))
+
+
+def test_finish_rejects_huge_span_without_looping():
+    # ataque F68B-02: distancias finitas pero gigantes
+    import time
+
+    from core.section_cutter import ProfileDensificationError
+
+    t0 = time.perf_counter()
+    with pytest.raises(ProfileDensificationError):
+        finish_profile_from_nodes([0.0, 1.0e9], [0.0, 1.0])
+    assert time.perf_counter() - t0 < 1.0
+
+
+def test_finish_rejects_non_finite_span():
+    from core.section_cutter import ProfileDensificationError
+
+    with pytest.raises(ProfileDensificationError):
+        finish_profile_from_nodes([-1.0e308, 1.0e308], [0.0, 1.0])  # d1 - d0 = inf
+    with pytest.raises(ProfileDensificationError):
+        finish_profile_from_nodes([-1.0e308, 0.0, 1.0e308], [0.0, 1.0, 2.0])  # 2.º tramo finito, suma inf
+    # un retroceso enorme no es densificación: sigue siendo geometría ambigua
+    reversed_ = finish_profile_from_nodes([0.0, 1.0, 1.0e308, -1.0e308], [0.0, 1.0, 2.0, 3.0])
+    assert reversed_.profile is None and reversed_.warnings == ("ambiguous_profile_geometry",)
+
+
+def test_densification_error_is_a_value_error():
+    from core.section_cutter import MAX_DENSE_POINTS, ProfileDensificationError
+
+    assert issubclass(ProfileDensificationError, ValueError)
+    assert MAX_DENSE_POINTS >= 2 * 20000 / 0.1  # ventana máx. 2 × 10 000 m a 0,1 m
+
+
+def test_finish_accepts_the_widest_legitimate_window():
+    # 20 000 m (2 × 10 000 m, tope del contrato de secciones) a 0,1 m → 200 001 puntos
+    result = finish_profile_from_nodes([-10000.0, 10000.0], [0.0, 1.0])
+    assert result.profile is not None and len(result.profile.distances) == 200_001

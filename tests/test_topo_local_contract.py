@@ -199,6 +199,54 @@ def test_register_model_validates():
             c.TopoLocalRegister(**{**ok, **patch})
 
 
+_REG_OK = dict(
+    sha256=SHA,
+    filename="topo.stl",
+    size_bytes=10,
+    n_vertices=3,
+    n_faces=1,
+    bounds=dict(xmin=0, xmax=1, ymin=0, ymax=1, zmin=0, zmax=1),
+    engine=dict(kind="wasm", version="0.1.0"),
+)
+
+
+@pytest.mark.parametrize("bad", ["a\x00b.stl", "evil\x07.stl", "a\nb.stl", "a\rb.stl", "a\tb.stl", "x\x7f.stl", "\x1f"])
+def test_register_filename_rejects_control_chars(bad):
+    with pytest.raises(Exception):
+        c.TopoLocalRegister(**{**_REG_OK, "filename": bad})
+
+
+def test_register_filename_keeps_normal_unicode_names():
+    for name in ("topo final (v2).stl", "Topografía Ñandú 2026.stl", "=HYPERLINK.stl", "a b.STL"):
+        assert c.TopoLocalRegister(**{**_REG_OK, "filename": name}).filename == name
+
+
+@pytest.mark.parametrize("field", ["size_bytes", "n_vertices", "n_faces"])
+def test_register_numeric_upper_bounds(field):
+    top = 2**53 - 1
+    assert getattr(c.TopoLocalRegister(**{**_REG_OK, field: top}), field) == top
+    for bad in (2**53, 2**63, 2**64):
+        with pytest.raises(Exception):
+            c.TopoLocalRegister(**{**_REG_OK, field: bad})
+
+
+def test_register_engine_version_is_bounded():
+    c.TopoLocalRegister(**{**_REG_OK, "engine": dict(kind="wasm", version="v" * 64)})
+    with pytest.raises(Exception):
+        c.TopoLocalRegister(**{**_REG_OK, "engine": dict(kind="wasm", version="v" * 65)})
+    with pytest.raises(Exception):
+        c.EngineInfo(kind="wasm", version="v" * 10_000_000)
+
+
+def test_register_bounds_must_be_ordered():
+    c.TopoLocalRegister(**{**_REG_OK, "bounds": dict(xmin=1, xmax=1, ymin=0, ymax=1, zmin=0, zmax=0)})
+    for axis in "xyz":
+        bad = dict(xmin=0, xmax=1, ymin=0, ymax=1, zmin=0, zmax=1)
+        bad[axis + "min"], bad[axis + "max"] = 2.0, 1.0
+        with pytest.raises(Exception):
+            c.TopoLocalRegister(**{**_REG_OK, "bounds": bad})
+
+
 # ---------------------------------------------------------------- C13
 
 
@@ -415,6 +463,71 @@ def test_bad_status_and_keys_and_duplicates():
     _invalid(_raw(_hdr([_it(key="XYZ")]), _f64(0, 1, 5, 6)))
     _invalid(_raw(_hdr([_it(key=KEY_A.upper())]), _f64(0, 1, 5, 6)))
     _invalid(_raw(_hdr([_it(KEY_A, offset=0), _it(KEY_A, offset=4)]), _f64(0, 1, 5, 6, 0, 1, 5, 6)))
+
+
+def test_overlapping_offsets_are_rejected_without_copying():
+    # ataque F68B-01: muchos ítems apuntando al mismo rango del bloque
+    blk = _f64(0, 1, 5, 6)
+    _invalid(_raw(_hdr([_it(KEY_A, offset=0), _it(KEY_B, offset=0)]), blk))
+    _invalid(_raw(_hdr([_it(KEY_A, n=2, offset=0), _it(KEY_B, n=1, offset=2)]), blk + _f64(9, 9)))  # solapa [0,4) y [2,4)
+
+
+def test_out_of_order_offsets_are_rejected():
+    blk = _f64(0, 1, 5, 6, 0, 2, 5, 7)
+    _invalid(_raw(_hdr([_it(KEY_A, offset=4), _it(KEY_B, offset=0)]), blk))
+
+
+def test_contiguous_and_gapped_increasing_offsets_are_accepted():
+    blk = _f64(0, 1, 5, 6, 0, 2, 5, 7)
+    b = c.parse_tpf1(_raw(_hdr([_it(KEY_A, offset=0), _it(KEY_B, offset=4)]), blk))
+    assert [it.offset for it in b.items] == [0, 4]
+    gap = _f64(0, 1, 5, 6, 99, 99, 0, 2, 5, 7)
+    b = c.parse_tpf1(_raw(_hdr([_it(KEY_A, offset=0), _it(KEY_B, offset=6)]), gap))
+    assert [it.offset for it in b.items] == [0, 6]
+
+
+def test_failed_items_do_not_take_part_in_offset_ordering():
+    blk = _f64(0, 1, 5, 6)
+    fail = lambda k: _it(k, status="failed", n=0, offset=0, warnings=("section_cut_error",))  # noqa: E731
+    b = c.parse_tpf1(_raw(_hdr([fail(KEY_C), _it(KEY_A, offset=0), fail(KEY_B)]), blk))
+    assert [it.status for it in b.items] == ["failed", "ok", "failed"]
+
+
+def test_review_attack_2000_items_same_offset_fails_fast():
+    # 2000 ítems con n=200_000, offset=0 sobre un bloque de 3,2 MB (~6,4 GB si se copiara)
+    block = np.zeros(400_000, dtype="<f8").tobytes()
+    items = [_it(f"{i:032x}", n=200_000, offset=0) for i in range(2000)]
+    body = _raw(_hdr(items), block)
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        _invalid(body)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 20 * 1024 * 1024
+
+
+def test_sum_of_node_bytes_cannot_exceed_block():
+    # intervalos disjuntos pero que no caben: ya lo rechaza offset + 2n > block
+    blk = _f64(0, 1, 5, 6)
+    _invalid(_raw(_hdr([_it(KEY_A, offset=0), _it(KEY_B, offset=4)]), blk))
+
+
+def test_ok_item_warnings_must_be_empty():
+    blk = _f64(0, 1, 5, 6)
+    _invalid(_raw(_hdr([_it(warnings=("x",))]), blk))
+    _invalid(_raw(_hdr([_it(warnings=tuple("w" for _ in range(5000)))]), blk))
+    _invalid(_raw(_hdr([_it(warnings=("w" * 100_000,))]), blk))
+    assert c.parse_tpf1(_raw(_hdr([_it()]), blk)).items[0].warnings == []
+
+
+def test_failed_item_warnings_are_bounded():
+    blk = b""
+    many = ("section_cut_error",) * 50
+    _invalid(_raw(_hdr([_it(status="failed", n=0, warnings=many)]), blk))
+    c.parse_tpf1(_raw(_hdr([_it(status="failed", n=0, warnings=("section_cut_error",) * 5)]), blk))
 
 
 def test_non_int_n_and_offset():

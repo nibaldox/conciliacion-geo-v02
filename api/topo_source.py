@@ -28,6 +28,7 @@ import api.database as db
 from api.topo_local_contract import CUTTER_VERSION
 from core.section_cutter import (
     ProfileCutDiagnostics,
+    ProfileDensificationError,
     ProfileResult,
     SectionLine,
     finish_profile_from_nodes,
@@ -137,10 +138,15 @@ class StoredTopoSource:
         if row["status"] != "ok":
             return ProfileCutDiagnostics(None, tuple(row["warnings"]))
         # Copias propias: el cortador puede mutar y el arreglo guardado es de solo lectura.
-        return finish_profile_from_nodes(
-            np.array(row["distances"], dtype=float, copy=True),
-            np.array(row["elevations"], dtype=float, copy=True),
-        )
+        try:
+            return finish_profile_from_nodes(
+                np.array(row["distances"], dtype=float, copy=True),
+                np.array(row["elevations"], dtype=float, copy=True),
+            )
+        except ProfileDensificationError:
+            # Nodos con distancias absurdas (span no finito o gigante): la sección cuenta
+            # como un corte fallido, igual que un fallo de la etapa A; nunca 500 ni bucle.
+            return ProfileCutDiagnostics(None, ("section_cut_error",))
 
 
 def cut_both(
