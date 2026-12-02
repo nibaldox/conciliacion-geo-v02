@@ -220,7 +220,7 @@ Prefijo `/api/v1`, cabecera `X-Session-ID` como hoy.
 | `PUT /topo/local/profiles` | `application/vnd.conciliacion.tpf1` | `{stored, rejected: [{section_key, reason}]}` | 404; 409 `topo_fingerprint_mismatch`, `cutter_version_mismatch`; 413 `profile_body_too_large`; 422 `profile_batch_invalid` | `topo_local_upload.py` |
 | `PUT /topo/local/plan-grid` | `application/vnd.conciliacion.tpg1` | `{stored: true}` | 404; 409 `topo_fingerprint_mismatch`, `plan_grid_spec_mismatch`; 413; 422 | `topo_local_upload.py` |
 | `GET /session/recovery` | — | además de lo actual: `topo_mesh_id = "local:<sha256>"` si no hay malla en el servidor, y `topo_local: {sha256, filename, n_vertices, n_faces, size_bytes, bounds, sections_ready, sections_total} \| null` | — | `session.py` |
-| `POST /process`, `GET /process/profiles/{i}`, `PUT /process/results/{i}/reconciled`, `/export/*` | sin cambios de forma | sin cambios | 409 `{code: "topo_profiles_missing", missing: [nombres]}`; en `POST /process`, 409 `process_superseded` y `topo_changed_during_process` (ver C13) | `process.py`, `export.py` |
+| `POST /process`, `GET /process/profiles/{i}`, `PUT /process/results/{i}/reconciled`, `/export/*` | sin cambios de forma | sin cambios | 409 `{code: "topo_profiles_missing", missing: [nombres]}`; en `POST /process`, 409 `{code: "process_running", message}` (ya hay un análisis en curso en la sesión), `process_superseded` y `topo_changed_during_process` (ver C13) | `process.py`, `export.py` |
 | `GET /meshes/{local:sha}/horizontal-deviation` | igual que hoy | acepta el id local | 409 `topo_profiles_missing` con `kind: "station"` | `meshes.py` |
 | `POST /meshes/upload`, `POST /meshes/dxf/confirm`, `DELETE /meshes/{id}` | sin cambios de forma | sin cambios | 409 `process_running` si hay un análisis en curso en la sesión | `meshes.py` |
 
@@ -422,7 +422,7 @@ Total: 51 claves. Antes de este cambio la prueba de contrato (`localTopoKeys.tes
 | `profile_batch_invalid` | 422 | lote TPF1 o TPG1 no válido | `localTopo.sync.error.profile_batch_invalid` |
 | `profile_body_too_large` | 413 | cuerpo mayor que `max_profile_body_mb` | `localTopo.sync.error.profile_body_too_large` |
 | `plan_grid_spec_mismatch` | 409 | la rejilla cambió mientras se subía | `localTopo.sync.error.plan_grid_spec_mismatch` |
-| `process_running` | 409 | hay un análisis en curso en la sesión y se intenta cambiar o borrar la topografía (`PUT` con cambio real o `DELETE /topo/local`) o subir o borrar una malla de diseño o topo (`/meshes`) | `wizard.hint_step4_running` («Análisis en curso…») |
+| `process_running` | 409 | hay un análisis en curso en la sesión y se intenta cambiar o borrar la topografía (`PUT` con cambio real o `DELETE /topo/local`), subir o borrar una malla de diseño o topo (`/meshes`) o iniciar un análisis (`POST /process`, cuerpo `{code, message}`) | `wizard.hint_step4_running` («Análisis en curso…») |
 | `process_superseded` | 409 | `POST /process` terminó después de que otra corrida tomó la sesión; sus resultados se descartan. Solo en `POST /process` | `wizard.hint_step4_running` (provisional, ver Diferencias) |
 | `topo_changed_during_process` | 409 | la topografía cambió mientras corría el análisis; sus resultados se descartan. Solo en `POST /process` | `localTopo.error.topo_changed_during_process` |
 | `register_body_too_large` | 413 | `PUT /topo/local` con un cuerpo mayor que 16 KiB (`max_bytes` en el detalle) | `localTopo.error.generic` (genérica a propósito; no es `profile_body_too_large`) |

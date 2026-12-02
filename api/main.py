@@ -4,6 +4,7 @@ Routes are split across api/routers/ — this file wires them together.
 """
 
 import asyncio
+import errno
 import logging
 import os
 import time
@@ -157,6 +158,42 @@ def _reset_orphan_process_runs() -> None:
         logger.exception("Startup process-status reset failed; continuing startup")
 
 
+# flock errors that mean "another process holds the lock". Any other error means the filesystem
+# cannot lock at all (NFSv3 without lockd, some FUSE/CIFS mounts, no lock support): no wait helps.
+_LOCK_CONTENTION_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES})
+
+
+def _is_lock_contention(exc: OSError) -> bool:
+    return isinstance(exc, BlockingIOError) or exc.errno in _LOCK_CONTENTION_ERRNOS
+
+
+def _open_lifespan_lock() -> int:
+    """Open the lock file read-write, or read-only when it already exists without write permission.
+
+    ``flock`` locks through a read-only descriptor too, so a non-writable lock file (R30 F68E-02)
+    must not disable the cross-process lock.
+    """
+    path = _lifespan_lock_path()
+    try:
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    except PermissionError:
+        if not path.exists():
+            raise
+    logger.info("Lifespan lock file %s is not writable; locking it read-only", path)
+    return os.open(path, os.O_RDONLY)
+
+
+def _reset_without_cross_process_lock() -> None:
+    """No lock proves that no other server process is alive: reset only with a single worker."""
+    workers = DEPLOY.workers
+    if workers <= 1:
+        _reset_orphan_process_runs()
+    else:
+        logger.warning(
+            "Startup reset of orphan runs skipped: no cross-process lock and %d workers configured", workers
+        )
+
+
 def _acquire_lifespan_lock() -> Optional[int]:
     """Take the startup lock, reset orphan runs only if no other server process is alive, keep it shared.
 
@@ -169,34 +206,39 @@ def _acquire_lifespan_lock() -> Optional[int]:
     does not reset and only takes the shared lock. Returns the descriptor to pass to
     :func:`_release_lifespan_lock`; ``None`` when no lock is held.
 
-    Without ``fcntl`` (Windows) or when the lock file cannot be opened, the reset runs only
-    if a single worker is configured.
+    Without ``fcntl`` (Windows), when the lock file cannot be opened, or when the filesystem
+    refuses ``flock`` (R30 F68E-01: ``ENOLCK``, ``EOPNOTSUPP``, ...; only ``EAGAIN``,
+    ``EWOULDBLOCK`` and ``EACCES`` mean a peer holds it), the reset runs only if a single
+    worker is configured, and nothing waits for a peer.
     """
     fd: Optional[int] = None
     if fcntl is not None:
         try:
-            fd = os.open(_lifespan_lock_path(), os.O_RDWR | os.O_CREAT, 0o644)
+            fd = _open_lifespan_lock()
         except OSError:
             logger.warning("Cannot open the lifespan lock file %s", _lifespan_lock_path(), exc_info=True)
     if fd is None or fcntl is None:
-        workers = DEPLOY.workers
-        if workers <= 1:
-            _reset_orphan_process_runs()
-        else:
-            logger.warning(
-                "Startup reset of orphan runs skipped: no cross-process lock and %d workers configured", workers
-            )
+        _reset_without_cross_process_lock()
         return None
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            logger.info(
-                "Orphan runs not reset at startup: another server process holds %s",
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if not _is_lock_contention(exc):
+            os.close(fd)
+            logger.warning(
+                "The lifespan lock %s cannot be locked on this filesystem (%s); no cross-process lock",
                 _lifespan_lock_path(),
+                exc,
             )
-        else:
-            _reset_orphan_process_runs()
+            _reset_without_cross_process_lock()
+            return None
+        logger.info(
+            "Orphan runs not reset at startup: another server process holds %s",
+            _lifespan_lock_path(),
+        )
+    else:
+        _reset_orphan_process_runs()
+    try:
         _lock_shared(fd)
     except BaseException:
         os.close(fd)
@@ -205,14 +247,20 @@ def _acquire_lifespan_lock() -> Optional[int]:
 
 
 def _lock_shared(fd: int) -> None:
-    """Downgrade/take the shared lock; wait briefly for a peer that is mid-reset (exclusive)."""
+    """Downgrade/take the shared lock; wait briefly for a peer that is mid-reset (exclusive).
+
+    Only contention is waited for: a filesystem that refuses locks gives up at once.
+    """
     assert fcntl is not None
     deadline = time.monotonic() + _LOCK_SHARED_WAIT_S
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             return
-        except OSError:
+        except OSError as exc:
+            if not _is_lock_contention(exc):
+                logger.warning("Could not take the shared lifespan lock (%s); continuing without it", exc)
+                return
             if time.monotonic() >= deadline:
                 logger.warning("Could not take the shared lifespan lock; continuing without it")
                 return

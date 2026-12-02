@@ -9,17 +9,24 @@
 * F68D-03: ``POST /process`` creates the session off the event loop.
 * F68D-04: the ``process_run_id`` migration tolerates a concurrent ``ALTER``.
 * F68D-05: ``POST /process`` 409 carries ``code``; the agent reports the structured 409 codes.
+* F68E-01: a filesystem that refuses ``flock`` (``ENOLCK``, ``EOPNOTSUPP``, ...) is not a peer:
+  no wait for one, a truthful warning, reset only with one worker. Only ``EAGAIN`` /
+  ``EWOULDBLOCK`` / ``EACCES`` are contention.
+* F68E-02: a lock file that exists but is not writable is locked through a read-only descriptor.
 """
 from __future__ import annotations
 
 import dataclasses
+import errno
 import fcntl
+import logging
 import os
 import sqlite3
 import subprocess
 import sys
 import textwrap
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -330,3 +337,108 @@ async def test_agent_keeps_pipeline_rejected_for_other_errors(api_isolated_db, m
     monkeypatch.setattr(write_handlers, "_run_pipeline_sync", rejected)
     result = await run_reconciliation(sid, RunReconciliationArgs())
     assert result["error"] == "pipeline_rejected" and "design mesh" in result["message"]
+
+
+# ----------------------------------------------------------------------- F68E-01
+
+
+def _os_error(code: int) -> OSError:
+    return OSError(code, os.strerror(code))
+
+
+@pytest.mark.parametrize("code", [errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS])
+def test_filesystem_without_locks_is_not_taken_for_a_peer(api_isolated_db, monkeypatch, caplog, code):
+    """No contention wait: one exclusive attempt, a truthful warning, and no reset with 2 workers."""
+    calls: list[int] = []
+
+    def refuse(fd, operation):
+        calls.append(operation)
+        raise _os_error(code)
+
+    monkeypatch.setattr(main.fcntl, "flock", refuse)
+    monkeypatch.setattr(main, "DEPLOY", dataclasses.replace(main.DEPLOY, workers=2))
+    sid = _orphan()
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="api.main"), TestClient(app):
+        assert _status(sid) == "running"  # no lock and several workers: never reset
+    assert len(calls) == 1  # the exclusive attempt only: no shared-lock retries
+    assert time.monotonic() - started < main._LOCK_SHARED_WAIT_S
+    messages = [r.getMessage() for r in caplog.records if r.name == "api.main"]
+    assert not any("another server process" in m for m in messages)
+    assert any("lifespan lock" in m and os.strerror(code) in m for m in messages)
+
+
+@pytest.mark.parametrize("code", [errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS])
+def test_filesystem_without_locks_resets_only_with_a_single_worker(api_isolated_db, monkeypatch, code):
+    def refuse(fd, operation):
+        raise _os_error(code)
+
+    monkeypatch.setattr(main.fcntl, "flock", refuse)
+    monkeypatch.setattr(main, "DEPLOY", dataclasses.replace(main.DEPLOY, workers=1))
+    sid = _orphan()
+    with TestClient(app):
+        assert _status(sid) == "idle"
+
+
+@pytest.mark.parametrize("code", [errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES])
+def test_real_contention_still_waits_for_the_peer(api_isolated_db, monkeypatch, code):
+    calls: list[int] = []
+
+    def busy(fd, operation):
+        calls.append(operation)
+        raise _os_error(code)
+
+    monkeypatch.setattr(main.fcntl, "flock", busy)
+    monkeypatch.setattr(main, "_LOCK_SHARED_WAIT_S", 0.3)
+    monkeypatch.setattr(main, "DEPLOY", dataclasses.replace(main.DEPLOY, workers=2))
+    sid = _orphan()
+    with TestClient(app):
+        assert _status(sid) == "running"
+    assert len(calls) > 2  # the shared lock is retried until the deadline
+
+
+def test_shared_lock_refused_by_the_filesystem_does_not_wait(api_isolated_db, monkeypatch):
+    real_flock = fcntl.flock
+    calls: list[int] = []
+
+    def flaky(fd, operation):
+        calls.append(operation)
+        if operation & fcntl.LOCK_SH:
+            raise _os_error(errno.ENOLCK)
+        return real_flock(fd, operation)
+
+    monkeypatch.setattr(main.fcntl, "flock", flaky)
+    sid = _orphan()
+    with TestClient(app):
+        assert _status(sid) == "idle"  # the exclusive lock was taken: the reset is legitimate
+    assert len(calls) == 2  # exclusive, then one shared attempt: no retries
+
+
+# ----------------------------------------------------------------------- F68E-02
+
+
+def _make_read_only_lock_file() -> None:
+    path = _lock_path()
+    path.touch()
+    path.chmod(0o444)
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except PermissionError:
+        return
+    os.close(fd)
+    pytest.skip("the lock file stays writable for this user (root?)")
+
+
+def test_read_only_lock_file_is_locked_through_a_read_only_descriptor(api_isolated_db, monkeypatch):
+    _make_read_only_lock_file()
+    monkeypatch.setattr(main, "DEPLOY", dataclasses.replace(main.DEPLOY, workers=3))
+    sid = _orphan()
+    with TestClient(app):
+        assert _status(sid) == "idle"  # locked read-only: this process may reset
+        probe = os.open(_lock_path(), os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # held during the lifespan
+        finally:
+            os.close(probe)
+    assert os.stat(_lock_path()).st_mode & 0o777 == 0o444  # the file itself is not touched
