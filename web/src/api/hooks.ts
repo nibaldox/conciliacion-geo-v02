@@ -201,20 +201,27 @@ export function useCancelDxf() {
   });
 }
 
-export function useMeshVertices(meshId: string | null, _step = 150000) {
+/**
+ * Malla de vértices. `step` es el presupuesto de caras: en el servidor se envía
+ * tal cual (150 000 por defecto). En el camino local, sin `step` se usa el
+ * presupuesto del visor 3D (`LOCAL_VIEWER_MAX_FACES`, independiente del del
+ * servidor); con `step` explícito se usa ese valor (la vista en planta pide
+ * `PLAN_VIEW_MAX_FACES`) y la consulta tiene su propia clave de caché.
+ */
+export function useMeshVertices(meshId: string | null, step?: number) {
   const { demoMode, demoData } = useSession();
-  // `_step` es el presupuesto del servidor: no se reenvía al camino local (D-H/D-I).
+  const serverStep = step ?? 150000;
   const isLocal = isLocalMeshId(meshId);
-  const local = useLocalMeshVertices({ enabled: isLocal, meshId });
+  const local = useLocalMeshVertices({ enabled: isLocal, meshId, maxFaces: step });
   const network = useQuery({
-    queryKey: ['mesh-vertices', meshId, demoMode, _step],
+    queryKey: ['mesh-vertices', meshId, demoMode, serverStep],
     queryFn: async () => {
       if (demoMode && demoData && isDemoMeshId(meshId)) {
         const kind = meshId === DEMO_MESH_IDS.design ? 'design' : 'topo';
         return demoData.vertices[kind] satisfies VerticesResponse;
       }
       return client
-        .get<VerticesResponse>(`/meshes/${meshId}/vertices`, { params: { step: _step } })
+        .get<VerticesResponse>(`/meshes/${meshId}/vertices`, { params: { step: serverStep } })
         .then(r => r.data);
     },
     enabled: !!meshId && !isLocal,

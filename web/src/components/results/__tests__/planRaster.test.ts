@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
-import { createSurfaceRaster, surfaceFaceColor } from '../planGeometry';
+import { renderHook } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PLAN_RASTER_FACES_PER_SLICE, PLAN_RASTER_MAX_SIDE, createMeshRaster, placeMeshRaster, surfaceFaceColor, useSurfaceRaster, type Projection } from '../planGeometry';
 
 // Subconjunto determinista de la malla real (semilla 71, 5000 caras).
 // eslint-disable-next-line no-loss-of-precision
@@ -32,34 +33,259 @@ describe('surface face colors', () => {
 });
 
 
-it('reuses asynchronous raster work and evicts the oldest of four projections', async () => {
-  const context = { save() {}, beginPath() {}, rect() {}, clip() {}, restore() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {}, fillRect() {}, fillStyle: '' };
-  const blob = new Blob(['png']);
-  const toBlob = vi.fn((callback: BlobCallback) => callback(blob));
+// --- Rasterización única por malla, troceada y cancelable -------------------------------------
+
+type Mesh = Parameters<typeof createMeshRaster>[0];
+
+/** Canvas de mentira: cuenta caras dibujadas y registra el tamaño pedido y las llamadas a `toBlob`. */
+function installFakeCanvas() {
+  const stats = { fills: 0, canvases: [] as { width: number; height: number }[], toBlob: 0, urls: 0, revoked: [] as string[] };
+  const context = {
+    save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, moveTo() {}, lineTo() {}, closePath() {}, fillRect() {},
+    fill() { stats.fills++; },
+    fillStyle: '',
+  };
   const element = document.createElement.bind(document);
-  const create = vi.spyOn(document, 'createElement').mockImplementation(((name: string) => name === 'canvas' ? { getContext: () => context, toBlob } : element(name)) as typeof document.createElement);
-  const createURL = vi.fn(() => `blob:${toBlob.mock.calls.length}`);
-  const revoke = vi.fn();
-  Object.defineProperty(URL, 'createObjectURL', { value: createURL, configurable: true });
-  Object.defineProperty(URL, 'revokeObjectURL', { value: revoke, configurable: true });
-  const mesh = { x: [0, 1, 0], y: [0, 0, 1], z: [0, 1, 2], faces: [[0, 1, 2]] } as Parameters<typeof createSurfaceRaster>[0];
-  const projection = { width: 10, height: 10, xMin: 0, yMin: 0, xMax: 1, yMax: 1, scale: 1, left: 0, top: 0 };
-  try {
-    const first = createSurfaceRaster(mesh, projection);
-    expect(createSurfaceRaster(mesh, { ...projection })).toBe(first);
-    expect(await first).toBe('blob:1');
-    for (let i = 1; i <= 4; i++) await createSurfaceRaster(mesh, { ...projection, left: i });
-    expect(toBlob).toHaveBeenCalledTimes(5);
-    expect(revoke).toHaveBeenCalledWith('blob:1');
-  } finally { create.mockRestore(); }
+  const create = vi.spyOn(document, 'createElement').mockImplementation(((name: string) => {
+    if (name !== 'canvas') return element(name);
+    const canvas = {
+      width: 0, height: 0, getContext: () => context,
+      toBlob: (callback: BlobCallback) => { stats.toBlob++; callback(new Blob(['png'])); },
+    };
+    stats.canvases.push(canvas);
+    return canvas;
+  }) as typeof document.createElement);
+  Object.defineProperty(URL, 'createObjectURL', { value: vi.fn(() => `blob:${++stats.urls}`), configurable: true });
+  Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn((url: string) => { stats.revoked.push(url); }), configurable: true });
+  return { stats, restore: () => create.mockRestore() };
+}
+
+/** Malla de `faceCount` caras válidas sobre un cuadrado de 100 × 100. */
+function bigMesh(faceCount: number): Mesh {
+  const flatFaces = new Uint32Array(faceCount * 3);
+  for (let i = 0; i < faceCount; i++) { flatFaces[3 * i] = 0; flatFaces[3 * i + 1] = 1; flatFaces[3 * i + 2] = 2; }
+  return { x: Float64Array.from([0, 100, 0, 100]), y: Float64Array.from([0, 0, 100, 100]), z: Float64Array.from([0, 1, 2, 3]), flatFaces };
+}
+
+const projectionOf = (over: Partial<Projection> = {}): Projection => ({ width: 1000, height: 600, xMin: 0, yMin: 0, xMax: 100, yMax: 100, scale: 5, left: 250, top: 50, ...over });
+
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); });
+
+describe('mesh raster geometry', () => {
+  it('uses the mesh own bounds at a fixed resolution (longest side ≤ PLAN_RASTER_MAX_SIDE) and places it with any projection', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const mesh = { x: [1000, 5000, 1000], y: [200, 200, 2200], z: [0, 1, 2], flatFaces: new Uint32Array([0, 1, 2]) } as Mesh;
+      const raster = await createMeshRaster(mesh);
+      expect(raster).not.toBeNull();
+      expect(raster!.bounds).toEqual([1000, 200, 5000, 2200]);
+      expect(raster!.width).toBe(PLAN_RASTER_MAX_SIDE);
+      expect(raster!.height).toBe(PLAN_RASTER_MAX_SIDE / 2);
+      expect(stats.canvases).toHaveLength(1);
+      const projection = projectionOf({ xMin: 900, yMin: 100, xMax: 3000, yMax: 1500, scale: 0.4, left: 20, top: 30 });
+      const placed = placeMeshRaster(raster!, projection);
+      expect(placed.href).toBe(raster!.url);
+      expect(placed.x).toBeCloseTo(20 + (1000 - 900) * 0.4, 9);
+      expect(placed.y).toBeCloseTo(30 + (1500 - 2200) * 0.4, 9);
+      expect(placed.width).toBeCloseTo(4000 * 0.4, 9);
+      expect(placed.height).toBeCloseTo(2000 * 0.4, 9);
+    } finally { restore(); }
+  });
+
+  it('never exceeds the pixel budget for square meshes', async () => {
+    const { restore } = installFakeCanvas();
+    try {
+      const raster = await createMeshRaster({ x: [0, 10, 0], y: [0, 0, 10], z: [0, 1, 2], flatFaces: new Uint32Array([0, 1, 2]) } as Mesh);
+      expect(raster!.width).toBeLessThanOrEqual(PLAN_RASTER_MAX_SIDE);
+      expect(raster!.height).toBeLessThanOrEqual(PLAN_RASTER_MAX_SIDE);
+    } finally { restore(); }
+  });
+
+  it('shares one raster per mesh object', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const mesh = bigMesh(10);
+      const first = createMeshRaster(mesh);
+      expect(createMeshRaster(mesh)).toBe(first);
+      expect(await first).toBe(await createMeshRaster(mesh));
+      expect(stats.canvases).toHaveLength(1);
+      expect(stats.toBlob).toBe(1);
+    } finally { restore(); }
+  });
+
+  it('resolves null when the mesh has no extent', async () => {
+    const empty = await createMeshRaster({ x: [1], y: [1], z: [1] } as Mesh);
+    expect(empty).toBeNull();
+  });
+});
+
+describe('useSurfaceRaster: one rasterization regardless of the frame', () => {
+  it('rasterizes once when the projection changes (frameBounds jitter) and only re-places the image', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const mesh = bigMesh(50);
+      const { result, rerender } = renderHook(({ projection }) => useSurfaceRaster(mesh, projection), { initialProps: { projection: projectionOf() } });
+      await vi.waitFor(() => expect(result.current).not.toBeNull());
+      const first = result.current!;
+      for (const [i, xMin] of [-0.004, -0.0045, -0.03, -0.0316, -5].entries()) {
+        rerender({ projection: projectionOf({ xMin, scale: 5 + i * 0.01 }) });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(stats.canvases).toHaveLength(1);
+      expect(stats.toBlob).toBe(1);
+      expect(result.current).not.toBeNull();
+      expect(result.current!.href).toBe(first.href);
+      expect(result.current!.x).not.toBe(first.x);
+    } finally { restore(); }
+  });
+
+  it('drops the image while the projection is null, keeps the raster and rasterizes again only for another mesh object', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const a = bigMesh(5), b = bigMesh(5);
+      const { result, rerender } = renderHook(({ mesh, projection }) => useSurfaceRaster(mesh, projection), { initialProps: { mesh: a as Mesh | undefined, projection: projectionOf() as Projection | null } });
+      await vi.waitFor(() => expect(result.current).not.toBeNull());
+      rerender({ mesh: a, projection: null });
+      expect(result.current).toBeNull();
+      rerender({ mesh: a, projection: projectionOf() });
+      expect(result.current).not.toBeNull();
+      expect(stats.canvases).toHaveLength(1);
+      rerender({ mesh: b, projection: projectionOf() });
+      expect(result.current).toBeNull();
+      await vi.waitFor(() => expect(result.current).not.toBeNull());
+      expect(stats.canvases).toHaveLength(2);
+    } finally { restore(); }
+  });
+});
+
+describe('rasterization is sliced', () => {
+  it('never draws more than PLAN_RASTER_FACES_PER_SLICE faces between yields (setTimeout fallback, fake timers)', async () => {
+    vi.stubGlobal('scheduler', undefined);
+    vi.stubGlobal('MessageChannel', undefined);
+    vi.useFakeTimers();
+    const { stats, restore } = installFakeCanvas();
+    // Cada cesión del hilo es un `setTimeout`: se anota cuántas caras llevaba dibujadas en ese momento.
+    const marks: number[] = [];
+    const real = globalThis.setTimeout;
+    const tracked = vi.fn((...args: Parameters<typeof setTimeout>) => { marks.push(stats.fills); return real(...args); });
+    vi.stubGlobal('setTimeout', tracked);
+    try {
+      const faces = 5 * PLAN_RASTER_FACES_PER_SLICE + 123;
+      const done = createMeshRaster(bigMesh(faces));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await done).not.toBeNull();
+      expect(stats.fills).toBe(faces);
+      const drawn = [...marks, stats.fills].map((n, i, all) => n - (all[i - 1] ?? 0));
+      expect(Math.max(...drawn)).toBeLessThanOrEqual(PLAN_RASTER_FACES_PER_SLICE);
+      expect(drawn.filter((n) => n > 0).length).toBeGreaterThanOrEqual(6);
+      expect(tracked.mock.calls.length).toBeGreaterThanOrEqual(6);
+    } finally { restore(); }
+  });
+
+  it('prefers scheduler.yield and never draws more than a slice between yields', async () => {
+    const { stats, restore } = installFakeCanvas();
+    const marks: number[] = [];
+    vi.stubGlobal('scheduler', { yield: vi.fn(() => { marks.push(stats.fills); return Promise.resolve(); }) });
+    try {
+      const faces = 3 * PLAN_RASTER_FACES_PER_SLICE + 7;
+      await createMeshRaster(bigMesh(faces));
+      expect(stats.fills).toBe(faces);
+      expect(marks.length).toBeGreaterThanOrEqual(3);
+      const drawn = [...marks, stats.fills].map((n, i, all) => n - (all[i - 1] ?? 0));
+      expect(Math.max(...drawn)).toBeLessThanOrEqual(PLAN_RASTER_FACES_PER_SLICE);
+    } finally { restore(); }
+  });
+
+  it('falls back to MessageChannel when scheduler.yield is missing', async () => {
+    vi.stubGlobal('scheduler', undefined);
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const faces = 2 * PLAN_RASTER_FACES_PER_SLICE + 1;
+      expect(await createMeshRaster(bigMesh(faces))).not.toBeNull();
+      expect(stats.fills).toBe(faces);
+    } finally { restore(); }
+  });
+});
+
+describe('rasterization is cancelable', () => {
+  /** `scheduler.yield` que ejecuta `onYield(n)` en la n-ésima cesión (n = 1 tras el primer tramo). */
+  function yieldHook(onYield: (n: number) => void) {
+    let n = 0;
+    vi.stubGlobal('scheduler', { yield: () => { onYield(++n); return Promise.resolve(); } });
+  }
+
+  it('stops drawing, skips toBlob and resolves null when the signal aborts', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const mesh = bigMesh(10 * PLAN_RASTER_FACES_PER_SLICE);
+      const controller = new AbortController();
+      yieldHook((n) => { if (n === 2) controller.abort(); });
+      expect(await createMeshRaster(mesh, controller.signal)).toBeNull();
+      expect(stats.fills).toBe(2 * PLAN_RASTER_FACES_PER_SLICE);
+      expect(stats.toBlob).toBe(0);
+      // La entrada cancelada no queda en caché: otra consulta rasteriza de nuevo.
+      vi.stubGlobal('scheduler', undefined);
+      expect(await createMeshRaster(mesh)).not.toBeNull();
+      expect(stats.toBlob).toBe(1);
+    } finally { restore(); }
+  });
+
+  it('an already aborted signal does not start any work', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      expect(await createMeshRaster(bigMesh(10), controller.signal)).toBeNull();
+      expect(stats.canvases).toHaveLength(0);
+    } finally { restore(); }
+  });
+
+  it('keeps working while another consumer of the same mesh still waits', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const mesh = bigMesh(3 * PLAN_RASTER_FACES_PER_SLICE);
+      const controller = new AbortController();
+      const first = createMeshRaster(mesh, controller.signal);
+      const second = createMeshRaster(mesh);
+      controller.abort();
+      expect(await second).not.toBeNull();
+      expect(await first).not.toBeNull();
+      expect(stats.fills).toBe(3 * PLAN_RASTER_FACES_PER_SLICE);
+      expect(stats.toBlob).toBe(1);
+    } finally { restore(); }
+  });
+
+  it('unmounting the component cancels the pending work', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const mesh = bigMesh(10 * PLAN_RASTER_FACES_PER_SLICE);
+      const view = renderHook(() => useSurfaceRaster(mesh, projectionOf()));
+      yieldHook((n) => { if (n === 2) view.unmount(); });
+      await vi.waitFor(() => expect(stats.fills).toBe(2 * PLAN_RASTER_FACES_PER_SLICE));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(stats.fills).toBe(2 * PLAN_RASTER_FACES_PER_SLICE);
+      expect(stats.toBlob).toBe(0);
+    } finally { restore(); }
+  });
+
+  it('changing the vertices cancels the previous mesh and rasterizes the new one', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      const a = bigMesh(10 * PLAN_RASTER_FACES_PER_SLICE), b = bigMesh(5);
+      const view = renderHook(({ mesh }) => useSurfaceRaster(mesh, projectionOf()), { initialProps: { mesh: a } });
+      yieldHook((n) => { if (n === 2) view.rerender({ mesh: b }); });
+      await vi.waitFor(() => expect(view.result.current).not.toBeNull());
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(stats.fills).toBe(2 * PLAN_RASTER_FACES_PER_SLICE + 5);
+      expect(stats.toBlob).toBe(1);
+    } finally { restore(); }
+  });
 });
 
 // --- F4.12: la planta dibuja triángulos desde flatFaces --------------------------------------
 
 describe('plan raster with flat faces', () => {
-  const projection = { width: 10, height: 10, xMin: 0, yMin: 0, xMax: 4, yMax: 4, scale: 1, left: 0, top: 0 };
-
-  async function rasterCalls(mesh: Parameters<typeof createSurfaceRaster>[0]) {
+  async function rasterCalls(mesh: Mesh) {
     const calls: string[] = [];
     const record = (name: string) => (...args: unknown[]) => { calls.push(`${name}(${args.join(',')})`); };
     const context = {
@@ -72,7 +298,7 @@ describe('plan raster with flat faces', () => {
     const create = vi.spyOn(document, 'createElement').mockImplementation(((name: string) => name === 'canvas' ? { getContext: () => context, toBlob } : element(name)) as typeof document.createElement);
     Object.defineProperty(URL, 'createObjectURL', { value: vi.fn(() => 'blob:flat'), configurable: true });
     Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), configurable: true });
-    try { await createSurfaceRaster(mesh, projection); } finally { create.mockRestore(); }
+    try { await createMeshRaster(mesh); } finally { create.mockRestore(); }
     return calls;
   }
 
@@ -91,6 +317,12 @@ describe('plan raster with flat faces', () => {
     const fromFlat = await rasterCalls({ x: Float64Array.from(x), y: Float64Array.from(y), z: Float64Array.from(z), flatFaces: new Uint32Array([0, 1, 2, 1, 3, 2]) });
     expect(fromFlat).toEqual(fromFaces);
     expect(fromFlat.filter((call) => call.startsWith('fill('))).toHaveLength(2);
+  });
+
+  it('maps mesh coordinates to the raster pixels from the mesh bounds (y flipped)', async () => {
+    const calls = await rasterCalls({ x, y, z, flatFaces: new Uint32Array([0, 1, 2]) });
+    const side = PLAN_RASTER_MAX_SIDE;
+    expect(calls.filter((call) => /^(moveTo|lineTo)\(/.test(call))).toEqual([`moveTo(0,${side})`, `lineTo(${side},${side})`, `lineTo(0,0)`]);
   });
 
   it('skips out-of-range, degenerate and partial flat triangles', async () => {

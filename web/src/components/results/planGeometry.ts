@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ProfileData, SectionResponse, VerticesResponse } from '../../api/types';
 
 export interface Projection {
@@ -69,87 +69,226 @@ export function surfaceFaceColor(vertices: Pick<VerticesResponse, 'x' | 'y' | 'z
   return `rgb(${Math.round((104 + (190 - 104) * elevation) * relief)}, ${Math.round((126 + (177 - 126) * elevation) * relief)}, ${Math.round((103 + (143 - 103) * elevation) * relief)})`;
 }
 
-interface RasterEntry { promise: Promise<string>; url?: string; evicted: boolean }
-const rasterCache = new WeakMap<VerticesResponse, Map<string, RasterEntry>>();
+/**
+ * Presupuesto de caras de la vista en planta del Dashboard con topografía local:
+ * el mismo `step = 150000` que entrega el servidor. El visor 3D mantiene su
+ * propio presupuesto (`LOCAL_VIEWER_MAX_FACES`, 600 000).
+ */
+export const PLAN_VIEW_MAX_FACES = 150_000;
 
-export function createSurfaceRaster(vertices: VerticesResponse, projection: Projection): Promise<string> {
-  let cache = rasterCache.get(vertices);
-  if (!cache) { cache = new Map(); rasterCache.set(vertices, cache); }
-  const key = [projection.width, projection.height, projection.xMin, projection.yMin, projection.xMax, projection.yMax, projection.scale, projection.left, projection.top].join('|');
-  const existing = cache.get(key);
-  if (existing) { cache.delete(key); cache.set(key, existing); return existing.promise; }
-  const entry: RasterEntry = { promise: Promise.resolve(''), evicted: false };
-  entry.promise = new Promise((resolve) => {
-    // Yield to the initial render, so section lines are interactive first.
-    setTimeout(() => {
-      if (entry.evicted) { resolve(''); return; }
-      const canvas = document.createElement('canvas');
-      canvas.width = projection.width; canvas.height = projection.height;
-      const context = canvas.getContext('2d');
-      if (!context) { resolve(''); return; }
-      const points = new Float64Array(vertices.x.length * 2);
-      for (let i = 0; i < vertices.x.length; i++) {
-        points[2 * i] = projection.left + (vertices.x[i]! - projection.xMin) * projection.scale;
-        points[2 * i + 1] = projection.top + (projection.yMax - vertices.y[i]!) * projection.scale;
-      }
-      let zMin = Infinity, zMax = -Infinity;
-      for (const z of vertices.z) { if (Number.isFinite(z)) { zMin = Math.min(zMin, z); zMax = Math.max(zMax, z); } }
-      const zRange = Math.max(1, zMax - zMin);
-      context.save(); context.beginPath();
-      context.rect(projection.left, projection.top, (projection.xMax - projection.xMin) * projection.scale, (projection.yMax - projection.yMin) * projection.scale);
-      context.clip();
-      const flat = vertices.flatFaces && vertices.flatFaces.length >= 3 ? vertices.flatFaces : null;
-      const nested = flat ? undefined : vertices.faces;
-      if (flat || nested?.length) {
-        const vertexCount = vertices.x.length;
-        const faceCount = flat ? Math.floor(flat.length / 3) : nested!.length;
-        for (let i = 0; i < faceCount; i++) {
-          let a: number | undefined, b: number | undefined, c: number | undefined;
-          if (flat) { a = flat[3 * i]; b = flat[3 * i + 1]; c = flat[3 * i + 2]; } else {
-            const face = nested![i]!;
-            if (face.length !== 3) continue;
-            a = face[0]; b = face[1]; c = face[2];
-          }
-          if (a === undefined || b === undefined || c === undefined || a < 0 || b < 0 || c < 0 || a >= vertexCount || b >= vertexCount || c >= vertexCount) continue;
-          const color = surfaceFaceColor(vertices, a, b, c, zMin, zRange);
-          if (color === null) continue;
-          context.fillStyle = color; context.beginPath();
-          context.moveTo(points[2 * a]!, points[2 * a + 1]!); context.lineTo(points[2 * b]!, points[2 * b + 1]!); context.lineTo(points[2 * c]!, points[2 * c + 1]!);
-          context.closePath(); context.fill();
-        }
-      } else {
-        context.fillStyle = 'rgb(155, 155, 155)';
-        for (let i = 0; i < vertices.x.length; i++) {
-          if (!Number.isFinite(vertices.x[i]) || !Number.isFinite(vertices.y[i]) || !Number.isFinite(vertices.z[i])) continue;
-          context.fillRect(points[2 * i]!, points[2 * i + 1]!, 2, 2);
-        }
-      }
-      context.restore();
-      canvas.toBlob((blob) => {
-        if (!blob || entry.evicted) { resolve(''); return; }
-        entry.url = URL.createObjectURL(blob); resolve(entry.url);
-      }, 'image/png');
-    }, 0);
-  });
-  cache.set(key, entry);
-  if (cache.size > 4) {
-    const oldestKey = cache.keys().next().value!;
-    const oldest = cache.get(oldestKey)!; oldest.evicted = true;
-    if (oldest.url) URL.revokeObjectURL(oldest.url);
-    cache.delete(oldestKey);
-  }
-  return entry.promise;
+/**
+ * Lado mayor de la imagen de la superficie, en píxeles. Se eligió 2048 porque:
+ * (1) el costo de `toBlob` (lectura del canvas + PNG) crece con los píxeles y
+ * a ≈ 2000 × 1200 midió 34 ms; con ≤ 2048 × 2048 (4,2 Mpx, 16 MiB) queda bajo
+ * el presupuesto de 50 ms por tarea; (2) cabe en el máximo seguro de canvas de
+ * los móviles; (3) es ≈ 2× el ancho de la vista en pantalla completa (1000
+ * unidades) y alcanza para el encuadre «Superficie completa». Con el encuadre
+ * «Área evaluada» (un recorte de la malla) la imagen se amplía y se ve algo más
+ * suave que un dibujo vectorial; es la contrapartida de rasterizar una sola vez.
+ */
+export const PLAN_RASTER_MAX_SIDE = 2048;
+
+/** Tope de caras dibujadas entre dos cesiones del hilo principal (≈ 10–25 ms). */
+export const PLAN_RASTER_FACES_PER_SLICE = 12_000;
+/** Además del tope de caras, cada tramo cede si pasa de este tiempo (se mide cada 1024 caras). */
+const SLICE_BUDGET_MS = 20;
+
+/** Imagen de la superficie de una malla, en las coordenadas de los límites de la propia malla. */
+export interface MeshRaster {
+  url: string;
+  /** `[xMin, yMin, xMax, yMax]` de la malla: la imagen cubre exactamente este rectángulo. */
+  bounds: [number, number, number, number];
+  width: number;
+  height: number;
 }
 
-export function useSurfaceRaster(vertices: VerticesResponse | undefined, projection: Projection | null): string {
-  const [result, setResult] = useState<{ vertices: VerticesResponse; projection: Projection; url: string }>();
+/** Posición de la imagen en el SVG de la planta (unidades del `viewBox`). */
+export interface PlanImagePlacement { href: string; x: number; y: number; width: number; height: number }
+
+interface RasterEntry {
+  promise: Promise<MeshRaster | null>;
+  /** Consumidores que pueden cancelar y siguen esperando; los que no pasan `signal` nunca se descuentan. */
+  refs: number;
+  cancelled: boolean;
+  done: boolean;
+}
+const rasterCache = new WeakMap<VerticesResponse, RasterEntry>();
+// Libera la URL del blob cuando la malla se recolecta (antes se revocaba solo al desalojar de una caché de 4).
+const rasterUrls = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry<string>((url) => URL.revokeObjectURL(url)) : null;
+
+const now = (): number => typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+/** Cede el hilo principal: `scheduler.yield()` si existe, si no un mensaje de `MessageChannel` o `setTimeout(0)`. */
+export function yieldToMain(): Promise<void> {
+  const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
+  if (typeof scheduler?.yield === 'function') return scheduler.yield();
+  if (typeof MessageChannel === 'function') {
+    return new Promise((resolve) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => { channel.port1.close(); resolve(); };
+      channel.port2.postMessage(null);
+    });
+  }
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** Límites finitos (x, y, z) de la malla; mismos criterios que `createPlanProjection`. */
+function meshExtent(vertices: VerticesResponse) {
+  let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity, zMin = Infinity, zMax = -Infinity;
+  for (let i = 0; i < vertices.x.length; i++) {
+    const x = vertices.x[i]!, y = vertices.y[i]!, z = vertices.z[i]!;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    if (x < xMin) xMin = x; if (x > xMax) xMax = x;
+    if (y < yMin) yMin = y; if (y > yMax) yMax = y;
+    if (z < zMin) zMin = z; if (z > zMax) zMax = z;
+  }
+  if (!Number.isFinite(xMin) || xMax <= xMin || yMax <= yMin) return null;
+  return { xMin, yMin, xMax, yMax, zMin, zMax };
+}
+
+/**
+ * Ejecuta `body(0..count-1)` en tramos: cede el hilo cada `PLAN_RASTER_FACES_PER_SLICE`
+ * elementos o `SLICE_BUDGET_MS`. Devuelve `false` si se canceló mientras cedía.
+ */
+async function runSliced(count: number, entry: RasterEntry, body: (index: number) => void): Promise<boolean> {
+  let i = 0;
+  while (i < count) {
+    if (entry.cancelled) return false;
+    const first = i;
+    const end = Math.min(count, i + PLAN_RASTER_FACES_PER_SLICE);
+    const started = now();
+    for (; i < end; i++) {
+      if (((i - first) & 1023) === 1023 && now() - started > SLICE_BUDGET_MS) break;
+      body(i);
+    }
+    if (i < count) await yieldToMain();
+  }
+  return !entry.cancelled;
+}
+
+async function drawMeshRaster(vertices: VerticesResponse, entry: RasterEntry): Promise<MeshRaster | null> {
+  // Cede primero al render inicial: las líneas de sección quedan interactivas antes.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  if (entry.cancelled) return null;
+  const extent = meshExtent(vertices);
+  if (!extent) return null;
+  const { xMin, yMin, xMax, yMax, zMin: zLow, zMax: zHigh } = extent;
+  const xSpan = xMax - xMin, ySpan = yMax - yMin;
+  const fit = PLAN_RASTER_MAX_SIDE / Math.max(xSpan, ySpan);
+  const width = Math.max(1, Math.round(xSpan * fit)), height = Math.max(1, Math.round(ySpan * fit));
+  const canvas = document.createElement('canvas');
+  canvas.width = width; canvas.height = height;
+  const context = canvas.getContext('2d');
+  if (!context) return null;
+  const scaleX = width / xSpan, scaleY = height / ySpan;
+  const points = new Float64Array(vertices.x.length * 2);
+  for (let i = 0; i < vertices.x.length; i++) {
+    points[2 * i] = (vertices.x[i]! - xMin) * scaleX;
+    points[2 * i + 1] = (yMax - vertices.y[i]!) * scaleY;
+  }
+  const zRange = Math.max(1, zHigh - zLow);
+  const flat = vertices.flatFaces && vertices.flatFaces.length >= 3 ? vertices.flatFaces : null;
+  const nested = flat ? undefined : vertices.faces;
+  let completed: boolean;
+  if (flat || nested?.length) {
+    const vertexCount = vertices.x.length;
+    const faceCount = flat ? Math.floor(flat.length / 3) : nested!.length;
+    completed = await runSliced(faceCount, entry, (i) => {
+      let a: number | undefined, b: number | undefined, c: number | undefined;
+      if (flat) { a = flat[3 * i]; b = flat[3 * i + 1]; c = flat[3 * i + 2]; } else {
+        const face = nested![i]!;
+        if (face.length !== 3) return;
+        a = face[0]; b = face[1]; c = face[2];
+      }
+      if (a === undefined || b === undefined || c === undefined || a < 0 || b < 0 || c < 0 || a >= vertexCount || b >= vertexCount || c >= vertexCount) return;
+      const color = surfaceFaceColor(vertices, a, b, c, zLow, zRange);
+      if (color === null) return;
+      context.fillStyle = color; context.beginPath();
+      context.moveTo(points[2 * a]!, points[2 * a + 1]!); context.lineTo(points[2 * b]!, points[2 * b + 1]!); context.lineTo(points[2 * c]!, points[2 * c + 1]!);
+      context.closePath(); context.fill();
+    });
+  } else {
+    context.fillStyle = 'rgb(155, 155, 155)';
+    completed = await runSliced(vertices.x.length, entry, (i) => {
+      if (!Number.isFinite(vertices.x[i]) || !Number.isFinite(vertices.y[i]) || !Number.isFinite(vertices.z[i])) return;
+      context.fillRect(points[2 * i]!, points[2 * i + 1]!, 2, 2);
+    });
+  }
+  if (!completed) return null;
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  canvas.width = 0; canvas.height = 0; // libera la memoria del bitmap
+  if (!blob || entry.cancelled) return null;
+  const url = URL.createObjectURL(blob);
+  rasterUrls?.register(vertices, url);
+  return { url, bounds: [xMin, yMin, xMax, yMax], width, height };
+}
+
+/**
+ * Rasteriza UNA vez la superficie de la malla, en las coordenadas de sus propios
+ * límites y a resolución fija (`PLAN_RASTER_MAX_SIDE`), sin depender del
+ * encuadre: `placeMeshRaster` la coloca con cualquier proyección. El resultado
+ * se comparte por objeto `vertices`. El dibujo se trocea (ver `runSliced`) y se
+ * cancela cuando todos los consumidores con `signal` abortan: entonces resuelve
+ * `null` y la malla vuelve a poder rasterizarse.
+ */
+export function createMeshRaster(vertices: VerticesResponse, signal?: AbortSignal): Promise<MeshRaster | null> {
+  let entry = rasterCache.get(vertices);
+  if (entry?.done) return entry.promise;
+  if (signal?.aborted && (!entry || entry.refs === 0)) return Promise.resolve(null);
+  if (!entry) {
+    const created: RasterEntry = { promise: Promise.resolve(null), refs: 0, cancelled: false, done: false };
+    created.promise = drawMeshRaster(vertices, created).catch((): null => null).then((raster) => {
+      created.done = true;
+      // Una entrada cancelada o fallida no se conserva: otra consulta puede volver a intentarlo.
+      if (!raster && rasterCache.get(vertices) === created && created.cancelled) rasterCache.delete(vertices);
+      return raster;
+    });
+    rasterCache.set(vertices, created);
+    entry = created;
+  }
+  const shared = entry;
+  if (signal) {
+    shared.refs++;
+    signal.addEventListener('abort', () => {
+      shared.refs--;
+      if (shared.refs > 0 || shared.done) return;
+      shared.cancelled = true;
+      if (rasterCache.get(vertices) === shared) rasterCache.delete(vertices);
+    }, { once: true });
+  } else {
+    shared.refs++; // un consumidor que no puede cancelar mantiene viva la tarea
+  }
+  return shared.promise;
+}
+
+/** Coloca la imagen de la malla en el SVG de la planta con la proyección vigente. */
+export function placeMeshRaster(raster: MeshRaster, projection: Projection): PlanImagePlacement {
+  const [xMin, yMin, xMax, yMax] = raster.bounds;
+  return {
+    href: raster.url,
+    x: projection.left + (xMin - projection.xMin) * projection.scale,
+    y: projection.top + (projection.yMax - yMax) * projection.scale,
+    width: (xMax - xMin) * projection.scale,
+    height: (yMax - yMin) * projection.scale,
+  };
+}
+
+/** Imagen de la superficie de `vertices`; `null` mientras se dibuja o si no hay malla. Cancela al desmontar o cambiar la malla. */
+export function useMeshRaster(vertices: VerticesResponse | undefined): MeshRaster | null {
+  const [result, setResult] = useState<{ vertices: VerticesResponse; raster: MeshRaster }>();
   useEffect(() => {
-    if (!vertices || !projection) return;
-    let active = true;
-    void Promise.resolve(createSurfaceRaster(vertices, projection)).then((url) => { if (active) setResult({ vertices, projection, url }); });
-    return () => { active = false; };
-  }, [vertices, projection]);
-  return result?.vertices === vertices && result?.projection === projection ? result.url : '';
+    if (!vertices) return;
+    const controller = new AbortController();
+    void createMeshRaster(vertices, controller.signal).then((raster) => { if (raster && !controller.signal.aborted) setResult({ vertices, raster }); });
+    return () => controller.abort();
+  }, [vertices]);
+  return result && result.vertices === vertices ? result.raster : null;
+}
+
+/** Imagen ya colocada para la proyección vigente. Cambiar el encuadre no vuelve a rasterizar. */
+export function useSurfaceRaster(vertices: VerticesResponse | undefined, projection: Projection | null): PlanImagePlacement | null {
+  const raster = useMeshRaster(vertices);
+  return useMemo(() => raster && projection ? placeMeshRaster(raster, projection) : null, [raster, projection]);
 }
 
 export function sectionPlanPoints(section: SectionResponse, profile?: ProfileData): [number, number][] {

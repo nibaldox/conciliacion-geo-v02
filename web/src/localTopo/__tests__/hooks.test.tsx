@@ -210,6 +210,37 @@ describe('useLocalMeshVertices', () => {
     expect(spy.mock.calls[0][1].maxFaces).toBe(LOCAL_VIEWER_MAX_FACES);
   });
 
+  it('con `maxFaces` pide ese presupuesto al motor y la clave lo incluye (distinta de la del visor)', async () => {
+    const qc = makeClient();
+    const info = await readyTopo(engine);
+    const spy = vi.spyOn(engine, 'decimate');
+    const { result } = renderHook(
+      () => ({ plan: useLocalMeshVertices({ maxFaces: 150_000 }), viewer: useLocalMeshVertices() }),
+      { wrapper: wrapperFor(qc) },
+    );
+    await waitFor(() => expect(result.current.plan.isSuccess && result.current.viewer.isSuccess).toBe(true));
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenCalledWith(info.handle, { maxFaces: 150_000 });
+    expect(spy).toHaveBeenCalledWith(info.handle, { maxFaces: LOCAL_VIEWER_MAX_FACES });
+    const keys = qc.getQueryCache().getAll().map((q) => q.queryKey);
+    expect(keys).toContainEqual(['local-mesh-vertices', info.sha256, 150_000]);
+    expect(keys).toContainEqual(['local-mesh-vertices', info.sha256, LOCAL_VIEWER_MAX_FACES]);
+  });
+
+  it('el mismo `maxFaces` reutiliza la caché y un presupuesto no válido cae al del visor', async () => {
+    const qc = makeClient();
+    await readyTopo(engine);
+    const spy = vi.spyOn(engine, 'decimate');
+    const a = renderHook(() => useLocalMeshVertices({ maxFaces: 150_000 }), { wrapper: wrapperFor(qc) });
+    await waitFor(() => expect(a.result.current.isSuccess).toBe(true));
+    const b = renderHook(() => useLocalMeshVertices({ maxFaces: 150_000 }), { wrapper: wrapperFor(qc) });
+    await waitFor(() => expect(b.result.current.isSuccess).toBe(true));
+    expect(spy).toHaveBeenCalledTimes(1);
+    const c = renderHook(() => useLocalMeshVertices({ maxFaces: Number.NaN }), { wrapper: wrapperFor(qc) });
+    await waitFor(() => expect(c.result.current.isSuccess).toBe(true));
+    expect(spy).toHaveBeenLastCalledWith(expect.anything(), { maxFaces: LOCAL_VIEWER_MAX_FACES });
+  });
+
   it('la segunda llamada con la misma huella usa la caché (aunque cambie el handle)', async () => {
     const qc = makeClient();
     const first = await readyTopo(engine, 'a.stl', 7);
@@ -702,6 +733,21 @@ describe('purga única de la caché local-mesh-* (W8C-02/03/04)', () => {
     const b = await readyTopo(engine, 'b.stl', 8);
     await waitFor(() => expect(new Set(shas(qc))).toEqual(new Set([b.sha256])));
     expect(shas(qc)).toHaveLength(4);
+  });
+
+  it('al cambiar la huella purga también las mallas con presupuesto distinto (clave de tres elementos)', async () => {
+    const qc = makeClient();
+    mountPurge(qc);
+    const a = await readyTopo(engine, 'a.stl', 7);
+    const hooks = renderHook(
+      () => ({ viewer: useLocalMeshVertices(), plan: useLocalMeshVertices({ maxFaces: 150_000 }) }),
+      { wrapper: wrapperFor(qc) },
+    );
+    await waitFor(() => expect(hooks.result.current.viewer.isSuccess && hooks.result.current.plan.isSuccess).toBe(true));
+    expect(shas(qc)).toEqual([a.sha256, a.sha256]);
+    const b = await readyTopo(engine, 'b.stl', 8);
+    await waitFor(() => expect(new Set(shas(qc))).toEqual(new Set([b.sha256])));
+    expect(shas(qc)).toHaveLength(2);
   });
 
   it('transición rápida A→B no purga las entradas de B ya cacheadas', async () => {

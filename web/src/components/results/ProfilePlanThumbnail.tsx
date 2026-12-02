@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useMeshVerticesRoi, useSections, useSectionProfiles } from '../../api/hooks';
 import { useSession } from '../../stores/session';
 import { Spinner } from '../ui/Spinner';
+import { PlanSurfaceImage } from './PlanSurfaceImage';
 import { createPlanProjection, useSurfaceRaster, expandPlanBounds, projectPlanPoint, sectionPlanPoints, planBounds } from './planGeometry';
 
 export const ProfilePlanThumbnail = memo(function ProfilePlanThumbnail({ sectionId, showTitle = true, fill = false }: { sectionId: string; showTitle?: boolean; fill?: boolean }) {
@@ -33,7 +34,7 @@ export const ProfilePlanThumbnail = memo(function ProfilePlanThumbnail({ section
       {showTitle && <h3 className="shrink-0 border-b border-border pb-2 text-sm font-medium text-text-primary">{t('profile_plan.title')}</h3>}
       {loading ? <div className={`flex ${mediaClass} items-center justify-center text-text-muted`}><Spinner size="sm" /></div> : error || !projection ? <div className={`flex ${mediaClass} items-center justify-center px-4 text-center text-xs text-text-muted`}>{t('plan_view.unavailable')}</div> : (
         <svg viewBox="0 0 1000 900" preserveAspectRatio="xMidYMid meet" className={`${mediaClass} overflow-hidden`} role="img" aria-label={t('profile_plan.active', { name: active?.name })}>
-          <image href={raster || undefined} opacity={raster ? 1 : 0} className="transition-opacity duration-150 motion-reduce:transition-none" width="1000" height="900" />
+          <PlanSurfaceImage placement={raster} width={1000} height={900} />
           {[...lines].sort((a, b) => Number(a.section.id === sectionId) - Number(b.section.id === sectionId)).map(({ section, points }) => (
             <polyline key={section.id} data-section-id={section.id} data-active={section.id === sectionId}
               points={points.map((point) => projectPlanPoint(...point, projection).join(',')).join(' ')}

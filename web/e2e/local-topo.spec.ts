@@ -35,7 +35,6 @@ const MAX_BODY_BYTES = 1.2 * MB;
 const MAX_TOTAL_TOPO_BYTES = 3 * MB;
 
 const TOPO_BYTES = fs.statSync(TOPO_STL).size;
-const DESIGN_BYTES = fs.statSync(DESIGN_STL).size;
 const sha256File = (file: string): string => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const TOPO_SHA = sha256File(TOPO_STL);
 const DESIGN_SHA = sha256File(DESIGN_STL);

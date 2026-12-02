@@ -17,7 +17,6 @@ vi.mock('../../../api/hooks', () => ({
   useSections: () => ({ data: [{ id: '1', name: 'A', origin: [20, 20], azimuth: 0 }] }),
   useSectionProfiles: () => [{ data: { topo: { distances: [0, 50], elevations: [1, 2] } } }],
 }));
-vi.mock('../planGeometry', async (original) => ({ ...await original<typeof import('../planGeometry')>(), createSurfaceRaster: () => 'raster' }));
 
 describe('selected 3D guide curve', () => {
   it('returns the saved original XY without requiring transient selection', () => {

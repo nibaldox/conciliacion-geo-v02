@@ -99,13 +99,31 @@ describe('hooks de malla con id local', () => {
     expect(get).not.toHaveBeenCalled();
   });
 
-  it('useMeshVertices usa LOCAL_VIEWER_MAX_FACES y no reenvía el step del servidor', async () => {
+  it('useMeshVertices sin `step` usa LOCAL_VIEWER_MAX_FACES (visor) y no toca la red', async () => {
     const get = vi.spyOn(client, 'get');
     const decimate = vi.spyOn(engine, 'decimate');
-    const { result } = renderHook(() => useMeshVertices(localId, 150000), { wrapper: wrapperFor(makeClient()) });
+    const { result } = renderHook(() => useMeshVertices(localId), { wrapper: wrapperFor(makeClient()) });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(decimate).toHaveBeenCalledWith(info.handle, { maxFaces: LOCAL_VIEWER_MAX_FACES });
     expect((result.current.data as VerticesResponse | undefined)?.flatFaces).toBeDefined();
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it('useMeshVertices con `step` explícito lo usa como presupuesto local (vista en planta) con otra clave que el visor', async () => {
+    const get = vi.spyOn(client, 'get');
+    const decimate = vi.spyOn(engine, 'decimate');
+    const qc = makeClient();
+    const { result } = renderHook(
+      () => ({ plan: useMeshVertices(localId, 150000), viewer: useMeshVertices(localId) }),
+      { wrapper: wrapperFor(qc) },
+    );
+    await waitFor(() => expect(result.current.plan.isSuccess && result.current.viewer.isSuccess).toBe(true));
+    expect(decimate).toHaveBeenCalledWith(info.handle, { maxFaces: 150000 });
+    expect(decimate).toHaveBeenCalledWith(info.handle, { maxFaces: LOCAL_VIEWER_MAX_FACES });
+    expect(result.current.plan.data).not.toBe(result.current.viewer.data);
+    const keys = qc.getQueryCache().getAll().map((q) => q.queryKey);
+    expect(keys).toContainEqual(['local-mesh-vertices', info.sha256, 150000]);
+    expect(keys).toContainEqual(['local-mesh-vertices', info.sha256, LOCAL_VIEWER_MAX_FACES]);
     expect(get).not.toHaveBeenCalled();
   });
 
@@ -150,7 +168,7 @@ describe('hooks de malla con id local', () => {
   it('con id del servidor sigue pidiendo a la red (step 150000) y no usa el motor', async () => {
     const get = vi.spyOn(client, 'get').mockResolvedValue({ data: { x: [], y: [], z: [], faces: [] } });
     const decimate = vi.spyOn(engine, 'decimate');
-    const { result } = renderHook(() => useMeshVertices('srv-1', 150000), { wrapper: wrapperFor(makeClient()) });
+    const { result } = renderHook(() => useMeshVertices('srv-1'), { wrapper: wrapperFor(makeClient()) });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(get).toHaveBeenCalledWith('/meshes/srv-1/vertices', { params: { step: 150000 } });
     expect(decimate).not.toHaveBeenCalled();

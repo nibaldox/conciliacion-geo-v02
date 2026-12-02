@@ -237,16 +237,35 @@ function toVerticesResponse(mesh: {
   return { x: mesh.x, y: mesh.y, z: mesh.z, flatFaces: mesh.faces };
 }
 
+/** Opciones de `useLocalMeshVertices`: las comunes más un presupuesto de caras. */
+export interface LocalMeshVerticesOptions extends LocalMeshQueryOptions {
+  /**
+   * Presupuesto de caras de esta consulta; forma parte de la clave de React
+   * Query, así que cada presupuesto tiene su propia malla en caché. Por defecto
+   * (o si no es un entero positivo) `LOCAL_VIEWER_MAX_FACES`, el del visor 3D.
+   * La vista en planta del Dashboard pide 150 000, como el `step` del servidor.
+   */
+  maxFaces?: number;
+}
+
+function resolveMaxFaces(maxFaces: number | undefined): number {
+  return typeof maxFaces === 'number' && Number.isFinite(maxFaces) && maxFaces >= 1
+    ? Math.floor(maxFaces)
+    : LOCAL_VIEWER_MAX_FACES;
+}
+
 /**
- * Malla del visor: completa si tiene ≤ `LOCAL_VIEWER_MAX_FACES` caras, si no
- * simplificada. Sin `step`: el presupuesto es siempre el del visor local.
+ * Malla del visor: completa si tiene ≤ `maxFaces` caras (por defecto
+ * `LOCAL_VIEWER_MAX_FACES`), si no simplificada. Sin `maxFaces` el presupuesto
+ * es siempre el del visor local.
  */
-export function useLocalMeshVertices(options?: LocalMeshQueryOptions) {
+export function useLocalMeshVertices(options?: LocalMeshVerticesOptions) {
   const topo = useAllowedTopo(options);
+  const maxFaces = resolveMaxFaces(options?.maxFaces);
   return useQuery({
-    queryKey: [`${KEY_PREFIX}vertices`, topo?.sha256 ?? null, LOCAL_VIEWER_MAX_FACES],
+    queryKey: [`${KEY_PREFIX}vertices`, topo?.sha256 ?? null, maxFaces],
     queryFn: async (): Promise<VerticesResponse> =>
-      toVerticesResponse(await getEngine().decimate(topo!.handle, { maxFaces: LOCAL_VIEWER_MAX_FACES })),
+      toVerticesResponse(await getEngine().decimate(topo!.handle, { maxFaces })),
     enabled: topo !== null,
     ...ENGINE_QUERY,
     // Los buffers grandes no se recorren ni se comparan (W8-05).

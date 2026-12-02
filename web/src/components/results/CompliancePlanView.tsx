@@ -14,7 +14,8 @@ import { planColor, planStatusStrokeDash, sectionParameterPassRate, sectionScore
 
 export type { PlanColorBy, PlanStatusKey } from './planColors';
 
-import { createPlanProjection, useSurfaceRaster, projectPlanPoint, sectionPlanPoints, planBounds, type Projection } from './planGeometry';
+import { PlanSurfaceImage } from './PlanSurfaceImage';
+import { PLAN_VIEW_MAX_FACES, createPlanProjection, useSurfaceRaster, projectPlanPoint, sectionPlanPoints, planBounds, type Projection } from './planGeometry';
 
 export { createPlanProjection, projectPlanPoint } from './planGeometry';
 
@@ -114,7 +115,7 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
   }, []);
   const topoMeshId = useSession((state) => state.topoMeshId);
   const guideCurve = useSession((state) => state.guideCurve);
-  const { data: vertices, isLoading, error } = useMeshVertices(topoMeshId);
+  const { data: vertices, isLoading, error } = useMeshVertices(topoMeshId, PLAN_VIEW_MAX_FACES);
   const { data: sections } = useSections();
   const names = new Set(results.map((row) => row.section));
   const frameNames = new Set((frameResults ?? results).map((row) => row.section));
@@ -185,7 +186,7 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
           onPointerDown={(event) => { if (event.button !== 0) return; drag.current = { x: event.clientX, y: event.clientY, moved: false }; (event.target as Element).setPointerCapture?.(event.pointerId); }}
           onPointerMove={move} onPointerUp={() => { suppressClick.current = drag.current?.moved ?? false; drag.current = null; }} onPointerCancel={() => { drag.current = null; }}
           onClick={() => { if (!suppressClick.current) onSelectSection?.(null); suppressClick.current = false; }}>
-          <image href={raster || undefined} opacity={raster ? 1 : 0} className="transition-opacity duration-150 motion-reduce:transition-none" width="1000" height="600" />
+          <PlanSurfaceImage placement={raster} width={1000} height={600} />
           {lines.map(({ section }) => {
             const values = sectionValues.get(section.name)!;
             const { status, color } = values;
@@ -229,7 +230,7 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
     >
       {loading ? <div className="flex aspect-[5/3] items-center justify-center"><Spinner /></div> : error || !projection || !lines.length ? <p className="flex aspect-[5/3] items-center justify-center text-sm text-text-muted">{t('plan_view.unavailable')}</p> : (
         <svg viewBox="0 0 1000 600" role="img" aria-label={t('plan_view.title')} className="w-full rounded-md bg-surface-sunken" style={{ maxHeight: 620 }}>
-          <image href={raster || undefined} opacity={raster ? 1 : 0} className="transition-opacity duration-150 motion-reduce:transition-none" width="1000" height="600" />
+          <PlanSurfaceImage placement={raster} width={1000} height={600} />
           {Array.from({ length: 5 }, (_, index) => {
             const x = projection.xMin + (projection.xMax - projection.xMin) * index / 4;
             const y = projection.yMin + (projection.yMax - projection.yMin) * index / 4;
