@@ -25,6 +25,7 @@ export const sha256stream_update: (a: number, b: number, c: number) => void;
 export const stlsession_finish: (a: number) => [number, number, number];
 export const stlsession_new: (a: number) => [number, number, number];
 export const stlsession_push: (a: number, b: number, c: number) => [number, number];
+export const take_alloc_failure: () => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __externref_table_dealloc: (a: number) => void;
 export const __wbindgen_free: (a: number, b: number, c: number) => void;

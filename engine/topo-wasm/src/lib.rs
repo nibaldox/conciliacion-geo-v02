@@ -9,6 +9,10 @@
 //! * [`plan_grid`]`(handle, x0, y0, cell_m, nx, ny) -> Float32Array` (grilla de planta, F4.3).
 //! * [`mesh_positions`] y [`mesh_indices`]: buffers de la malla completa (para el decimado en TS).
 //! * [`mesh_stats`], [`dispose`], [`info`].
+//! * [`take_alloc_failure`]: `true` si el asignador global devolvió nulo desde la última lectura.
+//!   Un fallo de asignación sin manejar (`handle_alloc_error`) aborta el módulo con `unreachable`,
+//!   igual que un `panic`; el Worker consulta esta bandera tras un `WebAssembly.RuntimeError` para
+//!   distinguir «sin memoria» (`out_of_memory`) de un defecto del motor (`internal`).
 //!
 //! Errores: toda excepción es un `Error` de JS cuyo mensaje empieza por el código de
 //! `EngineErrorCode` (C7) seguido de `": "` y el detalle, p. ej. `invalid_stl: …`.
@@ -19,7 +23,8 @@
 
 mod mini_json;
 
-use std::cell::RefCell;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use mini_json::Value;
@@ -42,6 +47,59 @@ const MAX_PROFILE_ITEMS: usize = 2000;
 const MAX_SECTIONS_JSON_BYTES: usize = 4 << 20;
 /// Mayor entero exacto en `f64`; `total_size` llega como `number`.
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+// ---------------------------------------------------------------------------
+// Asignador global con registro de fallos
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// `Cell<bool>` con valor constante: sin inicialización perezosa ni destructor, así que es
+    /// seguro tocarlo desde dentro del asignador (no reserva memoria). En wasm es un estático.
+    static ALLOC_FAILED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Envoltorio de `System` (dlmalloc en wasm32) que anota cada reserva que devuelve nulo. No cambia
+/// el comportamiento: solo deja constancia antes de que `handle_alloc_error` aborte el módulo.
+struct TrackingAlloc;
+
+#[inline]
+fn note_failure<T>(ptr: *mut T) -> *mut T {
+    if ptr.is_null() {
+        // `try_with` no entra en pánico si el almacenamiento ya no existe (fin del hilo en host).
+        let _ = ALLOC_FAILED.try_with(|flag| flag.set(true));
+    }
+    ptr
+}
+
+// SAFETY: delega en `System` sin alterar sus contratos; solo escribe un `Cell<bool>` sin reservar.
+unsafe impl GlobalAlloc for TrackingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note_failure(System.alloc(layout))
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout)
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        note_failure(System.alloc_zeroed(layout))
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        note_failure(System.realloc(ptr, layout, new_size))
+    }
+}
+
+#[global_allocator]
+static GLOBAL: TrackingAlloc = TrackingAlloc;
+
+/// Lee y borra la bandera de fallo de asignación (la reserva que devolvió nulo). Seguro de llamar
+/// tras un `unreachable`: no reserva memoria. Un fallo que el motor maneja (`try_reserve`) también
+/// la levanta; por eso el Worker la consume tras cada error y solo la usa si el error fue un abort.
+#[wasm_bindgen]
+pub fn take_alloc_failure() -> bool {
+    ALLOC_FAILED.try_with(|flag| flag.replace(false)).unwrap_or(false)
+}
 
 // ---------------------------------------------------------------------------
 // Errores
@@ -617,6 +675,22 @@ mod tests {
         format!(
             r#"{{"section_key":"{key}","name":"S","origin":[5.0,5.0],"dx":{dx},"dy":1.0,"lower":-4.0,"upper":4.0}}"#
         )
+    }
+
+    #[test]
+    fn failed_allocation_sets_the_flag_once() {
+        let _ = take_alloc_failure(); // la bandera es por hilo; parte de cero
+        assert!(!take_alloc_failure());
+        // 2^62 B (4 EiB) no existen en ningún host: el asignador devuelve nulo.
+        let huge = Layout::from_size_align(1usize << 62, 1).unwrap();
+        let ptr = unsafe { std::alloc::alloc(std::hint::black_box(huge)) };
+        // `black_box` impide que LLVM elimine el par reserva/comprobación (asume que no es nulo).
+        assert!(std::hint::black_box(ptr).is_null());
+        assert!(take_alloc_failure(), "el asignador debía anotar la reserva fallida");
+        assert!(!take_alloc_failure(), "la lectura borra la bandera");
+        let mut w: Vec<u8> = Vec::new();
+        w.try_reserve_exact(1024).unwrap();
+        assert!(!take_alloc_failure(), "una reserva correcta no la levanta");
     }
 
     #[test]

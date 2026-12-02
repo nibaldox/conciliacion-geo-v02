@@ -117,6 +117,13 @@ export function mesh_stats(handle: number): Float64Array;
  */
 export function plan_grid(handle: number, x0: number, y0: number, cell_m: number, nx: number, ny: number): Float32Array;
 
+/**
+ * Lee y borra la bandera de fallo de asignación (la reserva que devolvió nulo). Seguro de llamar
+ * tras un `unreachable`: no reserva memoria. Un fallo que el motor maneja (`try_reserve`) también
+ * la levanta; por eso el Worker la consume tras cada error y solo la usa si el error fue un abort.
+ */
+export function take_alloc_failure(): boolean;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -145,6 +152,7 @@ export interface InitOutput {
     readonly stlsession_finish: (a: number) => [number, number, number];
     readonly stlsession_new: (a: number) => [number, number, number];
     readonly stlsession_push: (a: number, b: number, c: number) => [number, number];
+    readonly take_alloc_failure: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

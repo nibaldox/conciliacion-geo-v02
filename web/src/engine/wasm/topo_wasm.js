@@ -349,6 +349,17 @@ export function plan_grid(handle, x0, y0, cell_m, nx, ny) {
     wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
     return v1;
 }
+
+/**
+ * Lee y borra la bandera de fallo de asignación (la reserva que devolvió nulo). Seguro de llamar
+ * tras un `unreachable`: no reserva memoria. Un fallo que el motor maneja (`try_reserve`) también
+ * la levanta; por eso el Worker la consume tras cada error y solo la usa si el error fue un abort.
+ * @returns {boolean}
+ */
+export function take_alloc_failure() {
+    const ret = wasm.take_alloc_failure();
+    return ret !== 0;
+}
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,

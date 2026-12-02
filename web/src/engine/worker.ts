@@ -60,7 +60,13 @@ export type WasmApi = Pick<
   | 'mesh_indices'
   | 'contours'
   | 'plan_grid'
->;
+> & {
+  /**
+   * Lee y borra la bandera «el asignador devolvió nulo» (`take_alloc_failure` del wasm). Opcional
+   * para tolerar dobles de prueba y artefactos anteriores.
+   */
+  take_alloc_failure?: () => boolean;
+};
 
 export interface EngineWorkerDeps {
   /** Carga e instancia el wasm; por defecto, el módulo generado (carga perezosa). */
@@ -92,15 +98,31 @@ const OOM_PATTERN =
  * Traduce lo que lance el wasm (o el entorno) a `EngineError`. El wasm lanza
  * `Error("<code>: <detalle>")` con códigos de C7: se toma el prefijo. Lo que no
  * encaja es `internal`; la falta de memoria se reconoce por su mensaje.
+ *
+ * Un fallo de asignación sin manejar en Rust→wasm aborta el módulo con
+ * `WebAssembly.RuntimeError: unreachable`, indistinguible por el mensaje de un `panic` real
+ * (defecto del motor). Por eso un `RuntimeError` nunca se toma por falta de memoria según su
+ * texto: solo si `allocFailed` (la bandera del asignador del crate, `take_alloc_failure`) dice
+ * que una reserva devolvió nulo, y solo para `unreachable`; cualquier otro caso sigue siendo
+ * `internal`.
  */
-export function mapWasmError(e: unknown): EngineError {
+export function mapWasmError(e: unknown, allocFailed = false): EngineError {
   if (e instanceof EngineError) return e;
   const message = e instanceof Error ? e.message : typeof e === 'string' ? e : '';
   const m = CODE_PREFIX.exec(message);
   if (m && (ERROR_CODES as readonly string[]).includes(m[1])) {
     return new EngineError(m[1] as EngineErrorCode, m[2]);
   }
-  if (OOM_PATTERN.test(message) && !(e instanceof WebAssembly.RuntimeError)) {
+  if (e instanceof WebAssembly.RuntimeError) {
+    if (allocFailed && /^unreachable\b/i.test(message)) {
+      return new EngineError(
+        'out_of_memory',
+        'se agotó la memoria del motor wasm (la reserva que falló abortó el módulo)',
+      );
+    }
+    return new EngineError('internal', message || 'error desconocido');
+  }
+  if (OOM_PATTERN.test(message)) {
     return new EngineError('out_of_memory', message);
   }
   return new EngineError('internal', message || 'error desconocido');
@@ -161,6 +183,7 @@ export function setupEngineWorker(scope: EngineWorkerScope, deps: EngineWorkerDe
   const active = new Set<number>();
   const cancelled = new Set<number>();
   let wasmPromise: Promise<WasmApi> | null = null;
+  let wasmApi: WasmApi | null = null;
   let used = false;
 
   const post = (event: EngineEvent, transfer?: Transferable[]) =>
@@ -168,13 +191,30 @@ export function setupEngineWorker(scope: EngineWorkerScope, deps: EngineWorkerDe
   const progress = (id: number, p: Progress) => post({ id, type: 'progress', progress: p });
 
   const getWasm = (): Promise<WasmApi> => {
-    wasmPromise ??= (deps.loadWasm ?? defaultLoadWasm)().catch((e: unknown) => {
-      throw new EngineError(
-        'engine_unavailable',
-        e instanceof Error ? e.message : 'no se pudo cargar el motor wasm',
-      );
-    });
+    wasmPromise ??= (deps.loadWasm ?? defaultLoadWasm)().then(
+      (api) => (wasmApi = api),
+      (e: unknown) => {
+        throw new EngineError(
+          'engine_unavailable',
+          e instanceof Error ? e.message : 'no se pudo cargar el motor wasm',
+        );
+      },
+    );
     return wasmPromise;
+  };
+
+  /**
+   * Lee y borra la bandera de fallo de asignación del wasm. Se consume tras CADA error (no solo
+   * tras un abort): un `try_reserve` que el motor maneja también la levanta y, si quedara puesta,
+   * un `panic` posterior se disfrazaría de falta de memoria. Una instancia abortada sigue siendo
+   * invocable para esta lectura (no reserva memoria).
+   */
+  const takeAllocFailure = (): boolean => {
+    try {
+      return wasmApi?.take_alloc_failure?.() ?? false;
+    } catch {
+      return false;
+    }
   };
 
   const checkCancel = (id: number) => {
@@ -439,7 +479,7 @@ export function setupEngineWorker(scope: EngineWorkerScope, deps: EngineWorkerDe
           throw new EngineError('internal', 'mensaje desconocido');
       }
     } catch (e) {
-      const err = mapWasmError(e);
+      const err = mapWasmError(e, takeAllocFailure());
       post({ id, type: 'error', code: err.code, message: err.message });
     } finally {
       active.delete(id);
