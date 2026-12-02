@@ -493,6 +493,10 @@ async def delete_section(session_id: str, args: SectionDeleteArgs) -> Dict[str, 
     }
 
 
+#: Structured 409 codes of the pipeline that the agent reports by code instead of ``pipeline_rejected``.
+_STRUCTURED_409_CODES = frozenset({"process_superseded", "topo_changed_during_process", "process_running"})
+
+
 async def run_reconciliation(
     session_id: str, args: RunReconciliationArgs
 ) -> Dict[str, Any]:
@@ -534,6 +538,12 @@ async def run_reconciliation(
                 "message": _MSG_TOPO_PROFILES_MISSING.format(
                     sections=_listing(missing, 10)
                 ),
+            }
+        if isinstance(detail, dict) and detail.get("code") in _STRUCTURED_409_CODES:
+            return {
+                "ok": False,
+                "error": str(detail["code"]),
+                "message": str(detail.get("message") or detail["code"])[:200],
             }
         return {
             "ok": False,

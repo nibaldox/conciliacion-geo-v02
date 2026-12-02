@@ -624,6 +624,12 @@ def _execute_pipeline_sync(
     }
 
 
+def _claim_and_run_for_request(requested_session_id: Optional[str], body_overrides: dict) -> dict:
+    """Worker-thread body of ``POST /process``: resolve the session, then claim and run."""
+    session_id = db.get_or_create_session(requested_session_id)
+    return claim_and_run_pipeline_sync(session_id, body_overrides, _run_pipeline_sync)
+
+
 @router.post("")
 async def run_process(request: Request, body: Optional[schemas.ProcessSettings] = None):
     """
@@ -646,21 +652,22 @@ async def run_process(request: Request, body: Optional[schemas.ProcessSettings] 
     DB persistence) is executed off the event loop via ``run_in_executor``.
     """
     try:
-        session_id = db.get_or_create_session(request.state.session_id)
-
         body_overrides: dict = {}
         if body is not None:
             body_dict = body.model_dump() if hasattr(body, "model_dump") else body.dict()
             body_overrides = body_dict
 
-        # The claim, the run and the return to ``idle`` on any failure all happen in the
-        # worker thread (``claim_and_run_pipeline_sync``): the reset survives a cancelled request.
+        # The session lookup, the claim, the run and the return to ``idle`` on any failure all
+        # happen in the worker thread: the reset survives a cancelled request and the SQLite
+        # round-trip of ``get_or_create_session`` never blocks the event loop (R29 F68D-03).
         return await _run_in_executor(
-            claim_and_run_pipeline_sync, session_id, body_overrides, _run_pipeline_sync
+            _claim_and_run_for_request, request.state.session_id, body_overrides
         )
     except ProcessAlreadyRunning:
-        logger.warning("Process rejected: status=409 detail=%s", _MSG_PROCESS_RUNNING)
-        raise HTTPException(409, detail=_MSG_PROCESS_RUNNING)
+        logger.warning("Process rejected: status=409 code=process_running")
+        raise HTTPException(
+            409, detail={"code": "process_running", "message": _MSG_PROCESS_RUNNING}
+        )
     except NoSectionsToProcess:
         logger.warning("Process rejected: status=400 detail=Load sections first")
         raise HTTPException(400, "Load sections first")

@@ -6,8 +6,16 @@ Routes are split across api/routers/ — this file wires them together.
 import asyncio
 import logging
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+try:  # POSIX only: the cross-process startup lock (R29 F68D-01); Windows falls back to the worker count
+    import fcntl
+except ImportError:  # pragma: no cover - exercised by monkeypatching ``fcntl`` to ``None``
+    fcntl = None  # type: ignore[assignment]
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -129,14 +137,95 @@ async def _run_startup_vacuum() -> None:
         logger.info("Startup VACUUM: %s", result)
 
 
+LIFESPAN_LOCK_SUFFIX = ".lifespan.lock"
+"""Lock file next to the database shared by every server process that serves it."""
+
+_LOCK_SHARED_WAIT_S = 10.0
+
+
+def _lifespan_lock_path() -> Path:
+    return Path(str(db.DB_PATH) + LIFESPAN_LOCK_SUFFIX)
+
+
 def _reset_orphan_process_runs() -> None:
-    """No pipeline thread survives a restart: release the sessions a previous process left busy."""
+    """No pipeline thread of THIS process survives a restart: release what a previous one left busy."""
     try:
         count = reset_stale_process_runs()
         if count:
             logger.warning("Startup reset %d orphan running/processing session(s) to idle", count)
     except Exception:
         logger.exception("Startup process-status reset failed; continuing startup")
+
+
+def _acquire_lifespan_lock() -> Optional[int]:
+    """Take the startup lock, reset orphan runs only if no other server process is alive, keep it shared.
+
+    The reset frees every busy session, which is only right when no other process serving
+    the same database can own a live run (several uvicorn workers, an overlapped restart on
+    a shared Docker volume; R29 F68D-01). So: an exclusive non-blocking ``flock`` on
+    ``<DB_PATH>.lifespan.lock``; only the process that gets it resets, then it downgrades
+    to a shared lock and keeps the descriptor open for the whole lifespan (the kernel
+    drops it on exit or crash, so no stale lock survives). A process that does not get it
+    does not reset and only takes the shared lock. Returns the descriptor to pass to
+    :func:`_release_lifespan_lock`; ``None`` when no lock is held.
+
+    Without ``fcntl`` (Windows) or when the lock file cannot be opened, the reset runs only
+    if a single worker is configured.
+    """
+    fd: Optional[int] = None
+    if fcntl is not None:
+        try:
+            fd = os.open(_lifespan_lock_path(), os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError:
+            logger.warning("Cannot open the lifespan lock file %s", _lifespan_lock_path(), exc_info=True)
+    if fd is None or fcntl is None:
+        workers = DEPLOY.workers
+        if workers <= 1:
+            _reset_orphan_process_runs()
+        else:
+            logger.warning(
+                "Startup reset of orphan runs skipped: no cross-process lock and %d workers configured", workers
+            )
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            logger.info(
+                "Orphan runs not reset at startup: another server process holds %s",
+                _lifespan_lock_path(),
+            )
+        else:
+            _reset_orphan_process_runs()
+        _lock_shared(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _lock_shared(fd: int) -> None:
+    """Downgrade/take the shared lock; wait briefly for a peer that is mid-reset (exclusive)."""
+    assert fcntl is not None
+    deadline = time.monotonic() + _LOCK_SHARED_WAIT_S
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                logger.warning("Could not take the shared lifespan lock; continuing without it")
+                return
+            time.sleep(0.05)
+
+
+def _release_lifespan_lock(fd: Optional[int]) -> None:
+    if fd is None:
+        return
+    try:
+        os.close(fd)  # closing the descriptor releases the flock
+    except OSError:
+        logger.warning("Could not close the lifespan lock", exc_info=True)
 
 
 async def _run_startup_session_cleanup() -> None:
@@ -150,14 +239,14 @@ async def _run_startup_session_cleanup() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    _reset_orphan_process_runs()
-    await _run_startup_session_cleanup()
-    await _run_startup_vacuum()
+    lock_fd = _acquire_lifespan_lock()
     stop_cleanup = asyncio.Event()
     cleanup_task = None
     ai_conversations_task = None
 
     try:
+        await _run_startup_session_cleanup()
+        await _run_startup_vacuum()
         open_sentinel()
         await run_db(db.delete_old_ai_conversations, CONVERSATION_TTL_HOURS)
         cleanup_task = asyncio.create_task(cleanup_pending_imports(stop_cleanup))
@@ -176,7 +265,10 @@ async def lifespan(app: FastAPI):
             deleted = await run_db(cleanup_old_sessions)
             logger.info("Shutdown session cleanup deleted %d sessions", deleted)
         finally:
-            close_sentinel()
+            try:
+                close_sentinel()
+            finally:
+                _release_lifespan_lock(lock_fd)
 
 
 app = FastAPI(

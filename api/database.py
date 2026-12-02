@@ -362,7 +362,12 @@ def _ensure_process_run_column(conn: sqlite3.Connection) -> None:
     """Add ``sessions.process_run_id`` (token of the run that owns the lock) to old databases."""
     session_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
     if "process_run_id" not in session_columns:
-        conn.execute("ALTER TABLE sessions ADD COLUMN process_run_id TEXT")
+        try:
+            conn.execute("ALTER TABLE sessions ADD COLUMN process_run_id TEXT")
+        except sqlite3.OperationalError as exc:
+            # Another process (a second worker starting at the same time) added it first (R29 F68D-04).
+            if "duplicate column name" not in str(exc).lower():
+                raise
 
 
 def create_session() -> str:
@@ -1098,15 +1103,23 @@ def commit_pipeline_results(
     status). Otherwise extraction cache, results and the ``complete`` status land together.
 
     With ``run_id`` the run must also still be the session's current one (token of
-    :func:`begin_process_run`); a run superseded by a newer one raises
-    :class:`StaleProcessRunError` and writes nothing (R28 F68AC-03).
+    :func:`begin_process_run`) AND the session must still be busy: a run superseded by a
+    newer one, or whose lock was released (sections changed, restart) with nobody taking
+    over, raises :class:`StaleProcessRunError` and writes nothing (R28 F68AC-03, R29 F68D-02).
+    ``complete`` clears the token, so the same run cannot commit twice.
     """
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
         if run_id is not None:
-            current = conn.execute("SELECT process_run_id FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            if current is None or current["process_run_id"] != run_id:
+            current = conn.execute(
+                "SELECT process_run_id, process_status FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if (
+                current is None
+                or current["process_run_id"] != run_id
+                or current["process_status"] not in BUSY_STATUSES
+            ):
                 raise StaleProcessRunError(session_id)
         if _topo_identity_in(conn, session_id) != expected_topo:
             raise TopoChangedDuringProcessError(session_id)
@@ -1123,7 +1136,7 @@ def commit_pipeline_results(
             )
         conn.execute(
             "UPDATE sessions SET process_status = 'complete', current_section = ?, total_sections = ?, "
-            "completed_sections = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "completed_sections = ?, process_run_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             (total_sections, total_sections, total_sections, session_id),
         )
         conn.commit()
@@ -1348,7 +1361,7 @@ def _invalidate_analysis_in(conn: sqlite3.Connection, session_id: str) -> None:
     conn.execute("DELETE FROM extraction_cache WHERE session_id = ?", (session_id,))
     conn.execute(
         "UPDATE sessions SET process_status = 'idle', current_section = 0, "
-        "total_sections = 0, completed_sections = 0, "
+        "total_sections = 0, completed_sections = 0, process_run_id = NULL, "
         "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         (session_id,),
     )

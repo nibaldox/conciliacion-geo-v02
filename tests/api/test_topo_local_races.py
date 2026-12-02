@@ -267,10 +267,42 @@ def test_pipeline_discards_results_when_the_local_topo_changed(client, local_ses
         thread.join(60)
     resp = out["resp"]
     assert resp.status_code == 409, resp.text
-    assert resp.json()["detail"]["code"] == "topo_changed_during_process"
+    # the change released the lock (R29 F68D-02): the run is superseded, whoever comes next
+    assert resp.json()["detail"]["code"] == "process_superseded"
     assert db.get_topo_local(sid)["sha256"] == SHA_OTHER
     assert _count("results", sid) == 0 and _count("extraction_cache", sid) == 0
     assert db.get_process_status(sid)["status"] == "idle"
+
+
+def test_pipeline_that_keeps_its_lock_discards_results_when_the_local_topo_changed(client, local_session, monkeypatch):
+    """The topography identity check still guards a run whose token and busy state survived."""
+    sid = local_session
+    pause = _Pause(monkeypatch)
+    thread, out = _run_in_thread(client, sid)
+    try:
+        assert pause.reached.wait(30)
+        conn = db.get_connection()
+        try:
+            run_id = conn.execute("SELECT process_run_id FROM sessions WHERE id = ?", (sid,)).fetchone()[0]
+        finally:
+            conn.close()
+        db.update_process_status(sid, "idle")  # the guard is off: replace the topography
+        assert client.put(LOCAL, json=_body(), headers=_h(sid)).status_code == 200
+        conn = db.get_connection()  # ...and the lock comes back under the same token
+        try:
+            conn.execute(
+                "UPDATE sessions SET process_status = 'running', process_run_id = ? WHERE id = ?", (run_id, sid)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    finally:
+        pause.release()
+        thread.join(60)
+    resp = out["resp"]
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["code"] == "topo_changed_during_process"
+    assert _count("results", sid) == 0 and _count("extraction_cache", sid) == 0
 
 
 def test_pipeline_discards_results_when_the_server_topo_mesh_changed(client, pit_mesh_design, pit_mesh_asbuilt, monkeypatch):
@@ -289,7 +321,7 @@ def test_pipeline_discards_results_when_the_server_topo_mesh_changed(client, pit
         thread.join(60)
     resp = out["resp"]
     assert resp.status_code == 409, resp.text
-    assert resp.json()["detail"]["code"] == "topo_changed_during_process"
+    assert resp.json()["detail"]["code"] == "process_superseded"
     assert _count("results", sid) == 0 and _count("extraction_cache", sid) == 0
     assert db.get_process_status(sid)["status"] == "idle"
 
