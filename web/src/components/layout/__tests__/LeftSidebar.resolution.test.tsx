@@ -4,11 +4,13 @@ import userEvent from '@testing-library/user-event';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import es from '../../../locales/es.json';
+import en from '../../../locales/en.json';
 import { DEFAULT_SETTINGS, DEFAULT_TOLERANCES } from '../../../utils/constants';
 import { useSession } from '../../../stores/session';
 import { LeftSidebar } from '../LeftSidebar';
 
 const updateSpy = vi.hoisted(() => vi.fn());
+const updateState = vi.hoisted(() => ({ isError: false, error: null as unknown }));
 
 vi.mock('../../../api/hooks', () => {
   const mutationStub = () => ({ mutate: vi.fn(), isPending: false });
@@ -16,7 +18,7 @@ vi.mock('../../../api/hooks', () => {
     useSettings: () => ({ data: settingsData }),
     useProcessStatus: () => ({ data: undefined }),
     useSections: () => ({ data: [] }),
-    useUpdateSettings: () => ({ mutate: updateSpy, isPending: false }),
+    useUpdateSettings: () => ({ mutate: updateSpy, isPending: false, ...updateState }),
     useUploadMesh: mutationStub,
     useDeleteMesh: mutationStub,
     useMeshInfo: () => ({ data: undefined }),
@@ -38,9 +40,14 @@ vi.mock('../LanguageToggle', () => ({ LanguageToggle: () => <div /> }));
 const settingsData = { process: DEFAULT_SETTINGS, tolerances: DEFAULT_TOLERANCES };
 
 const i18n = createInstance();
-void i18n.init({ lng: 'es', resources: { es: { translation: es } }, initAsync: false });
+void i18n.init({
+  lng: 'es',
+  resources: { es: { translation: es }, en: { translation: en } },
+  initAsync: false,
+});
 
-function renderSidebar() {
+function renderSidebar(lng: 'es' | 'en' = 'es') {
+  void i18n.changeLanguage(lng);
   return render(
     <I18nextProvider i18n={i18n}>
       <LeftSidebar />
@@ -73,6 +80,8 @@ describe('LeftSidebar — campo de resolución (cotas del servidor 0,05–10 m)'
 
   beforeEach(() => {
     updateSpy.mockClear();
+    updateState.isError = false;
+    updateState.error = null;
     useSession.getState().reset();
     useSession.setState({ designMeshId: 'design-1', topoMeshId: 'topo-1', openWorkflowStep: 'parameters' });
   });
@@ -103,5 +112,45 @@ describe('LeftSidebar — campo de resolución (cotas del servidor 0,05–10 m)'
     expect(updateSpy).toHaveBeenCalled();
     const payload = updateSpy.mock.calls.at(-1)?.[0] as { process: { resolution: number } };
     expect(payload.process.resolution).toBe(0.1);
+  });
+});
+
+describe('LeftSidebar — error al guardar ajustes (O12-05.3)', () => {
+  const httpError = (status: number) =>
+    Object.assign(new Error(`HTTP ${status}`), { response: { status, data: { detail: 'x' } } });
+
+  beforeEach(() => {
+    updateSpy.mockClear();
+    updateState.isError = false;
+    updateState.error = null;
+    useSession.getState().reset();
+    useSession.setState({ designMeshId: 'design-1', topoMeshId: 'topo-1', openWorkflowStep: 'parameters' });
+  });
+
+  it('sin error no hay aviso', () => {
+    renderSidebar();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('un 422 muestra un aviso accesible con el rango válido (es)', () => {
+    updateState.isError = true;
+    updateState.error = httpError(422);
+    renderSidebar();
+    expect(screen.getByRole('alert')).toHaveTextContent(es.sidebar.settings_save_invalid);
+  });
+
+  it('un 422 se traduce al inglés', () => {
+    updateState.isError = true;
+    updateState.error = httpError(422);
+    renderSidebar('en');
+    expect(screen.getByRole('alert')).toHaveTextContent(en.sidebar.settings_save_invalid);
+    expect(en.sidebar.settings_save_invalid).not.toBe(es.sidebar.settings_save_invalid);
+  });
+
+  it('otro fallo (red/500) muestra el aviso genérico', () => {
+    updateState.isError = true;
+    updateState.error = httpError(500);
+    renderSidebar();
+    expect(screen.getByRole('alert')).toHaveTextContent(es.sidebar.settings_save_error);
   });
 });

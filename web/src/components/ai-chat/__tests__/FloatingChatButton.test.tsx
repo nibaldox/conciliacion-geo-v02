@@ -173,6 +173,8 @@ describe('FloatingChatButton', () => {
       (call) => (call[0] as { queryKey: unknown }).queryKey,
     );
     expect(invalidatedKeys).toEqual([
+      ['settings'],
+      ['horizontal-deviation-mesh'],
       ['process-status'],
       ['results'],
       ['profile'],

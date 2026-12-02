@@ -659,6 +659,12 @@ describe('write tool query dependencies', () => {
     expect(WRITE_TOOL_QUERY_KEYS.run_reconciliation).toContainEqual(['export-levels']);
   });
 
+  it('invalidates settings and the heatmap after run_reconciliation (the server persists its overrides)', async () => {
+    const { WRITE_TOOL_QUERY_KEYS } = await import('../aiChat');
+    expect(WRITE_TOOL_QUERY_KEYS.run_reconciliation).toContainEqual(['settings']);
+    expect(WRITE_TOOL_QUERY_KEYS.run_reconciliation).toContainEqual(['horizontal-deviation-mesh']);
+  });
+
   it('invalidates the blast correlation and damage model queries after run_reconciliation', async () => {
     const { WRITE_TOOL_QUERY_KEYS } = await import('../aiChat');
     expect(WRITE_TOOL_QUERY_KEYS.run_reconciliation).toContainEqual(['blast-correlation']);

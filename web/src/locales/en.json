@@ -1088,6 +1088,8 @@
     "close": "Close",
     "loading": "Connecting to API...",
     "error": "Could not connect to the API.",
+    "settings_save_invalid": "Values out of range: resolution must be between 0.05 and 10 m and thresholds between 0 and 90°.",
+    "settings_save_error": "Could not save the parameters. Please try again.",
     "process_title": "Process Parameters",
     "tolerances_title": "Acceptability Tolerances",
     "tolerance_neg_pos": "Neg (−) / Pos (+)",

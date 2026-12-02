@@ -506,6 +506,8 @@ export function useProcess() {
       qc.invalidateQueries({ queryKey: ['process-status'] });
       qc.invalidateQueries({ queryKey: ['results'] });
       qc.invalidateQueries({ queryKey: ['profile'] });
+      // El mapa de calor depende de la resolución y los umbrales con que se reprocesó.
+      qc.invalidateQueries({ queryKey: ['horizontal-deviation-mesh'] });
       qc.invalidateQueries({ queryKey: ['export-levels'] });
     },
   });
@@ -1136,7 +1138,16 @@ export function useUpdateSettings() {
     // the others — the router merges only the blocks actually present.
     mutationFn: (settings: SettingsUpdate) =>
       client.put('/settings', settings).then(r => r.data),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['settings'] }),
+    onSuccess: (_data, settings) => {
+      qc.invalidateQueries({ queryKey: ['settings'] });
+      // Resolución y umbrales cambian perfiles y mapa de calor: sin esto siguen sirviendo la
+      // resolución anterior (staleTime del mapa). Con topo local, el refetch del mapa pasa una
+      // vez por `withHeatmapStations`; invalidar no añade reintentos ni bucles.
+      if (settings.process) {
+        qc.invalidateQueries({ queryKey: ['horizontal-deviation-mesh'] });
+        qc.invalidateQueries({ queryKey: ['profile'] });
+      }
+    },
   });
 }
 

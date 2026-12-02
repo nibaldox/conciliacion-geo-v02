@@ -383,6 +383,19 @@ export function LeftSidebar() {
             >
               {updateSettings.isPending ? t('common.loading') : t('step3.save')}
             </Button>
+            {updateSettings.isError && (
+              <p
+                role="alert"
+                className="col-span-3 text-xs"
+                style={{ color: 'var(--status-nok-text)' }}
+              >
+                {t(
+                  (updateSettings.error as { response?: { status?: number } } | null)?.response?.status === 422
+                    ? 'sidebar.settings_save_invalid'
+                    : 'sidebar.settings_save_error',
+                )}
+              </p>
+            )}
           </div>
         </section>
 

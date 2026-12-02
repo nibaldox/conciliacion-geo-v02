@@ -97,6 +97,8 @@ export const WRITE_TOOL_QUERY_KEYS: Record<string, ReadonlyArray<ReadonlyArray<s
   update_section: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
   delete_section: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
   run_reconciliation: [
+    ['settings'],
+    ['horizontal-deviation-mesh'],
     ['process-status'],
     ['results'],
     ['profile'],

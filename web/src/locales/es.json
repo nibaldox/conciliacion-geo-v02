@@ -1088,6 +1088,8 @@
     "close": "Cerrar",
     "loading": "Conectando con la API...",
     "error": "No se pudo conectar con la API.",
+    "settings_save_invalid": "Valores fuera de rango: la resolución debe estar entre 0,05 y 10 m y los umbrales entre 0 y 90°.",
+    "settings_save_error": "No se pudieron guardar los parámetros. Intente de nuevo.",
     "process_title": "Parámetros de Procesamiento",
     "tolerances_title": "Tolerancias de Aceptabilidad",
     "tolerance_neg_pos": "Neg (−) / Pos (+)",
