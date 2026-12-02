@@ -15,7 +15,7 @@ import { planColor, planStatusStrokeDash, sectionParameterPassRate, sectionScore
 export type { PlanColorBy, PlanStatusKey } from './planColors';
 
 import { PlanSurfaceImage } from './PlanSurfaceImage';
-import { PLAN_VIEW_MAX_FACES, createPlanProjection, useSurfaceRaster, projectPlanPoint, sectionPlanPoints, planBounds, type PlanViewFrame, type Projection } from './planGeometry';
+import { PLAN_VIEW_MAX_FACES, createPlanProjection, useSurfaceRaster, projectPlanPoint, sectionPlanPoints, planBounds, planVisibleFrame, type PlanViewFrame, type Projection } from './planGeometry';
 
 export { createPlanProjection, projectPlanPoint } from './planGeometry';
 
@@ -97,14 +97,13 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const suppressClick = useRef(false);
   const selectSection = useCallback((name: string, enabled: boolean, keyboard: boolean) => { if (enabled && (keyboard || !suppressClick.current)) onSelectSection?.(name); if (!keyboard) suppressClick.current = false; }, [onSelectSection]);
-  // Píxeles de pantalla (× devicePixelRatio) por unidad del viewBox sin zoom: define la resolución de la imagen de detalle.
-  const [pixelsPerUnit, setPixelsPerUnit] = useState(1);
+  // Tamaño real del panel (px CSS) y devicePixelRatio: con `meet` se ve más que el viewBox, y define la resolución del detalle.
+  const [panel, setPanel] = useState({ width: 0, height: 0, ratio: 1 });
   const svgRef = useCallback((node: SVGSVGElement | null) => {
     if (!node) return;
     const measure = () => {
       const rect = node.getBoundingClientRect();
-      const scale = Math.min(rect.width / 1000, rect.height / 600);
-      if (scale > 0) setPixelsPerUnit(Math.round(scale * (window.devicePixelRatio || 1) * 100) / 100);
+      if (rect.width > 0 && rect.height > 0) setPanel({ width: Math.round(rect.width), height: Math.round(rect.height), ratio: window.devicePixelRatio || 1 });
     };
     measure();
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
@@ -139,7 +138,7 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
   const [xMin, yMin, xMax, yMax] = frameBounds ?? [];
   const projection = useMemo(() => vertices ? createPlanProjection(vertices, !fullSurface && xMin !== undefined && yMin !== undefined && xMax !== undefined && yMax !== undefined ? [[xMin, yMin], [xMax, yMax]] : [], variant === 'panel') : null, [vertices, fullSurface, xMin, yMin, xMax, yMax, variant]);
   // Solo la variante hero tiene zoom: con zoom > PLAN_DETAIL_MIN_ZOOM la imagen de detalle cubre el área visible.
-  const detailFrame = useMemo<PlanViewFrame | null>(() => variant === 'hero' ? { x: view.x, y: view.y, width: 1000 / view.zoom, height: 600 / view.zoom, zoom: view.zoom, pixelsPerUnit } : null, [variant, view, pixelsPerUnit]);
+  const detailFrame = useMemo<PlanViewFrame | null>(() => variant === 'hero' ? planVisibleFrame({ x: view.x, y: view.y, zoom: view.zoom, panelWidth: panel.width, panelHeight: panel.height, devicePixelRatio: panel.ratio }) : null, [variant, view, panel]);
   const raster = useSurfaceRaster(vertices, projection, detailFrame);
   // Section/profile hooks may return fresh wrapper arrays on every render; the
   // coordinate key preserves the cached projections until actual geometry changes.

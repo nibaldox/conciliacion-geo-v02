@@ -404,6 +404,27 @@ export function placeMeshRaster(raster: MeshRaster, projection: Projection): Pla
  */
 export interface PlanViewFrame { x: number; y: number; width: number; height: number; zoom: number; pixelsPerUnit: number }
 
+/** Tamaño del panel en píxeles CSS y encuadre `{x, y, zoom}` del `viewBox` de 1000 × 600. */
+export interface PlanPanelView { x: number; y: number; zoom: number; panelWidth: number; panelHeight: number; devicePixelRatio?: number }
+
+/**
+ * Lo que de verdad se ve del plano. El `<svg>` usa `preserveAspectRatio="xMidYMid meet"`:
+ * si el panel no tiene la proporción 5:3 del `viewBox`, se ven unidades FUERA del
+ * `viewBox` (arriba y abajo, o a los lados), centradas en él. El área visible es
+ * `panelWidth/s × panelHeight/s` con `s = min(panelWidth/vw, panelHeight/vh)`.
+ */
+export function planVisibleFrame(view: PlanPanelView): PlanViewFrame | null {
+  const { x, y, zoom, panelWidth, panelHeight } = view;
+  if (!(zoom > 0) || !(panelWidth > 0) || !(panelHeight > 0)) return null;
+  const vw = 1000 / zoom, vh = 600 / zoom;
+  const s = Math.min(panelWidth / vw, panelHeight / vh);
+  const width = panelWidth / s, height = panelHeight / s;
+  return { x: x - (width - vw) / 2, y: y - (height - vh) / 2, width, height, zoom, pixelsPerUnit: Math.min(panelWidth / 1000, panelHeight / 600) * (view.devicePixelRatio || 1) };
+}
+
+/** Margen del detalle alrededor del área visible, como fracción de cada lado (cubre el redondeo y desplazamientos mínimos). */
+const DETAIL_MARGIN = 0.04;
+
 /**
  * Qué detalle hace falta para el encuadre, o `null` si basta la imagen general:
  * zoom ≤ `PLAN_DETAIL_MIN_ZOOM`, área visible fuera de la malla, o porque no
@@ -415,8 +436,9 @@ export interface PlanViewFrame { x: number; y: number; width: number; height: nu
 export function planDetailRequest(projection: Projection, frame: PlanViewFrame, overview?: Pick<MeshRaster, 'bounds' | 'width'>): RasterRequest | null {
   if (!(frame.zoom > PLAN_DETAIL_MIN_ZOOM) || !(frame.pixelsPerUnit > 0) || !(projection.scale > 0)) return null;
   const clip = planClipRect(projection);
-  const ux0 = Math.max(frame.x, clip.x), ux1 = Math.min(frame.x + frame.width, clip.x + clip.width);
-  const uy0 = Math.max(frame.y, clip.y), uy1 = Math.min(frame.y + frame.height, clip.y + clip.height);
+  const mx = frame.width * DETAIL_MARGIN, my = frame.height * DETAIL_MARGIN;
+  const ux0 = Math.max(frame.x - mx, clip.x), ux1 = Math.min(frame.x + frame.width + mx, clip.x + clip.width);
+  const uy0 = Math.max(frame.y - my, clip.y), uy1 = Math.min(frame.y + frame.height + my, clip.y + clip.height);
   if (ux1 <= ux0 || uy1 <= uy0) return null;
   let x0 = projection.xMin + (ux0 - projection.left) / projection.scale, x1 = projection.xMin + (ux1 - projection.left) / projection.scale;
   let y1 = projection.yMax - (uy0 - projection.top) / projection.scale, y0 = projection.yMax - (uy1 - projection.top) / projection.scale;

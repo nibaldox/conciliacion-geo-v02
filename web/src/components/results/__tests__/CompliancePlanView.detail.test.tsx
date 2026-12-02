@@ -24,7 +24,7 @@ const statuses = new Map([['A', 'CUMPLE' as const], ['B', 'CUMPLE' as const]]);
 
 function fakeCanvas() {
   const canvases: { width: number; height: number }[] = [];
-  const context = { save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {}, fillRect() {}, fillStyle: '' };
+  const context = { save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {}, stroke() {}, fillRect() {}, fillStyle: '' };
   const element = document.createElement.bind(document);
   vi.spyOn(document, 'createElement').mockImplementation(((name: string) => {
     if (name !== 'canvas') return element(name);

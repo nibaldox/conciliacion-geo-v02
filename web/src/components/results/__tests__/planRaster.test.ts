@@ -42,8 +42,8 @@ function installFakeCanvas() {
   const stats = { fills: 0, canvases: [] as { width: number; height: number }[], toBlob: 0, urls: 0, revoked: [] as string[] };
   const context = {
     save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, moveTo() {}, lineTo() {}, closePath() {}, fillRect() {},
-    fill() { stats.fills++; },
-    fillStyle: '',
+    fill() { stats.fills++; }, stroke() {},
+    fillStyle: '', strokeStyle: '',
   };
   const element = document.createElement.bind(document);
   const create = vi.spyOn(document, 'createElement').mockImplementation(((name: string) => {
@@ -290,8 +290,8 @@ describe('plan raster with flat faces', () => {
     const record = (name: string) => (...args: unknown[]) => { calls.push(`${name}(${args.join(',')})`); };
     const context = {
       save: record('save'), beginPath: record('beginPath'), rect: record('rect'), clip: record('clip'), restore: record('restore'),
-      moveTo: record('moveTo'), lineTo: record('lineTo'), closePath: record('closePath'), fill: record('fill'), fillRect: record('fillRect'),
-      fillStyle: '' as string,
+      moveTo: record('moveTo'), lineTo: record('lineTo'), closePath: record('closePath'), fill: record('fill'), stroke: record('stroke'), fillRect: record('fillRect'),
+      fillStyle: '' as string, strokeStyle: '' as string,
     };
     const toBlob = vi.fn((callback: BlobCallback) => callback(new Blob(['png'])));
     const element = document.createElement.bind(document);

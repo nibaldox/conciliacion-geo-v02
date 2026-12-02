@@ -9,21 +9,21 @@ import { render, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   PLAN_DETAIL_CACHE_SIZE, PLAN_DETAIL_DEBOUNCE_MS, PLAN_DETAIL_MIN_ZOOM, PLAN_RASTER_FACES_PER_SLICE, PLAN_RASTER_MAX_SIDE, PLAN_RASTER_SLICE_MS,
-  createMeshRaster, placeMeshRaster, planDetailRequest, useSurfaceRaster, type PlanViewFrame, type Projection,
+  createMeshRaster, placeMeshRaster, planClipRect, planDetailRequest, planVisibleFrame, useSurfaceRaster, type PlanViewFrame, type Projection,
 } from '../planGeometry';
 import { PlanSurfaceImage } from '../PlanSurfaceImage';
 
 type Mesh = Parameters<typeof createMeshRaster>[0];
 
-interface Stats { fills: number; canvases: { width: number; height: number }[]; toBlob: number; blobSizes: { width: number; height: number }[]; revoked: string[]; urls: number; points: [number, number][] }
+interface Stats { fills: number; canvases: { width: number; height: number }[]; toBlob: number; blobSizes: { width: number; height: number }[]; revoked: string[]; urls: number; points: [number, number][]; fillStyles: string[] }
 
 function installFakeCanvas() {
-  const stats: Stats = { fills: 0, canvases: [], toBlob: 0, blobSizes: [], revoked: [], urls: 0, points: [] };
+  const stats: Stats = { fills: 0, canvases: [], toBlob: 0, blobSizes: [], revoked: [], urls: 0, points: [], fillStyles: [] };
   const context = {
     save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, closePath() {}, fillRect() {}, lineTo() {},
     moveTo(x: number, y: number) { stats.points.push([x, y]); },
     fill() { stats.fills++; },
-    fillStyle: '',
+    set fillStyle(value: string) { stats.fillStyles.push(value); },
   };
   const element = document.createElement.bind(document);
   const create = vi.spyOn(document, 'createElement').mockImplementation(((name: string) => {
@@ -319,6 +319,91 @@ describe('presupuesto del troceo', () => {
     try {
       await createMeshRaster(squareMesh(3 * PLAN_RASTER_FACES_PER_SLICE, 555));
       expect(raf).not.toHaveBeenCalled();
+    } finally { restore(); }
+  });
+});
+
+describe('el detalle cubre todo lo visible (preserveAspectRatio meet, zoom y desplazamiento)', () => {
+  const overview = { bounds: [0, 0, 4000, 4000] as [number, number, number, number], width: PLAN_RASTER_MAX_SIDE };
+  const worldOf = (x: number, y: number): [number, number] => [(x - projection.left) / projection.scale, 4000 - (y - projection.top) / projection.scale];
+
+  it('planVisibleFrame: con un panel más alto que 5:3 se ve más arriba y abajo que el viewBox; más ancho, más a los lados', () => {
+    const tall = planVisibleFrame({ x: 100, y: 50, zoom: 4, panelWidth: 1000, panelHeight: 800 })!;
+    expect(tall.width).toBeCloseTo(250, 6); // el ancho llena el panel
+    expect(tall.height).toBeCloseTo(200, 6); // 800 px / 4 px por unidad frente a 150 del viewBox
+    expect(tall.y).toBeCloseTo(50 - (200 - 150) / 2, 6);
+    expect(tall.x).toBeCloseTo(100, 6);
+    const wide = planVisibleFrame({ x: 100, y: 50, zoom: 4, panelWidth: 1600, panelHeight: 600 })!;
+    expect(wide.height).toBeCloseTo(150, 6);
+    expect(wide.width).toBeCloseTo(400, 6);
+    expect(wide.x).toBeCloseTo(100 - 75, 6);
+    expect(planVisibleFrame({ x: 0, y: 0, zoom: 1, panelWidth: 0, panelHeight: 10 })).toBeNull();
+  });
+
+  it('la caja del detalle contiene lo visible dentro del recorte para varios zoom, desplazamientos y aspectos', () => {
+    const clip = planClipRect(projection);
+    let checked = 0, skipped = 0;
+    for (const [panelWidth, panelHeight] of [[1000, 600], [1000, 800], [1100, 650], [1600, 600], [700, 900], [1500, 960]] as const) {
+      for (const zoom of [1.6, 2.25, 3.4, 5.06, 7.6, 8]) {
+        for (const [fx, fy] of [[0, 0], [0.2, 0.3], [0.5, 0.5], [0.8, 0.9], [1, 1]] as const) {
+          // x, y del viewBox con zoom, dentro de [0, 1000 − 1000/zoom] × [0, 600 − 600/zoom].
+          const frame = planVisibleFrame({ x: fx * (1000 - 1000 / zoom), y: fy * (600 - 600 / zoom), zoom, panelWidth, panelHeight, devicePixelRatio: 1.25 })!;
+          const request = planDetailRequest(projection, frame, overview);
+          const vx0 = Math.max(frame.x, clip.x), vx1 = Math.min(frame.x + frame.width, clip.x + clip.width);
+          const vy0 = Math.max(frame.y, clip.y), vy1 = Math.min(frame.y + frame.height, clip.y + clip.height);
+          if (vx1 <= vx0 || vy1 <= vy0) { expect(request).toBeNull(); continue; }
+          const label = `${panelWidth}×${panelHeight} zoom ${zoom} pan ${fx},${fy}`;
+          // Si la pantalla no pide ≥ 1,25× los píxeles por unidad de la imagen general (0,512), el detalle no se pide (a propósito).
+          if (!request && frame.pixelsPerUnit * zoom * projection.scale < 1.25 * 0.512) { skipped++; continue; }
+          expect(request, label).not.toBeNull();
+          const [wx0, wyTop] = worldOf(vx0, vy0), [wx1, wyBottom] = worldOf(vx1, vy1);
+          const [x0, y0, x1, y1] = request!.bounds;
+          const eps = 1e-6;
+          expect(x0, label).toBeLessThanOrEqual(Math.max(wx0, 0) + eps); expect(x1, label).toBeGreaterThanOrEqual(Math.min(wx1, 4000) - eps);
+          expect(y0, label).toBeLessThanOrEqual(Math.max(wyBottom, 0) + eps); expect(y1, label).toBeGreaterThanOrEqual(Math.min(wyTop, 4000) - eps);
+          expect(Math.max(request!.width, request!.height), label).toBeLessThanOrEqual(PLAN_RASTER_MAX_SIDE);
+          checked++;
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(60);
+    expect(skipped).toBeLessThan(checked);
+  });
+
+  it('con zoom 7,6 y un panel alto, el detalle llega más allá del viewBox (las bandas de la medición r3)', () => {
+    const frame = planVisibleFrame({ x: 400, y: 250, zoom: 7.6, panelWidth: 1000, panelHeight: 900 })!;
+    const narrow = planDetailRequest(projection, { ...frame, y: 250 + (frame.height - 600 / 7.6) / 2, height: 600 / 7.6 }, overview)!;
+    const full = planDetailRequest(projection, frame, overview)!;
+    expect(full.bounds[3] - full.bounds[1]).toBeGreaterThan(narrow.bounds[3] - narrow.bounds[1]);
+  });
+
+  it('la imagen de detalle tiene un margen sobre el área visible', () => {
+    const frame = planVisibleFrame({ x: 450, y: 250, zoom: 6, panelWidth: 1000, panelHeight: 600 })!;
+    const request = planDetailRequest(projection, frame, overview)!;
+    const [wx0, , wx1] = [worldOf(frame.x, frame.y)[0], 0, worldOf(frame.x + frame.width, frame.y)[0]];
+    expect(wx0 - request.bounds[0]).toBeGreaterThan(0.03 * (wx1 - wx0));
+    expect(request.bounds[2] - wx1).toBeGreaterThan(0.03 * (wx1 - wx0));
+  });
+});
+
+describe('color del detalle = color de la imagen general (parámetros globales de la malla)', () => {
+  it('la misma cara recibe el mismo color en la imagen general y en el detalle, aunque el detalle solo vea caras de un rango de cotas menor', async () => {
+    const { stats, restore } = installFakeCanvas();
+    try {
+      // Cara A (z 0..2) cerca del origen; cara B (z 0..400) lejos: el rango global es 0..400, el visible solo 0..2.
+      const mesh: Mesh = {
+        x: Float64Array.from([10, 110, 10, 3800, 3900, 3800]), y: Float64Array.from([10, 10, 110, 3800, 3800, 3900]), z: Float64Array.from([0, 1, 2, 0, 200, 400]),
+        flatFaces: new Uint32Array([0, 1, 2, 3, 4, 5]),
+      };
+      await createMeshRaster(mesh);
+      const overviewColors = [...stats.fillStyles];
+      expect(overviewColors).toHaveLength(2);
+      stats.fillStyles.length = 0;
+      const frame = planVisibleFrame({ x: 220, y: 20 + 560 * 0.93, zoom: 8, panelWidth: 1000, panelHeight: 600 })!;
+      const { result } = renderHook(() => useSurfaceRaster(mesh, projection, frame));
+      await vi.waitFor(() => expect(result.current?.detail).toBeDefined());
+      // El detalle solo pinta la cara A (la B queda fuera de su caja) y con el color que le dio la imagen general.
+      expect(stats.fillStyles).toEqual([overviewColors[0]]);
     } finally { restore(); }
   });
 });
