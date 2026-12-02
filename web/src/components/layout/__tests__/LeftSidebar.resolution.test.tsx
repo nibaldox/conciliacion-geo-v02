@@ -113,6 +113,32 @@ describe('LeftSidebar — campo de resolución (cotas del servidor 0,05–10 m)'
     const payload = updateSpy.mock.calls.at(-1)?.[0] as { process: { resolution: number } };
     expect(payload.process.resolution).toBe(0.1);
   });
+
+  it('guardar parámetros de proceso envía solo el bloque process (O12C-04)', async () => {
+    const user = userEvent.setup();
+    renderSidebar();
+    fireEvent.change(resolutionInput(), { target: { value: '0.5' } });
+    await user.click(screen.getByRole('button', { name: 'Guardar Parámetros' }));
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    const payload = updateSpy.mock.calls[0][0] as { process?: { resolution: number } };
+    expect(Object.keys(payload)).toEqual(['process']);
+    expect(payload.process?.resolution).toBe(0.5);
+  });
+
+  it('confirmar parámetros envía solo los bloques que cambiaron', async () => {
+    const user = userEvent.setup();
+    renderSidebar();
+    await user.click(screen.getByRole('button', { name: 'Usar estos parámetros' }));
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy.mock.calls[0][0]).toEqual({});
+    updateSpy.mockClear();
+    fireEvent.change(resolutionInput(), { target: { value: '0.5' } });
+    await user.click(screen.getByRole('button', { name: 'Usar estos parámetros' }));
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    const payload = updateSpy.mock.calls[0][0] as { process?: { resolution: number } };
+    expect(Object.keys(payload)).toEqual(['process']);
+    expect(payload.process?.resolution).toBe(0.5);
+  });
 });
 
 describe('LeftSidebar — error al guardar ajustes (O12-05.3)', () => {

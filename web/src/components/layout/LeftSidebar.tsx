@@ -15,7 +15,7 @@ import { SectionList } from '../sections/SectionList';
 import { ProcessButton } from '../analysis/ProcessButton';
 import { ProcessProgress } from '../analysis/ProcessProgress';
 import { useSettings, useUpdateSettings } from '../../api/hooks';
-import type { ProcessSettings, Tolerances } from '../../api/types';
+import type { ProcessSettings, SettingsUpdate, Tolerances } from '../../api/types';
 import { DEFAULT_SETTINGS } from '../../utils/constants';
 import { Button } from '../ui/Button';
 import { ProjectField, PROJECT_INPUT_CLASS } from '../ui/ProjectControls';
@@ -53,6 +53,16 @@ const COLLAPSED_CIRCLE_CLASSES: Record<StepperItemStatus, string> = {
 
 function workflowStepDomId(key: WorkflowStepKey): string {
   return `workflow-step-${key}`;
+}
+
+/** Igualdad estructural de un bloque de ajustes (números anidados), sin depender del orden de claves. */
+function sameSettingsBlock(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+  return Array.from(keys).every((k) => sameSettingsBlock(left[k], right[k]));
 }
 
 function stepSummary(key: WorkflowStepKey, workflow: WorkflowStatus, t: TFunction): string {
@@ -152,19 +162,19 @@ export function LeftSidebar() {
     setProcessSettings((prev) => ({ ...prev, [key]: value }));
   };
 
+  // Guardar parámetros: solo el bloque de proceso. Las tolerancias tienen su propio autoguardado.
   const handleSaveSettings = () => {
     if (!settings) return;
-    updateSettings.mutate({
-      process: processSettings,
-      tolerances: tolerancesDraftRef.current ?? settings.tolerances,
-    });
+    updateSettings.mutate({ process: processSettings });
   };
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveSettings = (payload: Parameters<typeof updateSettings.mutate>[0]) => {
+  // Autoguardado de tolerancias (debounce): solo `tolerances`. Enviar `process` aquí
+  // invalidaría mapa de calor y perfiles, y con topo local repetiría la ronda de estaciones.
+  const saveTolerances = (tolerances: Tolerances) => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
-      updateSettings.mutate(payload);
+      updateSettings.mutate({ tolerances });
     }, 400);
   };
 
@@ -222,10 +232,7 @@ export function LeftSidebar() {
     const merged = mergeTolerance(base, key, partial);
     tolerancesDraftRef.current = merged;
     setTolerancesDraft(merged);
-    saveSettings({
-      process: processSettings,
-      tolerances: merged,
-    });
+    saveTolerances(merged);
   };
 
   useEffect(() => {
@@ -412,10 +419,13 @@ export function LeftSidebar() {
           onClick={() => {
             if (!settings) return;
             if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-            updateSettings.mutate({
-              process: processSettings,
-              tolerances: tolerancesDraftRef.current ?? settings.tolerances,
-            }, {
+            // Confirmar envía solo los bloques que difieren de lo guardado. El timer de
+            // tolerancias se cancela arriba, así que un borrador pendiente va en este mismo PUT.
+            const pending: SettingsUpdate = {};
+            if (!sameSettingsBlock(processSettings, settings.process)) pending.process = processSettings;
+            const tolerances = tolerancesDraftRef.current ?? settings.tolerances;
+            if (!sameSettingsBlock(tolerances, settings.tolerances)) pending.tolerances = tolerances;
+            updateSettings.mutate(pending, {
               onSuccess: () => {
                 setParametersConfirmed(true);
                 setOpenWorkflowStep('process');
