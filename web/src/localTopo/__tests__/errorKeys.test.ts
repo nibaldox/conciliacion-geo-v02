@@ -43,8 +43,33 @@ describe('topoErrorKey', () => {
     expect(topoErrorKey('process_running')).toBe('wizard.hint_step4_running');
   });
 
-  it('topo_changed_during_process (409 de POST /process si la topografía cambió) usa la clave de huella', () => {
-    expect(topoErrorKey('topo_changed_during_process')).toBe('localTopo.sync.error.topo_fingerprint_mismatch');
+  it('process_superseded (409 de POST /process: otra corrida reemplazó a esta) usa «Análisis en curso», no el texto de cambio de topografía', () => {
+    expect(topoErrorKey('process_superseded')).toBe('wizard.hint_step4_running');
+    // «topo_changed_during_process» afirma que la topografía cambió: no vale para un reemplazo.
+    expect(topoErrorKey('process_superseded')).not.toBe(
+      'localTopo.error.topo_changed_during_process',
+    );
+    expect(lookup(es, 'wizard.hint_step4_running')).toBe('Análisis en curso…');
+  });
+
+  it('register_body_too_large (413 de PUT /topo/local, registro > 16 KiB) cae en la genérica, no en profile_body_too_large', () => {
+    expect(topoErrorKey('register_body_too_large')).toBe(TOPO_GENERIC_ERROR_KEY);
+    expect(TOPO_GENERIC_ERROR_KEY).toBe('localTopo.error.generic');
+    expect(topoErrorKey('register_body_too_large')).not.toBe(
+      'localTopo.sync.error.profile_body_too_large',
+    );
+  });
+
+  it('topo_changed_during_process (409 de POST /process si la topografía cambió) usa una clave neutra', () => {
+    expect(topoErrorKey('topo_changed_during_process')).toBe('localTopo.error.topo_changed_during_process');
+    expect(lookup(es, 'localTopo.error.topo_changed_during_process')).toBe(
+      'La topografía cambió mientras corría el análisis; vuelva a ejecutarlo.',
+    );
+    // Sin referencias a «este equipo» ni a la huella: también vale con malla de servidor.
+    for (const lang of [es, en]) {
+      const text = lookup(lang, 'localTopo.error.topo_changed_during_process') as string;
+      expect(text).not.toMatch(/equipo|huella|computer|fingerprint/i);
+    }
   });
 
   it('un código ajeno, no textual o heredado de Object devuelve null', () => {

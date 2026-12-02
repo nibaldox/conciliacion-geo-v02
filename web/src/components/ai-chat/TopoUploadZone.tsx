@@ -1,3 +1,4 @@
+import type { TFunction } from 'i18next';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
@@ -17,6 +18,7 @@ import type {
 import { getTopoMode } from '../../localTopo/mode';
 import { localMeshId, type LoadFileResult } from '../../localTopo/contract';
 import { getLocalTopoController } from '../../localTopo/controller';
+import { TOPO_GENERIC_ERROR_KEY, topoErrorCodeOf, topoErrorKey } from '../../localTopo/errorKeys';
 import { decideTopoRoute, needsManualUploadConfirmation } from '../../localTopo/routing';
 import { useAIChat } from '../../stores/aiChat';
 import { useLocalTopo } from '../../stores/localTopo';
@@ -51,24 +53,32 @@ function manualOfferKey(code: string): string | null {
   }
 }
 
-/** Mensaje `localTopo.error.*` de un fallo local sin subida manual; el resto cae en `generic`. */
-function localErrorKey(code: string): string {
-  return code === 'invalid_stl' ? 'localTopo.error.invalid_stl' : 'localTopo.error.generic';
-}
-
 const PROGRESS_KEYS: Readonly<Record<string, string>> = {
   read: 'localTopo.progress.reading',
   parse: 'localTopo.progress.parsing',
   hash: 'localTopo.progress.hashing',
 };
 
-function extractDetail(error: unknown): string | null {
+/**
+ * Texto de un error de la API de mallas. Un `detail.code` conocido (C13, incluido
+ * `process_running`) usa la tabla única `errorKeys.ts` y nunca el `message` crudo del
+ * servidor; un `detail` de texto, o el `message` de un objeto de código desconocido,
+ * se muestra tal cual; si no hay nada, `null` (el llamador usa su aviso genérico).
+ */
+function extractDetail(error: unknown, t: TFunction): string | null {
+  const codeKey = topoErrorKey(topoErrorCodeOf(error));
+  if (codeKey) return t(codeKey);
   if (typeof error !== 'object' || error === null || !('response' in error)) {
     return null;
   }
   const detail = (error as { response?: { data?: { detail?: unknown } } })
     .response?.data?.detail;
-  return typeof detail === 'string' && detail.trim() ? detail : null;
+  if (typeof detail === 'string') return detail.trim() ? detail : null;
+  if (detail && typeof detail === 'object') {
+    const message = (detail as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim()) return message;
+  }
+  return null;
 }
 
 /**
@@ -197,7 +207,7 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
             onError: (err) => {
               clearPendingFile();
               setError(
-                extractDetail(err) ?? t('aiChat.upload.failed'),
+                extractDetail(err, t) ?? t('aiChat.upload.failed'),
               );
             },
           },
@@ -218,7 +228,7 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
           },
           onError: (err) => {
             clearPendingFile();
-            setError(extractDetail(err) ?? t('aiChat.upload.failed'));
+            setError(extractDetail(err, t) ?? t('aiChat.upload.failed'));
           },
         },
       );
@@ -247,7 +257,7 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
         // el store puede conservar una topografía previa: no se reutiliza (W10-05a).
         setLocalLoading(false);
         clearPendingFile();
-        setError(t('localTopo.error.generic'));
+        setError(t(TOPO_GENERIC_ERROR_KEY));
         return;
       }
       setLocalLoading(false);
@@ -287,7 +297,7 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
         return;
       }
       clearPendingFile();
-      setError(t(localErrorKey(code)));
+      setError(t(topoErrorKey(code) ?? TOPO_GENERIC_ERROR_KEY));
     },
     [clearPendingFile, injectObservation, queryClient, t],
   );
@@ -397,7 +407,7 @@ export function TopoUploadZone({ roleRequest = null }: { roleRequest?: Readonly<
             injectObservation(result);
           },
           onError: (err) => {
-            setDxfError(extractDetail(err) ?? t('aiChat.upload.failed'));
+            setDxfError(extractDetail(err, t) ?? t('aiChat.upload.failed'));
           },
         },
       );

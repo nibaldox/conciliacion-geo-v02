@@ -124,6 +124,8 @@ const MESSAGES: Record<string, string> = {
     'La sesión ya tiene una topografía en el servidor. Confirme para reemplazarla por la local.',
   topo_fingerprint_mismatch:
     'El archivo seleccionado no es el mismo que se usó en esta sesión (la huella no coincide).',
+  process_running:
+    'Hay un análisis en curso; espere a que termine antes de cambiar la topografía.',
   registration_failed: 'No se pudo registrar la topografía local en el servidor.',
   internal: 'Ocurrió un error interno al cargar la topografía.',
 };
@@ -812,11 +814,22 @@ export function createLocalTopoController(deps: LocalTopoControllerDeps = {}): L
     const kept = readyFile;
     if (current.status !== 'ready' || !current.info || !kept || kept.sha256 !== current.sha256) return;
     const { sha256, info } = current;
+    const startedGeneration = generation;
     try {
       // `keep = 0` con la vigente protegida: solo ella queda en el catálogo.
       await catalog().evict(0, sha256);
     } catch {
       // ignorado: el reintento de abajo informa si aún no cabe.
+    }
+    // La vigente pudo cambiar o limpiarse durante el `evict` (otra carga, `clear()`): no se
+    // reescriben decenas de MB de una topografía que ya no corresponde a nadie.
+    const afterEvict = store.getState();
+    if (
+      generation !== startedGeneration ||
+      afterEvict.status !== 'ready' ||
+      afterEvict.sha256 !== sha256
+    ) {
+      return;
     }
     const outcome = await writeToCatalog(kept.file, info);
     const now = store.getState();

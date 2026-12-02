@@ -103,6 +103,7 @@
     "removing": "Eliminando…",
     "unsupported_format": "Formato no soportado. Use: {{formats}}",
     "upload_failed": "Error al subir el archivo. Intente nuevamente.",
+    "remove_failed": "No se pudo eliminar la superficie. Intente nuevamente.",
     "too_large_for_demo": "La superficie supera el límite de la demo pública ({{limit}} MB). Para trabajar con la topografía completa, use la aplicación local o su propio servidor.",
     "too_large_for_demo_generic": "La superficie supera el límite de carga de la demo pública. Para trabajar con la topografía completa, use la aplicación local o su propio servidor.",
     "plan_view_title_2d": "Vista en planta con Plotly",
@@ -2100,7 +2101,8 @@
       "invalid_stl": "El archivo no es un STL binario válido.",
       "out_of_memory": "Memoria insuficiente en este equipo. Active la subida al servidor para procesar este archivo.",
       "engine_unavailable": "Este navegador no puede ejecutar el motor local. Active la subida al servidor.",
-      "generic": "No se pudo procesar la topografía en este equipo."
+      "generic": "No se pudo procesar la topografía en este equipo.",
+      "topo_changed_during_process": "La topografía cambió mientras corría el análisis; vuelva a ejecutarlo."
     },
     "storage": {
       "unavailable": "Este navegador no permite guardar la topografía: deberá cargarla de nuevo al recargar la página.",

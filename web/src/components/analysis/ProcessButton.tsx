@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useProcess, useProcessStatus } from '../../api/hooks';
 import { useSettings } from '../../api/hooks';
 import { topoExportErrorKey } from '../../api/aiChat';
+import { isPipelineBusyStatus } from '../../localTopo/sync';
 import { DEFAULT_SETTINGS } from '../../utils/constants';
 import { Button } from '../ui/Button';
 
@@ -27,7 +28,7 @@ export function ProcessButton() {
   const { data: settings } = useSettings();
   const { t } = useTranslation();
 
-  const isProcessing = status?.status === 'processing';
+  const isProcessing = isPipelineBusyStatus(status?.status);
   const isComplete = status?.status === 'complete';
   const isError = status?.status === 'error';
   const isPending = processMutation.isPending;

@@ -138,6 +138,7 @@ export const TOPO_ERROR_CODES = [
   'profile_batch_invalid',
   'profile_body_too_large',
   'plan_grid_spec_mismatch',
+  'process_running',
 ] as const;
 export type TopoErrorCode = (typeof TOPO_ERROR_CODES)[number];
 

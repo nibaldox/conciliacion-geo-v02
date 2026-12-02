@@ -103,6 +103,7 @@
     "removing": "Removing…",
     "unsupported_format": "Unsupported format. Use: {{formats}}",
     "upload_failed": "Upload failed. Please try again.",
+    "remove_failed": "The surface could not be removed. Please try again.",
     "too_large_for_demo": "The surface exceeds the public demo's limit ({{limit}} MB). To work with the full topography, use the local application or your own server.",
     "too_large_for_demo_generic": "The surface exceeds the public demo's upload limit. To work with the full topography, use the local application or your own server.",
     "plan_view_title_2d": "Plan view with Plotly",
@@ -2100,7 +2101,8 @@
       "invalid_stl": "The file is not a valid binary STL.",
       "out_of_memory": "Not enough memory on this computer. Enable server upload to process this file.",
       "engine_unavailable": "This browser cannot run the local engine. Enable server upload.",
-      "generic": "The topography could not be processed on this computer."
+      "generic": "The topography could not be processed on this computer.",
+      "topo_changed_during_process": "The topography changed while the analysis was running; run it again."
     },
     "storage": {
       "unavailable": "This browser cannot store the topography: you will need to load it again after reloading the page.",

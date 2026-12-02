@@ -30,6 +30,9 @@ const GENERIC_ERROR_CODES = [
   'aborted',
   'internal',
   'registration_failed',
+  // 413 de PUT /topo/local con registro > 16 KiB. No es profile_body_too_large (ese es el
+  // lote de perfiles): texto genérico a propósito.
+  'register_body_too_large',
 ] as const;
 
 const TOPO_ERROR_KEYS: ReadonlyMap<string, string> = new Map<string, string>([
@@ -41,9 +44,14 @@ const TOPO_ERROR_KEYS: ReadonlyMap<string, string> = new Map<string, string>([
   // 409 al cambiar la topografía con un proceso en curso (no hay clave propia: se
   // reutiliza el aviso de análisis en curso).
   ['process_running', 'wizard.hint_step4_running'],
-  // 409 de POST /process: la topografía cambió mientras corría el proceso (no hay clave propia:
-  // se reutiliza el aviso de huella distinta, que describe ese mismo cambio).
-  ['topo_changed_during_process', 'localTopo.sync.error.topo_fingerprint_mismatch'],
+  // 409 de POST /process: otra corrida tomó la sesión y esta descartó sus resultados. No hay
+  // clave propia para «reemplazado»: se reutiliza «Análisis en curso…», que describe la causa
+  // sin afirmar nada falso. No se usa topo_changed_during_process: su texto dice que la
+  // topografía cambió.
+  ['process_superseded', 'wizard.hint_step4_running'],
+  // 409 de POST /process: la topografía cambió mientras corría el proceso. Texto neutro (vale
+  // también con malla de servidor, sin hablar de «este equipo» ni de la huella).
+  ['topo_changed_during_process', 'localTopo.error.topo_changed_during_process'],
   ...SYNC_ERROR_CODES.map((code): [string, string] => [code, `localTopo.sync.error.${code}`]),
   ...GENERIC_ERROR_CODES.map((code): [string, string] => [code, TOPO_GENERIC_ERROR_KEY]),
 ]);

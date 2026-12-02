@@ -109,6 +109,11 @@ const LOCAL_TOPO_KEYS: Pair[] = [
     'The topography could not be processed on this computer.',
   ],
   [
+    'localTopo.error.topo_changed_during_process',
+    'La topografía cambió mientras corría el análisis; vuelva a ejecutarlo.',
+    'The topography changed while the analysis was running; run it again.',
+  ],
+  [
     'localTopo.storage.unavailable',
     'Este navegador no permite guardar la topografía: deberá cargarla de nuevo al recargar la página.',
     'This browser cannot store the topography: you will need to load it again after reloading the page.',

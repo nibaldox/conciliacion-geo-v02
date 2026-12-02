@@ -6,6 +6,7 @@ import { DEMO_MESH_IDS, useSession } from '../../stores/session';
 import { useLocalTopo } from '../../stores/localTopo';
 import { getLocalTopoController } from '../../localTopo/controller';
 import { isLocalMeshId } from '../../localTopo/contract';
+import { TOPO_GENERIC_ERROR_KEY, topoErrorCodeOf, topoErrorKey } from '../../localTopo/errorKeys';
 import { getTopoMode } from '../../localTopo/mode';
 import { decideTopoRoute, needsManualUploadConfirmation } from '../../localTopo/routing';
 import { TryDemoButton } from '../demo/TryDemoButton';
@@ -39,14 +40,6 @@ function localProgressText(t: Translate, progress: Progress | null): string {
       return t('localTopo.progress.reading');
   }
 }
-
-/** Claves `localTopo.error.*` de los errores del motor local; el resto usa el texto genérico. */
-const LOCAL_ERROR_KEYS: Readonly<Record<string, string>> = {
-  unsupported_format: 'localTopo.error.unsupported_format',
-  invalid_stl: 'localTopo.error.invalid_stl',
-  out_of_memory: 'localTopo.error.out_of_memory',
-  engine_unavailable: 'localTopo.error.engine_unavailable',
-};
 
 interface DropZoneProps {
   type: MeshType;
@@ -89,20 +82,21 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
 
   const label = type === 'design' ? t('step1.design') : t('step1.topo');
 
-  const getApiError = useCallback((error: unknown) => {
+  const getApiError = useCallback((error: unknown, fallbackKey = 'step1.upload_failed') => {
+    // Códigos C13 (`detail.code`, incluido `process_running`): texto localizado de la tabla
+    // única, nunca el `message` crudo del servidor.
+    const codeKey = topoErrorKey(topoErrorCodeOf(error));
+    if (codeKey) return t(codeKey);
     if (typeof error === 'object' && error !== null && 'response' in error) {
       const response = (error as { response?: { data?: { detail?: unknown } } }).response;
       const translateCode = (code: string) => t(`step1.dxf.warning.${code}`, { defaultValue: '' });
       if (typeof response?.data?.detail === 'string') return translateCode(response.data.detail) || response.data.detail;
       if (response?.data?.detail && typeof response.data.detail === 'object' && 'message' in response.data.detail) {
-        const detail = response.data.detail as { message?: unknown; error_code?: unknown };
-        const code = typeof detail.error_code === 'string' ? detail.error_code : null;
-        const message = detail.message;
-        if (code && translateCode(code)) return translateCode(code);
-        if (typeof message === 'string') return message;
+        const message = (response.data.detail as { message?: unknown }).message;
+        if (typeof message === 'string' && message.trim() !== '') return message;
       }
     }
-    return t('step1.upload_failed');
+    return t(fallbackKey);
   }, [t]);
 
   const getUploadError = useCallback((error: unknown) => {
@@ -203,12 +197,12 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
         } else if (result.status === 'error') {
           if (result.error.code === 'topo_server_mesh_exists' && !replaceServerMesh) askReplace = true;
           else if (result.error.code === 'unsupported_format') offer = true;
-          else failure = t(LOCAL_ERROR_KEYS[result.error.code] ?? 'localTopo.error.generic');
+          else failure = t(topoErrorKey(result.error.code) ?? TOPO_GENERIC_ERROR_KEY);
         }
         // `aborted` / `superseded`: otra operación es dueña del estado; no se invalida ni se ofrece nada.
       } catch (error) {
         console.error('Local topography load failed:', error);
-        failure = t('localTopo.error.generic');
+        failure = t(TOPO_GENERIC_ERROR_KEY);
       }
       if (runId !== localRunRef.current) return;
       setLocalFile(null);
@@ -384,10 +378,16 @@ function DropZone({ type, meshId, onSetMeshId, compact = false }: DropZoneProps)
 
   const handleRemove = useCallback(() => {
     if (!meshId) return;
+    setUploadError(null);
     removeMesh.mutate(meshId, {
       onSuccess: () => onSetMeshId(null),
+      // El servidor puede rechazar el borrado (409 `process_running`): se informa, no se calla.
+      onError: (error) => {
+        console.error('Mesh removal failed:', error);
+        setUploadError(getApiError(error, 'step1.remove_failed'));
+      },
     });
-  }, [meshId, removeMesh, onSetMeshId]);
+  }, [meshId, removeMesh, onSetMeshId, getApiError]);
 
   if (compact) {
     return (

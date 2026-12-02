@@ -72,6 +72,8 @@ class FakeCatalog implements TopoCatalog {
   readonly evictCalls: Array<{ keep: number | undefined; pin: string | null | undefined }> = [];
   /** `true`: `save` lanza cuota hasta que alguien llama a `evict` (espacio liberado). */
   quotaUntilEvict = false;
+  /** Se ejecuta durante `evict` (simula un cambio de topografía mientras se libera espacio). */
+  onEvict: (() => Promise<unknown> | void) | null = null;
   constructor(private readonly log: Log) {}
 
   async list(): Promise<TopoStoreEntry[]> {
@@ -128,6 +130,7 @@ class FakeCatalog implements TopoCatalog {
       dropped.push(sha);
     }
     this.evicted.push(...dropped);
+    await this.onEvict?.();
     return dropped;
   }
   async remove(sha256: string): Promise<void> {
@@ -362,6 +365,25 @@ describe('loadFile', () => {
     expect(useLocalTopo.getState().status).toBe('ready');
     expect(register).toHaveBeenCalledTimes(1);
     expect(useSession.getState().topoMeshId).toMatch(/^local:/);
+  });
+
+  it('F68AC-01: 409 process_running del PUT llega con su código (no se degrada a registration_failed)', async () => {
+    register.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: {
+        status: 409,
+        data: { detail: { code: 'process_running', message: 'Analysis is running' } },
+      },
+    });
+    const result = await controller.loadFile(stlFile('topo.stl', 1));
+
+    expect(result.status).toBe('error');
+    expect(result.status === 'error' && result.error.code).toBe('process_running');
+    const s = useLocalTopo.getState();
+    expect(s.status).toBe('error');
+    expect(s.error?.code).toBe('process_running');
+    expect(s.error?.message).not.toContain('Analysis is running');
+    expect(useSession.getState().topoMeshId).toBeNull();
   });
 
   it('409 topo_server_mesh_exists → error con código, sin adoptar; reintentar con replace funciona', async () => {
@@ -2090,5 +2112,43 @@ describe('F68B-08 — freeStorage', () => {
     await controller.freeStorage();
 
     expect(catalog.evictCalls).toEqual([]);
+  });
+
+  it('F68AC-04: si la vigente cambia durante el evict (clear), no reescribe la topografía obsoleta', async () => {
+    catalog.saveError = new TopoStoreError('storage_quota');
+    await controller.loadFile(stlFile('topo.stl', 1));
+    await flush();
+    catalog.saveError = null;
+    catalog.onEvict = () => controller.clear();
+    log.length = 0;
+
+    await controller.freeStorage();
+
+    expect(catalog.evictCalls).toHaveLength(1);
+    expect(log.some((l) => l.startsWith('save:'))).toBe(false);
+    expect(useLocalTopo.getState().status).toBe('idle');
+  });
+
+  it('F68AC-04: si otra topografía pasa a ser la vigente durante el evict, no escribe la anterior', async () => {
+    catalog.saveError = new TopoStoreError('storage_quota');
+    const first = stlFile('a.stl', 1);
+    const second = stlFile('b.stl', 2);
+    await controller.loadFile(first);
+    await flush();
+    const shaB = (await fingerprintOf(second)).sha256;
+    catalog.saveError = null;
+    catalog.onEvict = async () => {
+      catalog.onEvict = null;
+      await controller.loadFile(second);
+    };
+    log.length = 0;
+
+    await controller.freeStorage();
+    await flush();
+
+    // Solo la carga de B guarda; freeStorage no reescribe A.
+    const saves = log.filter((l) => l.startsWith('save:'));
+    expect(saves).toEqual([`save:${shaB.slice(0, 8)}:pin`]);
+    expect(useLocalTopo.getState().sha256).toBe(shaB);
   });
 });

@@ -123,6 +123,7 @@ describe('ids locales (C11)', () => {
         'profile_batch_invalid',
         'profile_body_too_large',
         'plan_grid_spec_mismatch',
+        'process_running',
       ].sort(),
     );
   });
