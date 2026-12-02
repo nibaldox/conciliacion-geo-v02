@@ -211,21 +211,22 @@ Prefijo `/api/v1`, cabecera `X-Session-ID` como hoy.
 
 | Método y ruta | Cuerpo | Respuesta | Errores | Implementación |
 |---|---|---|---|---|
-| `PUT /topo/local[?replace=true]` | JSON `TopoLocalRegister` (abajo) | `{registered, changed, invalidated}` | 409 `topo_server_mesh_exists` (sin `replace`); 422 de validación | `topo_local.py` |
+| `PUT /topo/local[?replace=true]` | JSON `TopoLocalRegister` (abajo) | `{registered, changed, invalidated}` | 409 `topo_server_mesh_exists` (sin `replace`); 409 `process_running` (hay un análisis en curso y el registro cambiaría algo; si la huella ya estaba registrada no cambia nada y no hay 409); 413 `register_body_too_large` (cuerpo > 16 KiB); 422 de validación | `topo_local.py` |
 | `GET /topo/local` | — | registro: `sha256, filename, size_bytes, n_vertices, n_faces, bounds, engine, registered_at` | 404 `topo_local_not_registered` | `topo_local.py` |
-| `DELETE /topo/local` | — | `{deleted}` | — | `topo_local.py` |
+| `DELETE /topo/local` | — | `{deleted}` | 409 `process_running` (hay un análisis en curso y había registro) | `topo_local.py` |
 | `GET /topo/local/status` | — | `{sha256, filename, sections_total, sections_ready, missing: [nombres], cutter_version, plan_grid: {ready, spec}}` | 404 | `topo_local.py` |
 | `GET /topo/local/pending?kind=section` | — | `{topo_sha256, cutter_version, sections: [SectionWire]}`, sin duplicados por clave | 404 | `topo_local.py` |
 | `GET /topo/local/stations?sector&longitudinal_step` | — | `{topo_sha256, cutter_version, kind: "station", sector, longitudinal_step, sections: [SectionWire]}` | 404; 422 y 413 con texto (ver C13) | `topo_local.py` |
 | `PUT /topo/local/profiles` | `application/vnd.conciliacion.tpf1` | `{stored, rejected: [{section_key, reason}]}` | 404; 409 `topo_fingerprint_mismatch`, `cutter_version_mismatch`; 413 `profile_body_too_large`; 422 `profile_batch_invalid` | `topo_local_upload.py` |
 | `PUT /topo/local/plan-grid` | `application/vnd.conciliacion.tpg1` | `{stored: true}` | 404; 409 `topo_fingerprint_mismatch`, `plan_grid_spec_mismatch`; 413; 422 | `topo_local_upload.py` |
 | `GET /session/recovery` | — | además de lo actual: `topo_mesh_id = "local:<sha256>"` si no hay malla en el servidor, y `topo_local: {sha256, filename, n_vertices, n_faces, size_bytes, bounds, sections_ready, sections_total} \| null` | — | `session.py` |
-| `POST /process`, `GET /process/profiles/{i}`, `PUT /process/results/{i}/reconciled`, `/export/*` | sin cambios de forma | sin cambios | 409 `{code: "topo_profiles_missing", missing: [nombres]}` | `process.py`, `export.py` |
+| `POST /process`, `GET /process/profiles/{i}`, `PUT /process/results/{i}/reconciled`, `/export/*` | sin cambios de forma | sin cambios | 409 `{code: "topo_profiles_missing", missing: [nombres]}`; en `POST /process`, 409 `process_superseded` y `topo_changed_during_process` (ver C13) | `process.py`, `export.py` |
 | `GET /meshes/{local:sha}/horizontal-deviation` | igual que hoy | acepta el id local | 409 `topo_profiles_missing` con `kind: "station"` | `meshes.py` |
+| `POST /meshes/upload`, `POST /meshes/dxf/confirm`, `DELETE /meshes/{id}` | sin cambios de forma | sin cambios | 409 `process_running` si hay un análisis en curso en la sesión | `meshes.py` |
 
 Las demás rutas de malla del servidor (`/info`, `/vertices`, `/contours`, `DELETE`) siguen dando 404 para ids locales.
 
-**Límite de cuerpo.** `api/main.py` exime `/api/v1/topo/local/` de `body_size_middleware`. Los routers leen `max_profile_body_mb` en cada petición (`core/config.py`, `CONCILIACION_MAX_PROFILE_BODY_MB`, 32 por defecto) y responden 413 `profile_body_too_large` en formato C13.
+**Límite de cuerpo.** `api/main.py` exime `/api/v1/topo/local/` de `body_size_middleware`, así que las rutas que reciben cuerpo imponen su propio tope. Los lotes de perfiles leen `max_profile_body_mb` en cada petición (`core/config.py`, `CONCILIACION_MAX_PROFILE_BODY_MB`, 32 por defecto) y responden 413 `profile_body_too_large` en formato C13. `PUT /topo/local` tiene un tope fijo de 16 KiB (`MAX_REGISTER_BODY_BYTES` en `topo_local.py`), que se comprueba mientras se lee el cuerpo; sobre ese tamaño responde 413 `register_body_too_large` con `max_bytes`. Ese código es solo del registro: `profile_body_too_large` no se usa para él.
 
 ```python
 class TopoBounds(BaseModel):   xmin: float; xmax: float; ymin: float; ymax: float; zmin: float; zmax: float
@@ -409,7 +410,7 @@ Total: 51 claves. Antes de este cambio la prueba de contrato (`localTopoKeys.tes
 
 ## C13. Códigos de error
 
-**Servidor.** Cuerpo 4xx: `{"detail": {"code": "...", ...}}`. Estado HTTP según `ERROR_STATUS` (`api/topo_local_contract.py`):
+**Servidor.** Cuerpo 4xx: `{"detail": {"code": "...", ...}}`. Estado HTTP según `ERROR_STATUS` (`api/topo_local_contract.py`), salvo los cuatro últimos de la tabla (`process_running`, `process_superseded`, `topo_changed_during_process`, `register_body_too_large`): no están en `ERROR_STATUS`, los responden los routers con `HTTPException` y el mismo formato:
 
 | Código | Estado | Origen | Traducción web |
 |---|---|---|---|
@@ -421,6 +422,10 @@ Total: 51 claves. Antes de este cambio la prueba de contrato (`localTopoKeys.tes
 | `profile_batch_invalid` | 422 | lote TPF1 o TPG1 no válido | `localTopo.sync.error.profile_batch_invalid` |
 | `profile_body_too_large` | 413 | cuerpo mayor que `max_profile_body_mb` | `localTopo.sync.error.profile_body_too_large` |
 | `plan_grid_spec_mismatch` | 409 | la rejilla cambió mientras se subía | `localTopo.sync.error.plan_grid_spec_mismatch` |
+| `process_running` | 409 | hay un análisis en curso en la sesión y se intenta cambiar o borrar la topografía (`PUT` con cambio real o `DELETE /topo/local`) o subir o borrar una malla de diseño o topo (`/meshes`) | `wizard.hint_step4_running` («Análisis en curso…») |
+| `process_superseded` | 409 | `POST /process` terminó después de que otra corrida tomó la sesión; sus resultados se descartan. Solo en `POST /process` | `wizard.hint_step4_running` (provisional, ver Diferencias) |
+| `topo_changed_during_process` | 409 | la topografía cambió mientras corría el análisis; sus resultados se descartan. Solo en `POST /process` | `localTopo.error.topo_changed_during_process` |
+| `register_body_too_large` | 413 | `PUT /topo/local` con un cuerpo mayor que 16 KiB (`max_bytes` en el detalle) | `localTopo.error.generic` (genérica a propósito; no es `profile_body_too_large`) |
 
 En los lotes, `unknown_section_key` no es un error: es el `reason` de una entrada de `rejected` mientras el resto del lote se guarda.
 
@@ -443,6 +448,7 @@ El agente IA devuelve `{ok: false, error: "topo_profiles_missing", missing: [...
 | C11, `expected` | `{sha256, filename, nVertices, nFaces, sizeBytes, bounds}` | igual | — |
 | C11, `candidate` | no existe | `candidate?: {sha256, filename, file}` | archivo elegido que no coincide, para «usar este archivo» (R20/W8C-01) |
 | C11, `LoadFileResult` | no existe | tipo de retorno de `loadFile` | decisión de R25 (W10C-01) |
+| C13, `process_superseded` | no existe | 409 en `POST /process` | Sin clave propia: la web muestra `wizard.hint_step4_running` («Análisis en curso…»), que no dice «reemplazado». Un texto exacto exige una clave nueva en `es.json` y `en.json`. |
 | C10, catálogo sin IndexedDB | «modo memoria» para la topografía | todo el catálogo en memoria, también con OPFS | los metadatos no tienen dónde ir |
 | C12, claves | tabla de C12 sin `localTopo.sync.error.*` | 50 claves antes del cambio (8 `sync.error.*`); 51 después (9) | `topo_server_mesh_exists` se agregó al final, para el texto del chat |
 | C7, decimado | `decimate` en el Worker sobre `topo-core` | TypeScript con `meshoptimizer` (`web/src/engine/decimate.ts`); `topo-core` no tiene `decimate` | decisión W4-04 y F4.S1 |

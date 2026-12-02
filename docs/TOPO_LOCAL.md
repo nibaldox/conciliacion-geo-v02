@@ -94,6 +94,7 @@ El archivo no sale del equipo salvo que se active la subida manual (más abajo).
 ## Qué hacer si aparece…
 
 - **«Faltan perfiles de topografía»** (`localTopo.process.blocked`): cargue la topografía en este navegador y repita la acción.
+- **«Análisis en curso…»**: mientras el análisis corre no se puede cambiar ni borrar la topografía ni la malla de diseño; espere a que termine. Si el servidor se reinició con un análisis a medias, ese análisis queda liberado y puede volver a ejecutarlo. El mismo texto aparece cuando otra corrida reemplaza a la suya.
 - **«El archivo no coincide con la topografía de la sesión»**: cargue el STL correcto o use el otro archivo y descarte los resultados.
 - **«Memoria insuficiente en este equipo»**: cierre otras pestañas o use la subida manual.
 - **«Este navegador no puede ejecutar el motor local»**: use un navegador soportado o la subida manual.
