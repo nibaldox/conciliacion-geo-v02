@@ -29,6 +29,11 @@ from fastapi import APIRouter, HTTPException, Query, Request
 import api.database as db
 import api.schemas as schemas
 from api._async_db import run_blast_limited
+from api.detection_options import (
+    cutter_resolution,
+    detection_options_from_settings,
+    extract_parameters_options,
+)
 from api.blast_identity import blast_data_status, blast_hole_id, blast_row_ids
 from core import (
     load_mesh,
@@ -51,7 +56,7 @@ from core.calculo_tronadura import proyectar_pozos_en_seccion
 from core.blast_correlation import compute_blast_geotech_correlation, compute_powder_factor
 from core.blast_model import fit_powder_factor_damage_model
 from core.column_utils import KILOS_CANDIDATES, first_present_column
-from core.config import DEFAULTS, DETECTION, TOLERANCES as DEFAULT_TOLERANCES
+from core.config import DEFAULTS, TOLERANCES as DEFAULT_TOLERANCES
 from core.design_achievement import (
     build_design_achievement_summary,
     build_sector_achievement_summary,
@@ -104,20 +109,37 @@ def _load_mesh_from_db(session_id: str, mesh_type: str) -> trimesh.Trimesh:
         raise HTTPException(400, f"Error loading {mesh_type} mesh: {exc}")
 
 
-def _load_topo_source(session_id: str) -> TopoSource:
+def _load_topo_source(session_id: str, resolution: Optional[float] = None) -> TopoSource:
     """Topography source of the session: server mesh, or stored local profiles.
 
     The mesh path keeps calling ``_load_mesh_from_db`` and
     ``cut_mesh_with_section_diagnostics`` by name of THIS module (looked up at
     each call) so tests that monkeypatch them keep working. Only the
     "topo mesh not uploaded" 400 of a session with a local registration falls
-    back to the stored profiles.
+    back to the stored profiles. ``resolution`` is the session's densification step.
     """
     return resolve_topo_source(
         session_id,
         lambda: _load_mesh_from_db(session_id, "topo"),
         cutter="api.routers.process:cut_mesh_with_section_diagnostics",
+        resolution=resolution,
     )
+
+
+def _session_cut_resolution(session_id: str) -> Optional[float]:
+    """Densification step of the saved ``process`` settings (``None`` = the cutter's default).
+
+    Raises 422 ``invalid_detection_setting`` for an invalid saved value.
+    """
+    options = detection_options_from_settings((db.get_settings(session_id) or {}).get("process"))
+    return cutter_resolution(options)
+
+
+def _cut_design(mesh: trimesh.Trimesh, section: SectionLine, resolution: Optional[float]):
+    """Design cut at the session's step; the cutter is looked up by name on each call."""
+    if resolution is None:
+        return cut_mesh_with_section_diagnostics(mesh, section)
+    return cut_mesh_with_section_diagnostics(mesh, section, resolution=resolution)
 
 
 def _extraction_to_dict(er: ExtractionResult) -> dict:
@@ -463,18 +485,23 @@ def _execute_pipeline_sync(
     topo_identity = db.get_topo_identity(session_id)
     run_id = _CURRENT_RUN_ID.get()  # token of this run: progress is only written while it is current
 
+    # Merge settings: DB defaults ← body overrides. The detection options are the heatmap's too
+    # (``api.detection_options``); an invalid saved value is a 422 before any work starts.
+    settings = db.get_settings(session_id) or {}
+    process_cfg = _merge_process_cfg(settings, body_overrides)
+    detection_options = detection_options_from_settings(process_cfg)
+    extract_kwargs = extract_parameters_options(detection_options)
+    resolution = cutter_resolution(detection_options)  # None = the cutters' default (0.1 m)
+
     # Load the design mesh and the topography source (raise 400 if missing)
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
-        topo_source = _load_topo_source(session_id)
+        topo_source = _load_topo_source(session_id, resolution)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(400, f"Error loading meshes: {exc}")
 
-    # Merge settings: DB defaults ← body overrides
-    settings = db.get_settings(session_id) or {}
-    process_cfg = _merge_process_cfg(settings, body_overrides)
     tolerances = settings.get("tolerances", {})
 
     tolerances.update(body_overrides.get("tolerances", {}))
@@ -488,10 +515,6 @@ def _execute_pipeline_sync(
             "inter_ramp_angle": DEFAULT_TOLERANCES.inter_ramp_angle,
             "overall_angle": DEFAULT_TOLERANCES.overall_angle,
         }
-
-    resolution = process_cfg.get("resolution", 0.1)
-    face_threshold = process_cfg.get("face_threshold", DETECTION.face_threshold)
-    berm_threshold = process_cfg.get("berm_threshold", DETECTION.berm_threshold)
 
     # Reconstruct SectionLine objects
     sections = [_section_from_dict(s) for s in sections_raw]
@@ -512,7 +535,7 @@ def _execute_pipeline_sync(
         """Worker: cut → extract → compare for a single section."""
         idx, sec = args
         try:
-            design_cut = cut_mesh_with_section_diagnostics(mesh_design, sec)
+            design_cut = _cut_design(mesh_design, sec, resolution)
             topo_cut = topo_source.cut(sec)
             pd_prof = design_cut.profile
             pt_prof = topo_cut.profile
@@ -522,9 +545,7 @@ def _execute_pipeline_sync(
                     pd_prof.elevations,
                     sec.name,
                     sec.sector,
-                    resolution,
-                    face_threshold,
-                    berm_threshold,
+                    **extract_kwargs,
                 )
             else:
                 p_d = ExtractionResult(section_name=sec.name, sector=sec.sector)
@@ -534,9 +555,7 @@ def _execute_pipeline_sync(
                     pt_prof.elevations,
                     sec.name,
                     sec.sector,
-                    resolution,
-                    face_threshold,
-                    berm_threshold,
+                    **extract_kwargs,
                 )
             else:
                 p_t = ExtractionResult(section_name=sec.name, sector=sec.sector)
@@ -773,18 +792,19 @@ def _build_profile_payload_sync(
     v2), and returns a JSON-ready dict.
     """
     sec = _section_from_dict(sec_dict)
+    resolution = _session_cut_resolution(session_id)
 
     # Load meshes and cut profiles
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
-        topo_source = _load_topo_source(session_id)
+        topo_source = _load_topo_source(session_id, resolution)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(400, f"Error loading meshes: {exc}")
 
     topo_source.require_sections([sec])
-    design_cut = cut_mesh_with_section_diagnostics(mesh_design, sec)
+    design_cut = _cut_design(mesh_design, sec, resolution)
     topo_cut = topo_source.cut(sec)
     pd_prof = design_cut.profile
     pt_prof = topo_cut.profile
@@ -956,9 +976,10 @@ def _update_reconciled_sync(
     # other failure keeps the legacy degraded behaviour (no as-built profile).
     topo_source: Optional[TopoSource] = None
     sec: Optional[SectionLine] = None
+    resolution = _session_cut_resolution(session_id)  # an invalid saved value stays a 422
     try:
         sec = _section_from_dict(sections_raw[section_id])
-        topo_source = _load_topo_source(session_id)
+        topo_source = _load_topo_source(session_id, resolution)
         topo_source.require_sections([sec])
     except TopoProfilesMissing:
         raise

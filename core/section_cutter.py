@@ -130,8 +130,12 @@ def _failed_nodes(warnings: tuple[str, ...]) -> NodeCut:
     return NodeCut(np.empty(0, dtype=float), np.empty(0, dtype=float), warnings)
 
 
-def cut_mesh_with_section(mesh: trimesh.Trimesh, section: SectionLine) -> Optional[ProfileResult]:
-    return cut_mesh_with_section_diagnostics(mesh, section).profile
+def cut_mesh_with_section(
+    mesh: trimesh.Trimesh,
+    section: SectionLine,
+    resolution: Optional[float] = None,
+) -> Optional[ProfileResult]:
+    return cut_mesh_with_section_diagnostics(mesh, section, resolution).profile
 
 
 def cut_section_nodes(
@@ -278,6 +282,15 @@ def cut_section_nodes(
 #: deja un margen de 2,5× sobre el peor caso legítimo (≈ 400 000).
 MAX_DENSE_POINTS = 1_000_000
 
+#: Cotas de la resolución de densificación que un ajuste puede fijar (``process.resolution``).
+#: El mínimo 0,05 m es el menor paso que deja el peor caso del contrato (2 × 10 000 m de
+#: ventana + 200 000 nodos = 600 001 puntos) bajo :data:`MAX_DENSE_POINTS`; con 0,025 m ya
+#: serían 1 000 001. El máximo (10 m) es el del agente. Se repiten, con el mismo valor, en
+#: ``api.detection_options`` (las usa) y en ``core.ai_v2.agent.models`` (literales; una
+#: prueba comprueba que coinciden).
+MIN_PROFILE_RESOLUTION_M = 0.05
+MAX_PROFILE_RESOLUTION_M = 10.0
+
 
 class ProfileDensificationError(ValueError):
     """La densificación de la etapa B es imposible o desmesurada (span no finito/gigante)."""
@@ -373,15 +386,18 @@ def finish_profile_from_nodes(
 def cut_mesh_with_section_diagnostics(
     mesh: trimesh.Trimesh,
     section: SectionLine,
+    resolution: Optional[float] = None,
 ) -> ProfileCutDiagnostics:
     """
     Cut a mesh with a vertical plane defined by a SectionLine.
     Returns a ProfileResult with distances and elevations, or None.
+
+    ``resolution`` is the densification step of stage B (``None`` = ``DETECTION.profile_resolution``).
     """
     nodes = cut_section_nodes(mesh, section)
     if nodes.warnings:
         return ProfileCutDiagnostics(None, nodes.warnings)
-    return finish_profile_from_nodes(nodes.distances, nodes.elevations)
+    return finish_profile_from_nodes(nodes.distances, nodes.elevations, resolution=resolution)
 
 
 def cut_both_surfaces(mesh_design: trimesh.Trimesh, mesh_topo: trimesh.Trimesh,

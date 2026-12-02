@@ -23,7 +23,10 @@ export const ENDPOINT_TOLERANCE_M = 1.0e-3;
 export const NODE_DISTANCE_DECIMALS = 3;
 /** `merge_vertices` de trimesh, igual que native/src/stl.rs. */
 export const MERGE_SCALE = 1.0e8;
-/** `DETECTION.profile_resolution`; el servidor rechaza otra. */
+/**
+ * `DETECTION.profile_resolution`: resolución de los nodos TPF1 que el navegador
+ * envía sin densificar; el servidor densifica a la resolución de la sesión.
+ */
 export const PROFILE_RESOLUTION_M = 0.1;
 export const PLAN_GRID_MAX_NODES = 250_000;
 export const MAX_PROFILE_ITEMS = 2000;

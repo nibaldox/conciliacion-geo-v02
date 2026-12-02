@@ -34,6 +34,11 @@ import api.dxf_uploads as dxf_uploads
 from api.schemas import DxfImportConfirmation
 from api._async_db import run_db
 from api.byte_cache import mesh_cache
+from api.detection_options import (
+    cutter_resolution,
+    detection_options_from_settings,
+    extract_parameters_options,
+)
 from api.topo_local_contract import CUTTER_VERSION
 from api.topo_source import StoredTopoSource, TopoProfilesMissing
 from core import (
@@ -48,7 +53,7 @@ from core import (
     measure_horizontal_deviation_at_elevation,
     profile_intersections_at_elevation,
 )
-from core.config import DEFAULTS, DETECTION, HORIZONTAL_DEVIATION
+from core.config import DEFAULTS, HORIZONTAL_DEVIATION
 from core.section_cutter import section_wire
 
 router = APIRouter(prefix="/meshes", tags=["meshes"])
@@ -158,8 +163,14 @@ def _section_at_fraction(
     )
 
 
-def _profile_data(mesh: trimesh.Trimesh, section: SectionLine) -> tuple[np.ndarray, np.ndarray] | None:
-    profile = cut_mesh_with_section(mesh, section)
+def _profile_data(
+    mesh: trimesh.Trimesh, section: SectionLine, resolution: float | None = None
+) -> tuple[np.ndarray, np.ndarray] | None:
+    profile = (
+        cut_mesh_with_section(mesh, section)
+        if resolution is None
+        else cut_mesh_with_section(mesh, section, resolution)
+    )
     if profile is None or len(profile.distances) < 2:
         return None
     return (
@@ -171,8 +182,12 @@ def _profile_data(mesh: trimesh.Trimesh, section: SectionLine) -> tuple[np.ndarr
 def _profile_data_with_diagnostics(
     mesh: trimesh.Trimesh,
     section: SectionLine,
+    resolution: float | None = None,
 ) -> tuple[tuple[np.ndarray, np.ndarray] | None, tuple[str, ...]]:
-    cut = cut_mesh_with_section_diagnostics(mesh, section)
+    if resolution is None:
+        cut = cut_mesh_with_section_diagnostics(mesh, section)
+    else:
+        cut = cut_mesh_with_section_diagnostics(mesh, section, resolution=resolution)
     profile = cut.profile
     if profile is None or len(profile.distances) < 2:
         return None, cut.warnings
@@ -274,11 +289,7 @@ def _extract_faces(
         profile[1],
         section.name,
         section.sector,
-        resolution=float(detection_options["profile_resolution"]),
-        face_threshold=float(detection_options["face_threshold"]),
-        berm_threshold=float(detection_options["berm_threshold"]),
-        max_berm_width=float(detection_options["max_berm_width"]),
-        max_single_bench_width=float(detection_options["max_single_bench_width"]),
+        **extract_parameters_options(detection_options),
     )
     faces: dict[int, HorizontalFaceGeometry] = {}
     for bench in extraction.benches:
@@ -607,6 +618,10 @@ def _build_horizontal_deviation_payload(
     and ``topo_id`` is only a label. Without it the legacy behaviour is unchanged.
     """
     pairs = list(iter_heatmap_stations(sections, sector, longitudinal_step))
+    # Densification step of every cut of this payload (``process.resolution``).
+    # ``()`` = the cutters' own default step, called exactly as before; else ``(step,)``.
+    profile_resolution = cutter_resolution(detection_options)
+    cut_step = () if profile_resolution is None else (profile_resolution,)
 
     section_refs: list[SectionLine] = []
     section_ref_indices: set[int] = set()
@@ -660,11 +675,11 @@ def _build_horizontal_deviation_payload(
                 left, right, fraction, station_offset + local_station_m
             )
             design_profile, design_profile_warnings = _profile_data_with_diagnostics(
-                design_mesh, section
+                design_mesh, section, *cut_step
             )
             if topo_source is None:
                 topo_profile, topo_profile_warnings = _profile_data_with_diagnostics(
-                    topo_mesh, section
+                    topo_mesh, section, *cut_step
                 )
             else:
                 topo_profile, topo_profile_warnings = _stored_profile_data(topo_source, section)
@@ -1049,10 +1064,14 @@ def _build_horizontal_deviation_local(
     session. The topo profiles come from ``topo_profiles`` (``StoredTopoSource``, any
     ``kind``) and the patch leaves with ``drape_source="client"``.
     """
-    source = StoredTopoSource(session_id, cutter_version=cutter_version)
+    config = json.loads(config_payload)
+    source = StoredTopoSource(
+        session_id,
+        cutter_version=cutter_version,
+        resolution=cutter_resolution(config["detection"]),
+    )
     if source.topo_sha256 != topo_sha256:
         raise HTTPException(409, {"code": "topo_fingerprint_mismatch"})
-    config = json.loads(config_payload)
     return _build_horizontal_deviation_payload(
         f"local:{topo_sha256}",
         design_mesh_id,
@@ -1106,20 +1125,8 @@ def _horizontal_deviation_cached_args(
 
     stored_settings = db.get_settings(session_id)
     process_settings = (stored_settings or {}).get("process", {})
-    detection_options = vars(DETECTION).copy()
-    setting_map = {
-        "resolution": "profile_resolution",
-        "face_threshold": "face_threshold",
-        "berm_threshold": "berm_threshold",
-        "max_berm_width": "max_berm_width",
-        "max_single_bench_width": "max_single_bench_width",
-    }
-    for setting_key, option_key in setting_map.items():
-        if setting_key in process_settings:
-            value = _finite_float(process_settings[setting_key], math.nan)
-            if not math.isfinite(value) or value <= 0:
-                raise HTTPException(422, f"invalid_detection_setting: {setting_key}")
-            detection_options[option_key] = value
+    # Same options (and same 422) as the pipeline: ``api.detection_options``.
+    detection_options = detection_options_from_settings(process_settings)
 
     config_payload = json.dumps({
         "detection": detection_options,

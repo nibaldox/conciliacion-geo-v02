@@ -30,6 +30,7 @@ import api.database as db
 from api.routers.process import (
     _load_mesh_from_db,
     _section_from_dict,
+    _session_cut_resolution,
     _dict_to_bench,
     _extraction_to_dict,
 )
@@ -100,14 +101,37 @@ def _run_in_executor(func, *args):
     return loop.run_in_executor(None, func, *args)
 
 
-def _load_topo_source(session_id: str) -> TopoSource:
+def _load_topo_source(session_id: str, resolution: Optional[float] = None) -> TopoSource:
     """Topography of the session: server mesh first, else the stored local profiles.
 
     The mesh is read through this module's ``_load_mesh_from_db`` (resolved at
     call time, so the existing monkeypatches keep working). Without server mesh
-    and without a local record the original 400 is propagated.
+    and without a local record the original 400 is propagated. ``resolution`` is the
+    session's densification step (``None`` = the cutters' default), the pipeline's.
     """
-    return resolve_topo_source(session_id, lambda: _load_mesh_from_db(session_id, "topo"))
+    return resolve_topo_source(
+        session_id, lambda: _load_mesh_from_db(session_id, "topo"), resolution=resolution
+    )
+
+
+def _cut_profiles(mesh_design, topo, sec, resolution: Optional[float]):
+    """Design and topography profiles of ``sec`` at the session's step.
+
+    ``topo`` is a topography mesh or a ``TopoSource`` (which carries its own step). With
+    ``resolution=None`` (the default 0.1 m) the cutters are called exactly as they always
+    were, without the argument; otherwise both cuts use the pipeline's step.
+    """
+    from core import cut_both_surfaces, cut_mesh_with_section
+
+    if resolution is None:
+        if isinstance(topo, (MeshTopoSource, StoredTopoSource)):
+            return cut_both(mesh_design, topo, sec)
+        return cut_both_surfaces(mesh_design, topo, sec)
+    if isinstance(topo, (MeshTopoSource, StoredTopoSource)):
+        topo_profile = topo.cut(sec).profile  # before the design cut: missing profiles fail first
+    else:
+        topo_profile = cut_mesh_with_section(topo, sec, resolution=resolution)
+    return cut_mesh_with_section(mesh_design, sec, resolution=resolution), topo_profile
 
 
 _SPILL_BENCH_FIELDS = (
@@ -586,7 +610,7 @@ def _build_section_geometry(
     ``bench_num_topo``) and gets a ``view_window`` around them; any other
     section keeps all its benches and ``view_window`` is ``None``.
     """
-    from core import cut_both_surfaces
+    resolution = _session_cut_resolution(session_id)
 
     # ``mesh_topo`` is a topography mesh or a ``TopoSource``.
     topo_source = mesh_topo if isinstance(mesh_topo, (MeshTopoSource, StoredTopoSource)) else None
@@ -607,10 +631,9 @@ def _build_section_geometry(
     for sec in selected:
         section_key = (sec.name, _sector_key(sec.sector))
 
-        if topo_source is not None:
-            pd_prof, pt_prof = cut_both(mesh_design, topo_source, sec)
-        else:
-            pd_prof, pt_prof = cut_both_surfaces(mesh_design, mesh_topo, sec)
+        pd_prof, pt_prof = _cut_profiles(
+            mesh_design, topo_source if topo_source is not None else mesh_topo, sec, resolution
+        )
         design_ext = db.get_extraction(session_id, sec.name, "design")
         topo_ext = db.get_extraction(session_id, sec.name, "topo")
 
@@ -701,9 +724,10 @@ def _build_report_data_sync(
     settings = db.get_settings(session_id) or {}
     sections_raw = db.get_sections(session_id)
     has_meshes = True
+    resolution = _session_cut_resolution(session_id)  # an invalid saved step is a 422, not "no geometry"
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
-        topo_source = _load_topo_source(session_id)
+        topo_source = _load_topo_source(session_id, resolution)
     except HTTPException as exc:
         if require_meshes:
             raise
@@ -1084,16 +1108,16 @@ def _build_dxf_payload_sync(session_id: str) -> str:
 
     Returns the absolute path to the generated ``.dxf``.
     """
+    resolution = _session_cut_resolution(session_id)
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
-        topo_source = _load_topo_source(session_id)
+        topo_source = _load_topo_source(session_id, resolution)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(400, f"Error loading meshes: {exc}")
 
     import ezdxf
-    from core import cut_both_surfaces
 
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()
@@ -1135,10 +1159,12 @@ def _build_dxf_payload_sync(session_id: str) -> str:
     topo_source.require_sections(sections)  # 409 with every missing name, before cutting
 
     for sec in sections:
-        if isinstance(topo_source, MeshTopoSource):
-            pd_prof, pt_prof = cut_both_surfaces(mesh_design, topo_source.mesh, sec)
-        else:
-            pd_prof, pt_prof = cut_both(mesh_design, topo_source, sec)
+        pd_prof, pt_prof = _cut_profiles(
+            mesh_design,
+            topo_source.mesh if isinstance(topo_source, MeshTopoSource) else topo_source,
+            sec,
+            resolution,
+        )
         if not (pd_prof and pt_prof):
             continue
 

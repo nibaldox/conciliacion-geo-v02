@@ -599,10 +599,11 @@ async def test_run_reconciliation_zero_override_is_not_dropped(
     db.get_or_create_session(SESSION_A)
     db.save_sections(SESSION_A, [_section_dict("S-01")])
     await run_reconciliation(
-        SESSION_A, RunReconciliationArgs(face_threshold=0.0, resolution=2.0)
+        SESSION_A, RunReconciliationArgs(face_threshold=0.01, resolution=2.0)
     )
+    # Only ``None`` is dropped; a threshold of 0 is no longer valid (> 0), so the smallest one is used.
     assert pipeline_calls == [
-        {"process": {"face_threshold": 0.0, "resolution": 2.0}}
+        {"process": {"face_threshold": 0.01, "resolution": 2.0}}
     ]
 
 
@@ -626,8 +627,10 @@ def test_run_reconciliation_args_reject_non_finite_values(field, value):
     [
         {"resolution": 0.0},
         {"resolution": 10.5},
+        {"face_threshold": 0.0},
         {"face_threshold": -0.1},
         {"face_threshold": 90.5},
+        {"berm_threshold": 0.0},
         {"berm_threshold": 91.0},
     ],
 )

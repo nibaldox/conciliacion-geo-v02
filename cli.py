@@ -18,7 +18,22 @@ from core import (
     generate_word_report,
 )
 from core.config import DETECTION, TOLERANCES, DEFAULTS
-from core.section_cutter import generate_sections_along_crest
+from core.section_cutter import (
+    MAX_PROFILE_RESOLUTION_M, MIN_PROFILE_RESOLUTION_M, generate_sections_along_crest,
+)
+
+
+def _resolution(text):
+    """``--resolution``: un paso de densificación dentro de las cotas del cortador."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"no es un número: {text!r}")
+    if not MIN_PROFILE_RESOLUTION_M <= value <= MAX_PROFILE_RESOLUTION_M:
+        raise argparse.ArgumentTypeError(
+            f"debe estar entre {MIN_PROFILE_RESOLUTION_M:g} y {MAX_PROFILE_RESOLUTION_M:g} m (recibido {text})"
+        )
+    return value
 
 
 def parse_args():
@@ -50,7 +65,8 @@ def parse_args():
     # Detección
     parser.add_argument("--face-threshold", type=float, default=DETECTION.face_threshold, help="Ángulo mínimo cara (°)")
     parser.add_argument("--berm-threshold", type=float, default=DETECTION.berm_threshold, help="Ángulo máximo berma (°)")
-    parser.add_argument("--resolution", type=float, default=DETECTION.profile_resolution, help="Resolución de perfil (m)")
+    parser.add_argument("--resolution", type=_resolution, default=DETECTION.profile_resolution,
+                        help=f"Resolución de perfil (m), entre {MIN_PROFILE_RESOLUTION_M:g} y {MAX_PROFILE_RESOLUTION_M:g}")
     
     # Info proyecto
     parser.add_argument("--project", default="", help="Nombre del proyecto")
@@ -147,8 +163,8 @@ def main():
     for i, section in enumerate(sections):
         print(f"   Procesando {section.name}...", end=" ")
         
-        pd = cut_mesh_with_section(mesh_design, section)
-        pt = cut_mesh_with_section(mesh_topo, section)
+        pd = cut_mesh_with_section(mesh_design, section, args.resolution)
+        pt = cut_mesh_with_section(mesh_topo, section, args.resolution)
         
         if pd is None or pt is None:
             print("⚠️ Sin intersección")

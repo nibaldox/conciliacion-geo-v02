@@ -281,13 +281,13 @@ class RunReconciliationArgs(_StrictArgs):
     """
 
     resolution: Optional[float] = Field(
-        default=None, gt=0.0, le=10.0, allow_inf_nan=False
+        default=None, ge=0.05, le=10.0, allow_inf_nan=False
     )
     face_threshold: Optional[float] = Field(
-        default=None, ge=0.0, le=90.0, allow_inf_nan=False
+        default=None, gt=0.0, le=90.0, allow_inf_nan=False
     )
     berm_threshold: Optional[float] = Field(
-        default=None, ge=0.0, le=90.0, allow_inf_nan=False
+        default=None, gt=0.0, le=90.0, allow_inf_nan=False
     )
 
 

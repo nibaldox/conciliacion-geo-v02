@@ -30,7 +30,7 @@ import { RecentSessionsList } from '../session/RecentSessionsList';
 type SectionTab = 'curves' | 'file';
 
 const PROCESS_FIELDS = [
-  { key: 'resolution',     labelKey: 'sidebar.resolution',     step: 0.1, min: 0.1, max: undefined, fallback: DEFAULT_SETTINGS.resolution },
+  { key: 'resolution',     labelKey: 'sidebar.resolution',     step: 0.05, min: 0.05, max: 10,       fallback: DEFAULT_SETTINGS.resolution },
   { key: 'face_threshold', labelKey: 'sidebar.face_threshold', step: 1,   min: 1,   max: 90,        fallback: DEFAULT_SETTINGS.face_threshold },
   { key: 'berm_threshold', labelKey: 'sidebar.berm_threshold', step: 1,   min: 1,   max: 90,        fallback: DEFAULT_SETTINGS.berm_threshold },
 ] as const;

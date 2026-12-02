@@ -3,6 +3,7 @@ from typing import List, Optional, Dict, Any, Literal
 from enum import Enum
 
 from core.config import DETECTION, TOLERANCES
+from core.section_cutter import MAX_PROFILE_RESOLUTION_M, MIN_PROFILE_RESOLUTION_M
 from core.geometry_contract import GEOMETRY_CONFIGURATION_VERSION
 
 
@@ -58,9 +59,14 @@ class SectionFromFileParams(BaseModel):
 
 
 class ProcessSettings(BaseModel):
-    resolution: float = 0.1
-    face_threshold: float = DETECTION.face_threshold
-    berm_threshold: float = DETECTION.berm_threshold
+    # Densification step of every profile cut; bounds in ``core.section_cutter`` (MAX_DENSE_POINTS).
+    resolution: float = Field(
+        default=0.1, ge=MIN_PROFILE_RESOLUTION_M, le=MAX_PROFILE_RESOLUTION_M, allow_inf_nan=False
+    )
+    # Same bounds as ``api.detection_options`` (> 0) and the agent's ``run_reconciliation`` (<= 90°):
+    # an invalid value is rejected when it is saved, not when the pipeline runs.
+    face_threshold: float = Field(default=DETECTION.face_threshold, gt=0.0, le=90.0, allow_inf_nan=False)
+    berm_threshold: float = Field(default=DETECTION.berm_threshold, gt=0.0, le=90.0, allow_inf_nan=False)
 
 
 class TolerancesSchema(BaseModel):

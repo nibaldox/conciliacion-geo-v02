@@ -35,7 +35,13 @@ from tests.test_ai_v2_agent_loop import (
 # base commit (e092175) BEFORE the tolerant validators were added. The
 # validators must not change what the model sees.
 # maxLength 80 para ids local:<sha256>
-_BASE_PARAMETERS_SHA256 = "38ca0c187ccf29e86573d651799c1c643e699b23cca3441f847681b0199fb73a"
+# O1: ``run_reconciliation.resolution`` pasó de ``exclusiveMinimum: 0.0`` a ``minimum: 0.05`` (única
+# diferencia respecto del hash anterior 38ca0c18…; el paso mínimo del cortador, ver
+# ``core.section_cutter.MIN_PROFILE_RESOLUTION_M``).
+# O1 (correctivo): ``run_reconciliation.face_threshold`` y ``berm_threshold`` pasaron de ``minimum: 0.0``
+# a ``exclusiveMinimum: 0.0`` (única diferencia respecto del hash anterior 546e7697…; el servidor
+# rechaza umbrales <= 0, ver ``api.detection_options``).
+_BASE_PARAMETERS_SHA256 = "4c344b06d541d7795ec2fee3f33feff6b7ed375fa2b5cee8c97aac8651e503e8"
 _BASE_TOOL_COUNT = 21
 
 N_SECTIONS = 120

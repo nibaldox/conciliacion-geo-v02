@@ -61,7 +61,10 @@ TPG1_MAGIC = b"TPG1"
 ENDPOINT_TOLERANCE_M = 1.0e-3  # soldadura 3D (section_cutter.py)
 NODE_DISTANCE_DECIMALS = 3  # np.round(..., 3)
 MERGE_SCALE = 1.0e8  # merge_vertices de trimesh, igual que native/src/stl.rs
-PROFILE_RESOLUTION_M = 0.1  # DETECTION.profile_resolution; el servidor rechaza otra
+# DETECTION.profile_resolution: paso de los nodos TPF1 que el navegador envía sin densificar.
+# La densificación a la resolución de la sesión (``process.resolution``) la hace el servidor
+# (``StoredTopoSource.cut``); este valor no la limita ni se valida contra ella.
+PROFILE_RESOLUTION_M = 0.1
 PLAN_GRID_MAX_NODES = 250_000  # report_surface.py
 MAX_PROFILE_ITEMS = 2000  # = heatmap_max_cuts 1600 + secciones
 MAX_NODES_PER_ITEM = 200_000

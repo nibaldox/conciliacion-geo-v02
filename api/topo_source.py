@@ -82,16 +82,27 @@ class MeshTopoSource:
     para resolver el nombre en su propio módulo.
     """
 
-    def __init__(self, mesh: trimesh.Trimesh, cutter: Optional[Cutter] = None) -> None:
+    def __init__(
+        self,
+        mesh: trimesh.Trimesh,
+        cutter: Optional[Cutter] = None,
+        resolution: Optional[float] = None,
+    ) -> None:
         self.mesh = mesh
         self.cutter: Cutter = DEFAULT_CUTTER if cutter is None else cutter
+        #: Paso de densificación (``process.resolution``). ``None`` = el del cortador
+        #: (``DETECTION.profile_resolution``) y se llama con ``(mesh, section)`` como siempre.
+        self.resolution = resolution
 
     @property
     def uses_default_cutter(self) -> bool:
         return self.cutter == DEFAULT_CUTTER
 
     def cut(self, section: SectionLine) -> ProfileCutDiagnostics:
-        return _resolve_cutter(self.cutter)(self.mesh, section)
+        cutter = _resolve_cutter(self.cutter)
+        if self.resolution is None:
+            return cutter(self.mesh, section)
+        return cutter(self.mesh, section, resolution=self.resolution)
 
     def require_sections(self, sections: Sequence[SectionLine]) -> None:
         return None  # la malla siempre puede cortar cualquier sección
@@ -106,13 +117,22 @@ class StoredTopoSource:
     filas de otra versión del cortador o de otra huella cuentan como ausentes.
     """
 
-    def __init__(self, session_id: str, *, cutter_version: str = CUTTER_VERSION) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        cutter_version: str = CUTTER_VERSION,
+        resolution: Optional[float] = None,
+    ) -> None:
         record = db.get_topo_local(session_id)
         if record is None:
             raise HTTPException(status_code=404, detail={"code": "topo_local_not_registered"})
         self.session_id = session_id
         self.topo_sha256: str = record["sha256"]
         self.cutter_version = cutter_version
+        #: Paso de densificación de la etapa B (``process.resolution``); ``None`` = el del cortador.
+        #: Los nodos guardados no dependen de él: el navegador solo envía nodos.
+        self.resolution = resolution
         rows = db.get_topo_profiles(session_id, self.topo_sha256, None, cutter_version=cutter_version)
         self.profiles: Mapping[str, Mapping[str, Any]] = MappingProxyType(dict(rows))
         for row in rows.values():
@@ -142,6 +162,7 @@ class StoredTopoSource:
             return finish_profile_from_nodes(
                 np.array(row["distances"], dtype=float, copy=True),
                 np.array(row["elevations"], dtype=float, copy=True),
+                resolution=self.resolution,
             )
         except ProfileDensificationError:
             # Nodos con distancias absurdas (span no finito o gigante): la sección cuenta
@@ -167,17 +188,21 @@ def cut_both(
 
 
 def resolve_topo_source(
-    session_id: str, load_mesh: Callable[[], trimesh.Trimesh], cutter: Optional[Cutter] = None
+    session_id: str,
+    load_mesh: Callable[[], trimesh.Trimesh],
+    cutter: Optional[Cutter] = None,
+    resolution: Optional[float] = None,
 ) -> TopoSource:
     """Precedencia: malla del servidor > registro local.
 
     ``load_mesh`` es la ``_load_mesh_from_db`` del router (cerrada sobre la sesión y
     ``'topo'``). Solo el 400 «topo mesh not uploaded» con registro local activa
     :class:`StoredTopoSource`; cualquier otro error se propaga igual que hoy.
+    ``resolution`` (``process.resolution``) es el paso de densificación de ambas fuentes.
     """
     try:
-        return MeshTopoSource(load_mesh(), cutter)
+        return MeshTopoSource(load_mesh(), cutter, resolution)
     except HTTPException as exc:
         if exc.status_code == 400 and exc.detail == "topo mesh not uploaded" and db.get_topo_local(session_id):
-            return StoredTopoSource(session_id)
+            return StoredTopoSource(session_id, resolution=resolution)
         raise

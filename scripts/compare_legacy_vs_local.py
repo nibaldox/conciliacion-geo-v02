@@ -719,7 +719,23 @@ class Runner:
         for sid in (self.sid_a, self.sid_b):
             self.req("POST", "/sections/manual", sid, json=sections)
             self.req("PUT", "/settings", sid, json=settings)
+        self.save_hidden_process_settings(settings)
         self.tick("sesiones A/B: subida de mallas, secciones y ajustes", t0)
+
+    def save_hidden_process_settings(self, settings: Dict[str, Any]) -> None:
+        """``PUT /settings`` solo guarda ``resolution`` y los dos umbrales; el resto de ``process``
+        (``max_berm_width``, ``max_single_bench_width``) se guarda directo en la BD, igual que una
+        sesión que ya los trae. Sin esas claves en ``--settings`` no hace nada."""
+        from api.schemas import ProcessSettings
+
+        extra = {k: v for k, v in (settings.get("process") or {}).items() if k not in ProcessSettings.model_fields}
+        if not extra:
+            return
+        for sid in (self.sid_a, self.sid_b):
+            stored = self.db.get_settings(sid) or {}
+            stored.setdefault("process", {}).update(extra)
+            self.db.save_settings(sid, stored)
+        self.stats["process_settings_extra"] = extra
 
     def run_engine_sync(self) -> None:
         """Navegador simulado: registra la huella, corta las secciones y sube perfiles y grilla."""
@@ -987,6 +1003,23 @@ class Runner:
         finally:
             restore()
 
+    def dump_artifacts(self, pa: Dict[str, Any], pb: Dict[str, Any]) -> None:
+        """``--dump DIR``: results, extraction_cache y mapa de calor de ambas sesiones, en JSON estable."""
+        out = Path(self.args.dump)
+        out.mkdir(parents=True, exist_ok=True)
+
+        def write(name: str, payload: Any) -> None:
+            (out / name).write_text(json.dumps(payload, sort_keys=True, indent=1, default=str), encoding="utf-8")
+
+        sections = self.db.get_sections(self.sid_a)
+        for label, sid, heat in (("legacy", self.sid_a, pa), ("local", self.sid_b, pb)):
+            write(f"results_{label}.json", self.db.get_results(sid))
+            write(f"extraction_{label}.json", {
+                f"{s['name']}|{kind}": self.db.get_extraction(sid, s["name"], kind)
+                for s in sections for kind in ("design", "topo")
+            })
+            write(f"heatmap_{label}.json", heat)
+
     def run(self) -> int:
         t_all = time.perf_counter()
         self.selftest = self_test()
@@ -1006,6 +1039,8 @@ class Runner:
                 self.artifacts.append(self.profiles_api())
             self.plan_grid_report()
             self.exports(pa, pb)
+            if self.args.dump:
+                self.dump_artifacts(pa, pb)
         except Exception as exc:
             self.errors.append(f"{type(exc).__name__}: {exc}")
             print(traceback.format_exc(), file=sys.stderr)
@@ -1146,6 +1181,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--emitter", default=None, help="emit_engine.mjs (motor wasm real); ver .sandbox/local-topo/probes/F6/build_emitter.sh")
     p.add_argument("--settings", default=None, help="JSON de ajustes (por defecto los de la sesión real)")
     p.add_argument("--workdir", default=None, help="directorio de trabajo (BD temporal, cuerpos emitidos, exportes)")
+    p.add_argument("--dump", default=None, help="directorio donde volcar results, extraction_cache y mapa de calor de ambas sesiones (JSON)")
     p.add_argument("--keep", action="store_true", help="no borrar el directorio de trabajo")
     p.add_argument("--self-test", action="store_true", help="solo la autoprueba de los comparadores (sin datos reales)")
     p.add_argument("--max-sections", type=int, default=0, help="solo las primeras N secciones (depuración; el informe lo anota)")
