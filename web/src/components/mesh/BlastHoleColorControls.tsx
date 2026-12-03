@@ -9,6 +9,7 @@ import {
   COLOR_SCALE_NAMES,
   getAvailableBlastHoleCategories,
   getAvailableBlastHoleVariables,
+  getDefaultBlastHoleVariable,
   mapBlastHoleColors,
   type BlastHoleCategory,
   type BlastHoleColorLegend,
@@ -29,7 +30,7 @@ export interface BlastHoleColorControlsProps {
 
 type ColorState = Partial<BlastViewColorConfig>;
 
-const FIXED_RANGE_VARIABLES: readonly BlastHoleVariable[] = ['charge', 'powderFactor', 'powderFactorGeometry', 'powderFactorPrimary'];
+const FIXED_RANGE_VARIABLES: readonly BlastHoleVariable[] = ['charge', 'columnCharge', 'bottomCharge', 'powderFactor', 'powderFactorGeometry', 'powderFactorPrimary'];
 const ERROR_COLOR = 'var(--status-error, #b91c1c)';
 
 function isValidRange(min: number | null | undefined, max: number | null | undefined): min is number {
@@ -63,7 +64,7 @@ export function BlastHoleColorControls({
 
   const availableVariables = useMemo(() => getAvailableBlastHoleVariables(records), [records]);
   const availableCategories = useMemo(() => getAvailableBlastHoleCategories(records), [records]);
-  const defaultKind: 'variable' | 'category' = availableVariables.some((item) => item === 'charge' || item === 'powderFactor')
+  const defaultKind: 'variable' | 'category' = availableVariables.some((item) => item === 'charge' || item === 'columnCharge' || item === 'powderFactor')
     ? 'variable'
     : availableCategories.length > 0 ? 'category' : 'variable';
 
@@ -86,7 +87,8 @@ export function BlastHoleColorControls({
     else setLocal((previous) => ({ ...previous, ...partial }));
   };
 
-  const activeVariable = availableVariables.includes(variable) ? variable : availableVariables[0];
+  const defaultVariable = useMemo(() => getDefaultBlastHoleVariable(records), [records]);
+  const activeVariable = availableVariables.includes(variable) ? variable : defaultVariable;
   const activeCategory = availableCategories.includes(category) ? category : availableCategories[0] ?? 'grid';
   const missingLabel = t('blast.colors.missing', { defaultValue: 'Sin dato' });
   const manualInvalid = kind === 'variable' && rangeMode === 'manual' && !isValidRange(rangeMin, rangeMax);

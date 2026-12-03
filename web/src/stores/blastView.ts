@@ -94,7 +94,7 @@ function defaultColorConfig(): BlastViewColorConfig {
     variable: 'charge',
     category: 'grid',
     palette: 'Turbo',
-    rangeMode: 'data',
+    rangeMode: 'legacy',
   };
 }
 
@@ -104,7 +104,7 @@ function defaultPresentation(): PresentationFields {
     lastContextKey: null,
     filters: defaultFilters(),
     colorConfig: defaultColorConfig(),
-    colorTarget: 'both',
+    colorTarget: 'collars',
     showBlastHoles: false,
     confirmedSpatialContext: null,
     workspaceTab: 'explore',

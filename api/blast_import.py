@@ -7,6 +7,7 @@ from typing import Any
 import pandas as pd
 
 from core.column_mapping import CANONICAL_FIELDS, REQUIRED_FIELDS, auto_map
+from core.column_utils import KILOS_CANDIDATES
 
 
 def _decode(content: bytes) -> tuple[str, str]:
@@ -66,6 +67,38 @@ def mapping_errors(mapping: Any, headers: list[str], *, allow_missing_z: bool = 
     errors.extend(f"Falta mapear el campo requerido {key}." for key in required if not mapping.get(key))
     errors.extend(f"La columna fuente no existe: {value}" for value in targets if value not in headers)
     return errors
+
+
+_PARTIAL_CHARGE_LABELS = {"Carga_Fondo_kg": "Carga de fondo", "Carga_Columna_kg": "Carga de columna"}
+_TOTAL_CHARGE_LABEL = "Carga total (kg)"
+
+
+def charge_total_warning(column_map: dict[str, str | None] | None, columns: Any) -> dict[str, Any] | None:
+    if not column_map or column_map.get("Kilos_Cargados_real"):
+        return None
+    partial = {key: column_map[key] for key in _PARTIAL_CHARGE_LABELS if column_map.get(key)}
+    if not partial:
+        return None
+    consumed = {source for source in column_map.values() if source}
+    present = set(columns)
+    if any(candidate in present and candidate not in consumed for candidate in KILOS_CANDIDATES):
+        return None
+    labels = " y ".join(f"«{_PARTIAL_CHARGE_LABELS[key]}»" for key in partial)
+    return {
+        "warning_code": "CHARGE_TOTAL_UNMAPPED",
+        "message": (
+            f"Asignaste kilos a {labels} y no hay «{_TOTAL_CHARGE_LABEL}»: "
+            "el factor de carga y la energía no se calcularán. "
+            f"Si esa columna es la carga total del pozo, asígnala a «{_TOTAL_CHARGE_LABEL}»."
+        ),
+        "hole_id": None,
+        "source_row_index": None,
+        "context": {
+            "mapped_fields": list(partial),
+            "source_columns": list(partial.values()),
+            "missing_field": "Kilos_Cargados_real",
+        },
+    }
 
 
 def preview_payload(frame: pd.DataFrame, headers: list[str], sheets: list[str], sheet_name: str | None, encoding: str | None) -> dict[str, object]:

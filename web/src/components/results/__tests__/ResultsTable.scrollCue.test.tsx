@@ -28,6 +28,10 @@ const defaultResults: ComparisonResult[] = [
 let fakeResults: ComparisonResult[] = defaultResults;
 let fakeLoading = false;
 
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityCrossing: () => ({ data: null, isFetching: false, isError: false }),
+}));
+
 vi.mock('../../../api/hooks', () => ({
   useResults: () => ({ data: fakeLoading ? undefined : fakeResults, isLoading: fakeLoading, error: null }),
   useSections: () => ({ data: [], isLoading: false, error: null }),

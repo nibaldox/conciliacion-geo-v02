@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ChatMessage, ChatNotice } from '../../stores/aiChat';
 import { useAIChat } from '../../stores/aiChat';
@@ -16,10 +16,16 @@ import { MarkdownMessage } from './MarkdownMessage';
 import { TopoUploadZone } from './TopoUploadZone';
 import { EmbeddedWorkflowGuide } from './EmbeddedWorkflowGuide';
 import { ChatPet } from './ChatPet';
+import { usePetState } from './petState';
+import { useChatAutoScroll } from './useChatAutoScroll';
 import { CopilotHeader } from './CopilotHeader';
 import { ContextChip } from './ContextChip';
 import { ConfirmationCard, ToolCallCard, ToolActivityGroup } from './ToolCallCard';
-import { type ResizeDirection, useResizablePanel } from './useResizablePanel';
+import {
+  PANEL_ANCHOR_STYLE,
+  type ResizeDirection,
+  useResizablePanel,
+} from './useResizablePanel';
 
 const NOTICE_TONE: Record<ChatNotice['severity'], string> = {
   info: 'border-border text-text-secondary',
@@ -91,10 +97,20 @@ const MessageBubble = memo(function MessageBubble({ message, embedded = false }:
     return <ConfirmationCardLazy message={message} embedded={embedded} />;
   }
   if (message.kind === 'observation') {
+    if (!embedded) {
+      return (
+        <p
+          data-slot="ai-chat-observation"
+          className="whitespace-pre-wrap break-words text-xs text-text-muted"
+        >
+          {message.text}
+        </p>
+      );
+    }
     return (
       <div
         data-slot="ai-chat-observation"
-        className={embedded ? "min-w-0 border-b border-border py-3 text-xs text-text-secondary" : "rounded-lg border border-border bg-surface-muted px-3 py-2 text-xs text-text-secondary"}
+        className="min-w-0 border-b border-border py-3 text-xs text-text-secondary"
       >
         <p className="whitespace-pre-wrap break-words">{message.text}</p>
       </div>
@@ -105,28 +121,28 @@ const MessageBubble = memo(function MessageBubble({ message, embedded = false }:
     <div className="mb-2 text-xs font-semibold text-text-secondary">{isUser ? t('aiChat.messages.you') : t('aiChat.messages.agent')}</div>
     {message.kind === 'agent' ? <MarkdownMessage content={message.text} chips /> : <p className="whitespace-pre-wrap break-words text-sm font-medium">{message.text}</p>}
   </div>;
+  if (isUser) {
+    return (
+      <div
+        data-slot="ai-chat-message"
+        data-kind="user"
+        className="calm-appear border-t border-border/50 pt-3 first:border-t-0 first:pt-0"
+      >
+        <span className="sr-only">{t('aiChat.messages.you')}</span>
+        <p className="whitespace-pre-wrap break-words border-l-2 border-accent/60 pl-3 text-sm text-text-secondary">
+          {message.text}
+        </p>
+      </div>
+    );
+  }
   return (
     <div
       data-slot="ai-chat-message"
-      data-kind={message.kind}
-      className={`calm-appear flex ${isUser ? 'justify-end' : 'justify-start'}`}
+      data-kind="agent"
+      className="calm-appear text-text-primary"
     >
-      <div
-        className={`max-w-[85%] rounded-lg px-3 py-2 text-sm ${
-          isUser
-            ? 'bg-accent text-accent-fg'
-            : 'border border-border bg-surface text-text-primary'
-        }`}
-      >
-        <span className="sr-only">
-          {isUser ? t('aiChat.messages.you') : t('aiChat.messages.agent')}
-        </span>
-        {message.kind === 'agent' ? (
-          <MarkdownMessage content={message.text} />
-        ) : (
-          <p className="whitespace-pre-wrap break-words">{message.text}</p>
-        )}
-      </div>
+      <span className="sr-only">{t('aiChat.messages.agent')}</span>
+      <MarkdownMessage content={message.text} />
     </div>
   );
 }, (prev, next) => prev.message === next.message && prev.embedded === next.embedded);
@@ -180,48 +196,55 @@ function NoticeBanner({ notice }: { notice: ChatNotice }) {
   );
 }
 
+function ScrollContent({
+  embedded,
+  contentRef,
+  children,
+}: {
+  embedded: boolean;
+  contentRef: RefObject<HTMLDivElement | null>;
+  children: ReactNode;
+}) {
+  if (embedded) return <>{children}</>;
+  return (
+    <div ref={contentRef} className="flex shrink-0 flex-col gap-3">
+      {children}
+    </div>
+  );
+}
+
 interface ChatPanelProps {
   onClose?: () => void;
   presentation?: 'floating' | 'embedded';
   layout?: 'protagonist' | 'copilot';
-  /**
-   * Desktop-only extra gap subtracted from the stored rect height so the
-   * panel's bottom edge clears the floating launcher button (which stays
-   * fixed above it at z-[95]). Ignored on mobile (bottom sheet).
-   */
-  bottomOffsetPx?: number;
 }
 
 const RESIZE_HANDLES: ReadonlyArray<{
   direction: ResizeDirection;
-  labelKey: 'north' | 'south' | 'east' | 'west' | 'ne' | 'nw' | 'se' | 'sw';
+  labelKey: 'north' | 'west' | 'nw';
   orientation?: 'horizontal' | 'vertical';
   className: string;
 }> = [
   { direction: 'n', labelKey: 'north', orientation: 'horizontal', className: 'inset-x-3 top-0 h-1.5 cursor-n-resize' },
-  { direction: 's', labelKey: 'south', orientation: 'horizontal', className: 'inset-x-3 bottom-0 h-1.5 cursor-s-resize' },
-  { direction: 'e', labelKey: 'east', orientation: 'vertical', className: 'inset-y-3 right-0 w-1.5 cursor-e-resize' },
   { direction: 'w', labelKey: 'west', orientation: 'vertical', className: 'inset-y-3 left-0 w-1.5 cursor-w-resize' },
   { direction: 'nw', labelKey: 'nw', className: 'left-0 top-0 h-3 w-3 cursor-nw-resize' },
-  { direction: 'ne', labelKey: 'ne', className: 'right-0 top-0 h-3 w-3 cursor-ne-resize' },
-  { direction: 'sw', labelKey: 'sw', className: 'bottom-0 left-0 h-3 w-3 cursor-sw-resize' },
-  { direction: 'se', labelKey: 'se', className: 'bottom-0 right-0 h-3 w-3 cursor-se-resize' },
 ];
 
 /**
  * The chat panel: history, notices, confirmation cards, mesh upload and
  * the message input. Agent output is rendered as Markdown inside a
  * sandboxed renderer (no raw HTML ever reaches the DOM). On desktop the
- * panel is resizable from its edges/corners; on mobile it stays a
- * full-width bottom sheet. Escape closes the panel and focus is
- * restored to the previously focused element.
+ * floating panel sits above the launcher and is resizable from its north
+ * and west edges; on mobile it stays a full-width bottom sheet. Escape
+ * closes the panel and focus is restored to the previously focused element.
  */
-export function ChatPanel({ onClose, bottomOffsetPx = 0, presentation = 'floating', layout = 'copilot' }: ChatPanelProps) {
+export function ChatPanel({ onClose, presentation = 'floating', layout = 'copilot' }: ChatPanelProps) {
   const embedded = presentation === 'embedded';
   const protagonist = embedded && layout === 'protagonist';
   const { t } = useTranslation();
   const resizable = useResizablePanel();
   const messages = useAIChat((s) => s.messages);
+  const petState = usePetState({ unread: false });
   const streaming = useAIChat((s) => s.streaming);
   const sendInFlight = useAIChat((s) => s.sendInFlight);
   const clearing = useAIChat((s) => s.clearing);
@@ -239,6 +262,8 @@ export function ChatPanel({ onClose, bottomOffsetPx = 0, presentation = 'floatin
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const legacyInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const handledAcceptanceRef = useRef<string | null>(null);
@@ -247,6 +272,11 @@ export function ChatPanel({ onClose, bottomOffsetPx = 0, presentation = 'floatin
   const [attachmentsOpen, setAttachmentsOpen] = useState(false);
   const [isComposing, setIsComposing] = useState(false);
   const isTouchDevice = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true;
+  const { unseen, handleScroll, jumpToLatest } = useChatAutoScroll({
+    scrollRef,
+    contentRef,
+    messages,
+  });
 
   const resizeInput = () => {
     const textarea = inputRef.current;
@@ -304,7 +334,7 @@ export function ChatPanel({ onClose, bottomOffsetPx = 0, presentation = 'floatin
 
   useEffect(() => {
     const list = listRef.current;
-    if (list && (!embedded || followRef.current)) list.scrollTop = list.scrollHeight;
+    if (embedded && list && followRef.current) list.scrollTop = list.scrollHeight;
   }, [messages, notice, embedded]);
 
   const chatEnabled = providerState?.chat_enabled ?? false;
@@ -368,17 +398,15 @@ export function ChatPanel({ onClose, bottomOffsetPx = 0, presentation = 'floatin
 
   const providerLabel = providerState?.chat_backend_label?.trim() || (isLmStudioLocal ? t('aiChat.header.local_badge') : provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : '');
 
-  const bottomGap = Math.max(0, Math.round(bottomOffsetPx));
   const panelStyle: CSSProperties = {
     paddingBottom: 'env(safe-area-inset-bottom)',
     ...(resizable.isDesktop
       ? {
+          ...PANEL_ANCHOR_STYLE,
           position: 'fixed',
-          left: resizable.rect.left,
-          top: resizable.rect.top,
-          width: resizable.rect.width,
-          height: resizable.rect.height - bottomGap,
-          maxHeight: resizable.rect.height - bottomGap,
+          width: resizable.size.width,
+          height: resizable.size.height,
+          maxHeight: resizable.size.height,
         }
       : {}),
   };
@@ -410,9 +438,10 @@ export function ChatPanel({ onClose, bottomOffsetPx = 0, presentation = 'floatin
           confirmingClear={confirmingClear}
         />}
         {!embedded && <div className="flex items-center justify-between gap-2">
-          <h2 className="shrink-0 whitespace-nowrap text-sm font-semibold">
-            {t('aiChat.title')}
-          </h2>
+          <div className="flex shrink-0 items-center gap-2">
+            <ChatPet size="inline" state={petState} trackPointer={false} />
+            <h2 className="shrink-0 whitespace-nowrap text-sm font-semibold">{t('aiChat.title')}</h2>
+          </div>
           <button
             type="button"
             data-testid="ai-chat-close"
@@ -476,9 +505,17 @@ export function ChatPanel({ onClose, bottomOffsetPx = 0, presentation = 'floatin
         </div>}
       </header>
 
-      <div data-testid={embedded ? "ai-chat-column" : undefined} ref={listRef} onScroll={(event) => { const el = event.currentTarget; followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48; }} className={`flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-2 ${embedded ? 'mx-auto w-full max-w-3xl' : ''}`}>
+      <div
+        data-testid={embedded ? "ai-chat-column" : "ai-chat-scroll"}
+        ref={embedded ? listRef : scrollRef}
+        onScroll={embedded
+          ? (event) => { const el = event.currentTarget; followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48; }
+          : handleScroll}
+        className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-3 py-2 ${embedded ? 'mx-auto w-full max-w-3xl gap-2' : ''}`}
+      >
+        <ScrollContent embedded={embedded} contentRef={contentRef}>
         {embedded && messages.length === 0 && <div data-testid="ai-chat-welcome" className="mx-auto w-full max-w-3xl py-6 text-text-secondary">
-          {protagonist ? <div className="text-center"><div className="mx-auto w-20 [&_.ai-pet__svg]:h-20 [&_.ai-pet__svg]:w-20"><ChatPet /></div><h2 className="mt-4 text-2xl text-text-primary">{t('aiChat.welcome.title')}</h2><p className="mt-2 text-sm">{t('aiChat.welcome.subtitle')}</p></div> : <p className="text-xs font-semibold">{t('aiChat.welcome.compact')}</p>}
+          {protagonist ? <div className="text-center"><div className="mx-auto w-20 [&_.ai-pet__svg]:h-20 [&_.ai-pet__svg]:w-20"><ChatPet state={petState} /></div><h2 className="mt-4 text-2xl text-text-primary">{t('aiChat.welcome.title')}</h2><p className="mt-2 text-sm">{t('aiChat.welcome.subtitle')}</p></div> : <p className="text-xs font-semibold">{t('aiChat.welcome.compact')}</p>}
         </div>}
         {embedded && <div className="mx-auto w-full max-w-3xl"><EmbeddedWorkflowGuide fillDraft={fillDraft} canDraft={false} /></div>}
         {notice && <NoticeBanner notice={notice} />}
@@ -631,7 +668,7 @@ export function ChatPanel({ onClose, bottomOffsetPx = 0, presentation = 'floatin
           data-testid="ai-chat-messages"
           role="log"
           aria-live="polite"
-          className={embedded ? "mx-auto flex w-full max-w-3xl min-w-0 flex-col" : "flex flex-col gap-2"}
+          className={embedded ? "mx-auto flex w-full max-w-3xl min-w-0 flex-col" : "flex flex-col gap-3"}
         >
           {embedded ? (() => {
             const groups: Array<ChatMessage | Extract<ChatMessage, { kind: 'tool' }>[]> = [];
@@ -649,9 +686,20 @@ export function ChatPanel({ onClose, bottomOffsetPx = 0, presentation = 'floatin
             data-testid="ai-chat-streaming-indicator"
             className="flex items-center gap-2 text-xs text-text-muted"
           >
-            <Spinner size="sm" />
+            {embedded ? <Spinner size="sm" /> : <ChatPet size="inline" state={petState} trackPointer={false} />}
             {t('aiChat.messages.streaming')}
           </div>
+        )}
+        </ScrollContent>
+        {unseen && (
+          <button
+            type="button"
+            data-testid="ai-chat-scroll-latest"
+            onClick={jumpToLatest}
+            className="sticky bottom-2 z-10 mt-2 self-center rounded-full border border-border bg-surface-raised px-3 py-1 text-xs font-medium text-text-primary shadow-lg hover:bg-surface-muted"
+          >
+            {t('aiChat.messages.scroll_latest')}
+          </button>
         )}
       </div>
 

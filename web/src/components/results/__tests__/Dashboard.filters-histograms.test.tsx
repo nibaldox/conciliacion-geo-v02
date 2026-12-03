@@ -22,6 +22,12 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityCrossing: () => ({ data: null, isFetching: false, isError: false }),
+  useInstabilityFiles: () => ({ data: null, isFetching: false, isError: false }),
+  useInstabilityOverlay: () => ({ data: null, isFetching: false, isError: false }),
+}));
+
 vi.mock('../../../api/hooks', () => ({
   useResults: () => ({ data: mocks.rows }),
   useSections: () => ({ data: mocks.sections }),

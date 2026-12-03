@@ -38,6 +38,12 @@ class StateKey:
     REF_LINE_TRACES: Final[str] = "ref_line_traces"
     STEP: Final[str] = "step"
 
+    # Slope instabilities (DXF polygons and their bench-level crossing cache)
+    INSTABILITY_FILES: Final[str] = "instability_files"
+    INSTABILITY_CROSSING: Final[str] = "instability_crossing"
+    INSTABILITY_CROSSING_TOKEN: Final[str] = "instability_crossing_token"
+    SHOW_INSTABILITIES: Final[str] = "show_instabilities"
+
     # Tabla Detallada filter widgets (Sprint 0 B1)
     TABLE_FILTER_SECTOR: Final[str] = "table_filter_sector"
     TABLE_FILTER_LEVEL: Final[str] = "table_filter_level"

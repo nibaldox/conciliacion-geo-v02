@@ -60,6 +60,10 @@ vi.mock('../../../api/hooks', () => ({
   useSections: () => ({ data: fakeSections, isLoading: false, error: null }),
 }));
 
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityCrossing: () => ({ data: null, isFetching: false, isError: false }),
+}));
+
 beforeEach(() => {
   fakeResults = defaultResults;
   fakeSections = defaultSections;

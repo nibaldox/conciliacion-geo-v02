@@ -25,6 +25,7 @@ import { useWorkflowStatus, type WorkflowStatus } from '../../hooks/useWorkflowS
 import { useSidebarResize } from './useSidebarResize';
 import { TolerancesForm, mergeTolerance } from './TolerancesForm';
 import { LanguageToggle } from './LanguageToggle';
+import { InstabilityUploader } from '../instability/InstabilityUploader';
 import { RecentSessionsList } from '../session/RecentSessionsList';
 
 type SectionTab = 'curves' | 'file';
@@ -511,6 +512,18 @@ export function LeftSidebar() {
             </div>
           );
         })}
+
+        <details
+          className="rounded-md border border-border bg-surface-raised px-2 py-1"
+          data-slot="instability-panel"
+        >
+          <summary className="cursor-pointer text-xs font-medium text-text-secondary">
+            {t('instability.title')}
+          </summary>
+          <div className="mt-2">
+            <InstabilityUploader />
+          </div>
+        </details>
         {showAgentRail && <section className="mt-3 border-t border-border pt-3">
           <h3 className="ui-section-title">{t('workspace.analysis')}</h3>
           <div className="mt-2 flex flex-col">

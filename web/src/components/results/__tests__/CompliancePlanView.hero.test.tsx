@@ -11,6 +11,11 @@ vi.mock('../../../api/hooks', () => { const vertices = { x: [0, 100], y: [0, 100
   useSections: () => ({ data: [{ id: '1', name: 'A', origin: [20, 20], azimuth: 0 }, { id: '2', name: 'B', origin: [60, 20], azimuth: 0 }, { id: '3', name: 'C', origin: [20, 60], azimuth: 0 }, { id: '4', name: 'D', origin: [60, 60], azimuth: 0 }] }),
   useSectionProfiles: (ids: string[]) => ids.map(() => ({ data: { topo: { distances: [0, 50], elevations: [1, 2] } } })),
 }); });
+// B11: the plan view reads two instability queries; these fixtures stay empty.
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityFiles: () => ({ data: null, isFetching: false, isError: false }),
+  useInstabilityOverlay: () => ({ data: null, isFetching: false, isError: false }),
+}));
 const results = [{ section: 'A', height_status: 'CUMPLE', section_score: 50 }] as ComparisonResult[];
 const statuses = new Map([['A', 'CUMPLE' as const]]);
 describe('hero plan', () => {

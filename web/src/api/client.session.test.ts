@@ -14,8 +14,9 @@ describe('session persistence', () => {
     const adapter: AxiosAdapter = async (config) => ({ data: {}, status: 200, statusText: 'OK', headers: { 'x-session-id': 'server' }, config });
     client.defaults.adapter = adapter;
     setSessionId('chosen');
-    await client.get('/test');
+    await expect(client.get('/test')).rejects.toThrow('SESSION_ID_MISMATCH');
     expect(getSessionId()).toBe('chosen');
+    expect(localStorage.getItem('conciliacion.sessionId')).toBe('chosen');
     setSessionId(null);
     await client.get('/test');
     expect(getSessionId()).toBe('server');

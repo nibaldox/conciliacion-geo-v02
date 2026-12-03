@@ -305,7 +305,7 @@ function WorkspaceRouter({ aiFirst }: { aiFirst: boolean }) {
       );
     case 'blast':
       return (
-        <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex h-full min-h-0 flex-col">
           <LazyBlastWorkspace />
         </div>
       );

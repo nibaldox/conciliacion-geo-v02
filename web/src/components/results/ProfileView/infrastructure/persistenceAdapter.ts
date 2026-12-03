@@ -26,6 +26,7 @@ const FILTER_PARAM_KEYS = {
   showHorizontalDeviation: 'f.hd',
   showBlastHoles: 'f.bh',
   showProposalLayer: 'f.pl',
+  showInstabilities: 'f.inst',
   blastTolerance: 'f.bt',
 } as const satisfies Record<keyof Omit<FilterState, 'statusFilter'>, string>;
 
@@ -125,8 +126,16 @@ export function readFiltersFromStorage(): FilterState | null {
     const raw = window.localStorage.getItem(FILTER_LS_KEY);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed === 'object' && parsed !== null) {
-      return { ...DEFAULT_FILTER_STATE, ...(parsed as Partial<FilterState>) };
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      // Legacy snapshots (pre-B12) have no `showInstabilities` key. A
+      // missing or non-boolean value means "hidden": never coerce a
+      // stored truthy string into an enabled overlay.
+      const stored = parsed as Partial<FilterState> & Record<string, unknown>;
+      return {
+        ...DEFAULT_FILTER_STATE,
+        ...(stored as Partial<FilterState>),
+        showInstabilities: stored.showInstabilities === true,
+      };
     }
     return null;
   } catch {

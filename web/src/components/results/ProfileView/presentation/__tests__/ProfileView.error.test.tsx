@@ -23,6 +23,7 @@ vi.mock('../../../../../api/hooks', async () => ({
 vi.mock('../../application', async () => ({
   ...(await vi.importActual<typeof import('../../application')>('../../application')),
   useProfileViewModel: () => ({ viewModel: null, isLoading: false, error: currentError, refetch }),
+  useProfileInstabilities: () => ({ available: false, active: false, crossings: [], unsampledInstabilityIds: [] }),
 }));
 
 let currentError: Error | null = null;

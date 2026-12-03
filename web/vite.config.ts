@@ -28,6 +28,7 @@ export const workboxOptions: NonNullable<VitePWAOptions['workbox']> = {
   globIgnores: ['**/vendor-plotly*.*', '**/Cesium/**', '**/*.wasm'],
   additionalManifestEntries: [],
   cleanupOutdatedCaches: true,
+  importScripts: ['sw-api-cache-cleanup.js'],
   navigateFallbackDenylist: [/assets\/.*-plotly/, /\/api\//],
   runtimeCaching: [
     {

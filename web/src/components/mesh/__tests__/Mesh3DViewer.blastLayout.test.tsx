@@ -51,6 +51,11 @@ vi.mock('../../../api/hooks', () => ({
   useHorizontalDeviationMesh: () => ({ data: undefined, isFetching: false, isError: false, refetch: vi.fn() }),
 }));
 
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityFiles: () => ({ data: null, isFetching: false, isError: false }),
+  useInstabilityOverlay: () => ({ data: null, isFetching: false, isError: false }),
+}));
+
 vi.mock('../useBlastHoles3D', () => ({
   useBlastHoles3D: (...args: unknown[]) => {
     holesHookCalls.push(args);
@@ -346,6 +351,6 @@ describe('Mesh3DViewer · modo blast', () => {
     const colors = JSON.parse(screen.getByTestId('blast-layer').getAttribute('data-colors') ?? '[]');
     expect(colors).toHaveLength(2);
     expect(colors[0]).not.toBeNull();
-    expect(useBlastView.getState().colorTarget).toBe('both');
+    expect(useBlastView.getState().colorTarget).toBe('collars');
   });
 });

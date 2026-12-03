@@ -32,7 +32,7 @@ from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Request
 import api.database as db
 import api.dxf_uploads as dxf_uploads
 from api.schemas import DxfImportConfirmation
-from api._async_db import run_db
+from api._async_db import run_db, upload_parse_slot
 from api.byte_cache import mesh_cache
 from api.detection_options import (
     cutter_resolution,
@@ -400,7 +400,7 @@ def _point_at_distance(section: SectionLine, distance: float, elevation: float) 
 def _horizontal_drape_index(topo_mesh):
     from scipy.spatial import cKDTree
 
-    triangles = topo_mesh.vertices[topo_mesh.faces, :2]
+    triangles = np.asarray(topo_mesh.vertices)[np.asarray(topo_mesh.faces), :2]
     centers = (triangles.min(axis=1) + triangles.max(axis=1)) / 2
     radius = np.linalg.norm((triangles.max(axis=1) - triangles.min(axis=1)) / 2, axis=1)
     buckets = np.floor(np.log2(np.maximum(radius, 1e-12))).astype(np.int64)
@@ -462,14 +462,15 @@ def _drape_horizontal_cell(topo_mesh, corners, spatial_index=None):
     for tree, indices, radius in trees:
         for candidates, local in zip(candidates_by_point, tree.query_ball_point(grid[:, :2], radius + 1e-8)):
             candidates.extend(indices[local])
-    for index, candidates in enumerate(candidates_by_point):
-        if not candidates:
-            continue
-        triangles = topo_mesh.vertices[topo_mesh.faces[candidates]]
+    counts = np.fromiter((len(candidates) for candidates in candidates_by_point), dtype=np.intp)
+    if counts.sum():
+        point_indices = np.repeat(np.arange(len(grid)), counts)
+        candidate_indices = np.concatenate([c for c in candidates_by_point if len(c)])
+        triangles = np.asarray(topo_mesh.vertices)[np.asarray(topo_mesh.faces)[candidate_indices]]
         a = triangles[:, 0, :2]
         ab = triangles[:, 1, :2] - a
         ac = triangles[:, 2, :2] - a
-        ap = grid[index, :2] - a
+        ap = grid[point_indices, :2] - a
         denominator = ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
         nondegenerate = np.abs(denominator) > 1e-12
         safe = np.where(nondegenerate, denominator, 1.0)
@@ -478,7 +479,11 @@ def _drape_horizontal_cell(topo_mesh, corners, spatial_index=None):
         inside = nondegenerate & (u >= -1e-9) & (v >= -1e-9) & (u + v <= 1 + 1e-9)
         if np.any(inside):
             z = triangles[:, 0, 2] + u * (triangles[:, 1, 2] - triangles[:, 0, 2]) + v * (triangles[:, 2, 2] - triangles[:, 0, 2])
-            heights[index] = np.max(z[inside])
+            maxima = np.full(len(grid), -np.inf)
+            np.maximum.at(maxima, point_indices[inside], z[inside])
+            hit = np.zeros(len(grid), dtype=bool)
+            hit[point_indices[inside]] = True
+            heights[hit] = maxima[hit]
     covered = np.isfinite(heights)
     grid[covered, 2] = heights[covered] + HORIZONTAL_DEVIATION.drape_lift_m
     return grid.tolist(), faces, int(np.count_nonzero(~covered))
@@ -1310,7 +1315,8 @@ async def upload_mesh(
         if size == 0:
             raise HTTPException(400, "Empty file")
 
-        mesh = await asyncio.to_thread(load_mesh, tmp)
+        async with upload_parse_slot():
+            mesh = await asyncio.to_thread(load_mesh, tmp)
 
         raw_bounds = get_mesh_bounds(mesh)
         clean_bounds = {
@@ -1323,7 +1329,7 @@ async def upload_mesh(
         }
         n_vertices = len(mesh.vertices)
         n_faces = len(mesh.faces)
-        del mesh
+        mesh._cache.clear()
 
         session_id = await run_db(db.get_or_create_session, get_session_id(request))
         mesh_id = await run_db(
@@ -1337,6 +1343,11 @@ async def upload_mesh(
             bounds=clean_bounds,
             replace_local_topo=True,
         )
+        try:
+            await run_db(db.save_mesh_arrays, mesh_id, mesh)
+        except Exception:
+            logger.warning("Unable to persist mesh arrays", exc_info=True)
+        del mesh
     except HTTPException:
         raise
     except db.ProcessRunningError:
@@ -1414,6 +1425,7 @@ async def confirm_dxf(request: Request, body: DxfImportConfirmation):
         )
         raw_bounds = get_mesh_bounds(mesh)
         clean_bounds = {key: raw_bounds[key] for key in ("xmin", "xmax", "ymin", "ymax", "zmin", "zmax")}
+        mesh._cache.clear()
         other_type = "topo" if pending["type"] == "design" else "design"
         # ``get_mesh`` ignores a local registration: its bounds live in ``topo_local``.
         other_mesh = next(
@@ -1445,6 +1457,10 @@ async def confirm_dxf(request: Request, body: DxfImportConfirmation):
             import_report=report,
             replace_local_topo=True,
         )
+        try:
+            await run_db(db.save_mesh_arrays, mesh_id, mesh)
+        except Exception:
+            logger.warning("Unable to persist mesh arrays", exc_info=True)
         consumed = dxf_uploads.take(body.upload_id, session_id)
         if consumed:
             os.unlink(consumed["path"])

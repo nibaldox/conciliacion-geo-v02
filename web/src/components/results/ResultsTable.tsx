@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   useReactTable,
   getCoreRowModel,
@@ -10,6 +10,7 @@ import {
 } from '@tanstack/react-table';
 import { useTranslation } from 'react-i18next';
 import { useResults, useSections } from '../../api/hooks';
+import { useInstabilityCrossing } from '../../api/instabilities';
 import { useBenchFocus } from '../../stores/benchFocus';
 import { useSession } from '../../stores/session';
 import {
@@ -28,6 +29,7 @@ import {
   STATUS_FG_VAR,
 } from './ProfileView/domain/status';
 import { filterResults, type ResultFilterState } from './resultFilters.utils';
+import { joinInstabilityRows, type InstabilityRowAdvisory } from './instabilityRows';
 import { ProposalTable } from './ProposalTable';
 
 interface ResultsTableProps {
@@ -36,7 +38,7 @@ interface ResultsTableProps {
   ResultFiltersComponent?: React.ComponentType<{ results: ComparisonResult[]; filters: ResultFilterState; onChange: (filters: ResultFilterState) => void }>;
 }
 
-const ID_COLUMNS = new Set(['section', 'sector', 'level', 'bench_num', 'type', 'status', 'action']);
+const ID_COLUMNS = new Set(['section', 'sector', 'level', 'bench_num', 'type', 'status', 'action', 'instability_ids']);
 // Tolerancia en px para decidir el final del desplazamiento (zoom fraccional).
 const SCROLL_CUE_TOLERANCE_PX = 2;
 
@@ -63,6 +65,41 @@ function MatchBadge({ type, t }: { type: MatchType; t: (k: string) => string }) 
   return (
     <span className={`inline-block rounded-full px-2 py-0.5 text-xs font-medium ${cls}`}>
       {t(key)}
+    </span>
+  );
+}
+
+/**
+ * Visible "Sí"/"No"/"—" with a full accessible label. Absence of an advisory
+ * value is rendered as "—", never as "No".
+ */
+function BooleanAdvisoryCell({
+  value,
+  yes,
+  no,
+  yesLabel,
+  noLabel,
+  unavailableLabel,
+}: {
+  value: boolean | null;
+  yes: string;
+  no: string;
+  yesLabel: string;
+  noLabel: string;
+  unavailableLabel: string;
+}) {
+  if (value === null) {
+    return (
+      <span className="text-text-muted">
+        <span aria-hidden="true">—</span>
+        <span className="sr-only">{unavailableLabel}</span>
+      </span>
+    );
+  }
+  return (
+    <span>
+      <span aria-hidden="true">{value ? yes : no}</span>
+      <span className="sr-only">{value ? yesLabel : noLabel}</span>
     </span>
   );
 }
@@ -112,17 +149,20 @@ function compareByOrder(a: ComparisonResult, b: ComparisonResult, mode: OrderMod
 
 export function ResultsTable({ filters: filtersProp }: ResultsTableProps = {}) {
   const filtersFromSession = useSession((s) => s.filters);
+  const demoMode = useSession((s) => s.demoMode);
   const setSelectedSection = useSession((s) => s.setSelectedSection);
   const setProfilesMode = useSession((s) => s.setProfilesMode);
   const setActiveWorkspaceView = useSession((s) => s.setActiveWorkspaceView);
   const filters = filtersProp ?? filtersFromSession;
   const { data: results, isLoading, error } = useResults();
+  const crossing = useInstabilityCrossing();
   const { data: sections } = useSections();
   const { t, i18n } = useTranslation();
   const isEnglish = i18n.resolvedLanguage?.toLowerCase().startsWith('en') ?? false;
 
   const [sorting, setSorting] = useState<SortingState>([]);
   const [orderMode, setOrderMode] = useState<OrderMode>('section');
+  const [onlyAffected, setOnlyAffected] = useState(false);
 
   const sectionIdByName = useMemo(() => {
     const map = new Map<string, string | null>();
@@ -146,6 +186,55 @@ export function ResultsTable({ filters: filtersProp }: ResultsTableProps = {}) {
     () => [...filteredData].sort((a, b) => compareByOrder(a, b, orderMode)),
     [filteredData, orderMode],
   );
+
+  // Never reuse a cached CURRENT snapshot while it is being refreshed or the
+  // query is in error: the advisory columns must be "—" until the payload is
+  // both CURRENT and fresh.
+  const currentCrossing =
+    !demoMode &&
+    !crossing.isFetching &&
+    !crossing.isError &&
+    crossing.data?.storage_state === 'CURRENT'
+      ? crossing.data
+      : null;
+  const canFilterAffected = (currentCrossing?.bench_flags.length ?? 0) > 0;
+
+  const instabilityView = useMemo(
+    () => joinInstabilityRows(orderedData, currentCrossing),
+    [orderedData, currentCrossing],
+  );
+  const advisoryByRow = useMemo(() => {
+    const byRow = new WeakMap<ComparisonResult, InstabilityRowAdvisory>();
+    for (const entry of instabilityView) byRow.set(entry.row, entry.advisory);
+    return byRow;
+  }, [instabilityView]);
+
+  // The toggle is table-local and is bypassed immediately (not only in the
+  // effect) when the snapshot stops being usable, so the table can never show
+  // an empty "all affected" view caused by unavailable data.
+  const onlyAffectedActive = onlyAffected && canFilterAffected;
+  const visibleView = useMemo(
+    () =>
+      onlyAffectedActive
+        ? instabilityView.filter((entry) => entry.advisory.affected === true)
+        : instabilityView,
+    [instabilityView, onlyAffectedActive],
+  );
+  const tableData = useMemo(() => visibleView.map((entry) => entry.row), [visibleView]);
+
+  useEffect(() => {
+    if (onlyAffected && !canFilterAffected) setOnlyAffected(false);
+  }, [onlyAffected, canFilterAffected]);
+
+  const showAdvisoryNotice =
+    !demoMode &&
+    !crossing.isFetching &&
+    (crossing.isError || crossing.data != null) &&
+    currentCrossing === null;
+  const advisoryStatusText =
+    crossing.data?.storage_state === 'STALE'
+      ? t('instability.statusStale')
+      : t('instability.statusUnavailable');
 
   const idColumns = useMemo<ColumnDef<ComparisonResult, unknown>[]>(() => {
     const sectionCol: ColumnDef<ComparisonResult, unknown> = {
@@ -385,12 +474,83 @@ export function ResultsTable({ filters: filtersProp }: ResultsTableProps = {}) {
           <span>{formatMeters(getValue<number | null>())}</span>
         ),
       },
+      // Advisory instability columns. They are view-only: scores, filters and
+      // exports keep using the official comparison rows untouched.
+      {
+        id: 'instability_status',
+        header: t('instability.affected'),
+        size: 90,
+        enableSorting: false,
+        accessorFn: (row) => advisoryByRow.get(row) ?? null,
+        cell: ({ getValue }) => {
+          const advisory = getValue<InstabilityRowAdvisory | null>();
+          return (
+            <BooleanAdvisoryCell
+              value={advisory?.affected ?? null}
+              yes={t('common.yes')}
+              no={t('common.no')}
+              yesLabel={t('instability.affected')}
+              noLabel={t('instability.notAffected')}
+              unavailableLabel={t('instability.notEvaluable')}
+            />
+          );
+        },
+      },
+      {
+        id: 'instability_ids',
+        header: 'IDs',
+        size: 140,
+        enableSorting: false,
+        accessorFn: (row) => advisoryByRow.get(row) ?? null,
+        cell: ({ getValue }) => {
+          const ids = getValue<InstabilityRowAdvisory | null>()?.instability_ids ?? [];
+          if (ids.length === 0) {
+            return <span className="text-text-muted">—</span>;
+          }
+          return (
+            <span className="inline-block max-w-56 truncate align-bottom" title={ids.join(', ')}>
+              {ids.join(', ')}
+            </span>
+          );
+        },
+      },
+      {
+        id: 'instability_overlap',
+        header: t('instability.overlap'),
+        size: 100,
+        enableSorting: false,
+        accessorFn: (row) => advisoryByRow.get(row) ?? null,
+        cell: ({ getValue }) => {
+          const advisory = getValue<InstabilityRowAdvisory | null>();
+          return <span>{formatMeters(advisory?.overlap_m ?? null)}</span>;
+        },
+      },
+      {
+        id: 'instability_declared',
+        header: t('instability.declaredLevelMatch'),
+        size: 110,
+        enableSorting: false,
+        accessorFn: (row) => advisoryByRow.get(row) ?? null,
+        cell: ({ getValue }) => {
+          const advisory = getValue<InstabilityRowAdvisory | null>();
+          return (
+            <BooleanAdvisoryCell
+              value={advisory?.declared_level_matches ?? null}
+              yes={t('common.yes')}
+              no={t('common.no')}
+              yesLabel={t('instability.declaredLevelMatch')}
+              noLabel={`${t('instability.declaredLevelMatch')}: ${t('common.no')}`}
+              unavailableLabel={t('instability.notEvaluable')}
+            />
+          );
+        },
+      },
     ],
-    [t, i18n.language, isEnglish, idColumns, sectionIdByName, setSelectedSection, setProfilesMode, setActiveWorkspaceView],
+    [t, i18n.language, isEnglish, idColumns, sectionIdByName, setSelectedSection, setProfilesMode, setActiveWorkspaceView, advisoryByRow],
   );
 
   const table = useReactTable({
-    data: orderedData,
+    data: tableData,
     columns,
     state: { sorting },
     onSortingChange: setSorting,
@@ -466,7 +626,7 @@ export function ResultsTable({ filters: filtersProp }: ResultsTableProps = {}) {
           <ProposalTable rows={orderedData} showSection />
         </div>
       </details>
-      <div className="flex items-center gap-2 text-xs">
+      <div className="flex flex-wrap items-center gap-3 text-xs">
         <label htmlFor="results-order" className="text-text-muted">
           {t('table.order_label', { defaultValue: 'Orden' })}
         </label>
@@ -480,7 +640,35 @@ export function ResultsTable({ filters: filtersProp }: ResultsTableProps = {}) {
           <option value="level">{t('table.order_by_level', { defaultValue: 'Por Nivel' })}</option>
           <option value="severity">{t('table.order_by_severity', { defaultValue: 'Por gravedad' })}</option>
         </select>
+        <label
+          htmlFor="results-only-affected"
+          className={`flex items-center gap-1.5 ${canFilterAffected ? 'cursor-pointer text-text-secondary' : 'cursor-not-allowed text-text-muted opacity-60'}`}
+          aria-describedby={showAdvisoryNotice ? 'results-instability-notice' : undefined}
+        >
+          <input
+            id="results-only-affected"
+            type="checkbox"
+            checked={onlyAffectedActive}
+            disabled={!canFilterAffected}
+            onChange={(event) => {
+              const checked = event.target.checked;
+              setOnlyAffected(checked);
+              if (checked) table.setPageIndex(0);
+            }}
+            className="h-3.5 w-3.5 accent-[var(--color-mine-blue)]"
+          />
+          {t('instability.onlyAffected')}
+        </label>
       </div>
+      {showAdvisoryNotice && (
+        <p
+          id="results-instability-notice"
+          role="status"
+          className="rounded-md border border-border bg-surface-sunken px-3 py-2 text-xs text-text-muted"
+        >
+          {t('instability.informationalNotice')} <span className="font-medium">{advisoryStatusText}</span>
+        </p>
+      )}
       <div className="relative">
         <div ref={scrollRef} className="overflow-x-auto">
           <table className="w-full text-sm">
@@ -519,6 +707,16 @@ export function ResultsTable({ filters: filtersProp }: ResultsTableProps = {}) {
                   ))}
                 </tr>
               ))}
+              {visibleView.length === 0 && (
+                <tr>
+                  <td
+                    colSpan={table.getVisibleLeafColumns().length}
+                    className="px-3 py-6 text-center text-sm text-text-muted"
+                  >
+                    {t('instability.noResults')}
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -541,7 +739,7 @@ export function ResultsTable({ filters: filtersProp }: ResultsTableProps = {}) {
             })}
           </span>
           <span aria-hidden="true">·</span>
-          <span>{t('table.n_results', { count: filteredData.length })}</span>
+          <span>{t('table.n_results', { count: tableData.length })}</span>
         </div>
         <div className="flex items-center gap-1">
           <button

@@ -213,7 +213,9 @@ python cli.py --design diseno.stl --topo topo.stl --auto --start "1000,2000" --e
 streamlit run app.py
 ```
 
-Streamlit es la interfaz legacy que el mantenedor usa diariamente. `app.py` y `ui/` están protegidos. La excepción documentada es `ui/modulo_tronadura/`, que debe seguir siendo una capa de presentación sin lógica de dominio. Las reglas de colaboración están en [AGENTS.md](AGENTS.md).
+Streamlit es la interfaz legacy que el mantenedor usa diariamente. `app.py` y `ui/` están protegidos. Las excepciones documentadas abarcan `ui/modulo_tronadura/` y archivos concretos de la feature DXF de inestabilidades; siguen siendo capas de presentación sin lógica de dominio. Las reglas de colaboración están en [AGENTS.md](AGENTS.md).
+
+**Inestabilidades DXF en Streamlit:** el Paso 1 permite cargar archivos opcionales por banco, visualizar sus huellas y consultar cruces informativos en perfiles, tabla y dashboard. No cambia el cumplimiento ni los informes oficiales; la integración web/API/IA pertenece a una fase posterior. La validación visual con datos reales sigue en curso. Consulte [uso y limitaciones](docs/INESTABILIDADES_DXF.md).
 
 ## Arquitectura y API
 
@@ -307,6 +309,17 @@ En la continuación de interfaz, una ejecución posterior tuvo 778 pruebas aprob
 El 3 de noviembre se añadieron pruebas de selección y filtros de perfil; la suite completa no se repitió tras ese cambio. Pasaron 72 pruebas focalizadas de perfil y mapeo y, después de añadir un caso de transición, el archivo de selección pasó 16/16; también aprobaron TypeScript, ESLint dirigido y build PWA.
 
 Tras el rediseño inicial de informes, se ejecutaron **167 pruebas** de datos, gráficos, Word, PDF y exportación, usando pypdf del runtime incluido para verificar extracción del PDF. La revisión visual cubrió un PDF sintético; la paginación de Word y la validación con datos reales siguen pendientes.
+
+### Verificación local — 3 de diciembre de 2026
+
+Rama `deploy/r16-topo-local`, con r19 (`f34d970`) desplegada en el N100; no es validación con datos reales de pozos.
+
+| Validación | Resultado ejecutado | Alcance |
+|---|---|---|
+| Backend | 7.496 aprobadas, 17 omitidas, 1 fallo de entorno | Suite completa sobre `40ca4fa`; Python 3.14; `MemoryMax=6G` sin swap; `pytest tests/ -q --ignore=tests/test_openblast.py`. El fallo es `tests/test_r8_report_time.py` por un módulo ausente en el `.venv` del worktree (7/7 con el `.venv` principal). Sobre `f34d970`, subconjunto blast/mapping/column/tronadura: 1.153 aprobadas y 2 omitidas. `test_pipeline.py` OK |
+| Frontend | 3.826 aprobadas, 7 omitidas en 275 archivos | vitest |
+| TypeScript / ESLint / build | Aprobados | `npx tsc -b`; ESLint con la advertencia preexistente en `e2e/blast-colors.spec.ts`; `npm run build` OK |
+| Navegador | Pozos coloreados por kg; ejes legibles; scroll de importación verificado en 1600×1000 y 1366×760 | Playwright sobre copia local de r19 con 630 pozos sintéticos |
 
 ### Verificación local — 15 de noviembre de 2026
 

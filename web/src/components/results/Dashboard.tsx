@@ -3,6 +3,7 @@ import { BenchFilter } from './BenchFilter';
 import { CompliancePlanView } from './CompliancePlanView';
 import { buildActiveFilterChips, ResultFilters } from './ResultFilters';
 import { DesignAchievementPanel } from './DesignAchievementPanel';
+import { InstabilitySummaryPanel } from './InstabilitySummaryPanel';
 import { ProposalSummaryCard } from './ProposalSummaryCard';
 import { filterResults, toggleDimensionValue, type ResultFilterState } from './resultFilters.utils';
 import { useTranslation } from 'react-i18next';
@@ -768,8 +769,11 @@ export function Dashboard() {
 
   if (!results || results.length === 0) {
     return (
-      <div className="flex h-48 items-center justify-center text-sm text-text-muted">
-        {t('dashboard.empty_state')}
+      <div className="flex flex-col gap-6">
+        <InstabilitySummaryPanel />
+        <div className="flex h-48 items-center justify-center text-sm text-text-muted">
+          {t('dashboard.empty_state')}
+        </div>
       </div>
     );
   }
@@ -909,6 +913,9 @@ export function Dashboard() {
             </aside>
           </div>
         )}
+      </div>
+      <div data-slot="dashboard-instability" className="border-t border-border pt-6">
+        <InstabilitySummaryPanel />
       </div>
       {filteredResults.length > 0 && (
         <>

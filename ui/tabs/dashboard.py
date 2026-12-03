@@ -67,6 +67,7 @@ def render_tab_dashboard(config: dict) -> None:
         (config or {}).get('tolerances', {}).get('crest_toe_deviation'))
 
     _render_global_kpi(filtered_results)
+    _render_instability_summary(results)
     _render_proposal_kpi(filtered_results)
     _render_achievement_kpi(filtered_results, ct_tol)
     st.divider()
@@ -162,6 +163,89 @@ def _render_global_kpi(results) -> None:
             f"</div>",
             unsafe_allow_html=True,
         )
+
+
+# ---------------------------------------------------------------------------
+# Section 1-bis: Resumen global de inestabilidades (informativo)
+# ---------------------------------------------------------------------------
+
+_INSTABILITY_WARNING_TEXT = {
+    "INSTABILITY_NOT_SAMPLED": "inestabilidad no muestreada por ninguna sección",
+    "ROW_WITHOUT_BENCH_GEOMETRY": "fila sin geometría de banco",
+    "DECLARED_BENCH_LEVEL_MISMATCH": "discrepancia de banco declarado",
+    "FLAT_INSTABILITY_GEOMETRY": "huellas sin rango Z suficiente: se muestran en planta, pero no permiten evaluar la afectación vertical",
+    "UNEVALUABLE_FLAT_FOOTPRINT": "huella plana no evaluable: se muestra en planta, sin evaluar la afectación vertical de sus bancos",
+}
+
+
+def _instability_card(label: str, value: str, color: str = "#D81B60") -> None:
+    st.markdown(
+        f"<div style='text-align:center; padding:0.9rem; "
+        f"background:rgba(216,27,96,0.08); border-radius:12px;'>"
+        f"<div style='font-size:1.7rem; font-weight:700; color:{color};'>"
+        f"{value}</div>"
+        f"<div style='font-size:0.85rem; color:#888;'>{label}</div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _score_text(value) -> str:
+    return f"{float(value):.1f}" if _finite_number(value) else "—"
+
+
+def _render_instability_summary(comparisons) -> None:
+    """Resumen de inestabilidades sobre el análisis completo, sin filtros.
+
+    Solo informativo: no modifica el cumplimiento ni las filas recibidas.
+    Sin archivos cargados no dibuja nada; con archivos pero sin análisis
+    disponible muestra «no evaluado», nunca ceros.
+    """
+    from core.instability_crossing import summarize_instability_crossing
+    from ui.instability_state import get_instability_crossing, get_instability_files
+
+    files = get_instability_files()
+    if not files:
+        return
+    result = get_instability_crossing()
+    summary = summarize_instability_crossing(result, comparisons, files)
+
+    st.subheader("🪨 Resumen global de inestabilidades")
+    st.caption("Sobre el análisis completo, no sobre el filtrado del panel. "
+               "Informativo: no modifica el cumplimiento.")
+    if result is None or summary['status'] != 'AVAILABLE':
+        st.info("Inestabilidades cargadas: análisis no evaluado todavía.")
+        return
+
+    cols = st.columns(4)
+    with cols[0]:
+        _instability_card("Archivos", f"{summary['n_files']}")
+    with cols[1]:
+        _instability_card("Polígonos", f"{summary['n_instabilities']}")
+    with cols[2]:
+        _instability_card("Área en planta (suma de huellas)",
+                          f"{summary['plan_area_m2_total']:.1f} m²")
+    with cols[3]:
+        _instability_card("Secciones cruzadas", f"{summary['n_sections_crossed']}")
+
+    cols = st.columns(3)
+    with cols[0]:
+        _instability_card("Filas banco-sección afectadas / evaluadas",
+                          f"{summary['n_benches_affected']} de {summary['n_benches_evaluated']}")
+    with cols[1]:
+        _instability_card("Score medio afectados", _score_text(summary['mean_bench_score_affected']))
+    with cols[2]:
+        _instability_card("Score medio no afectados", _score_text(summary['mean_bench_score_unaffected']))
+
+    st.caption("Filas banco-sección: incluye geometría de diseño cuando falta banco real; "
+               "no equivale al total de bancos físicos.")
+    st.caption("Área en planta: suma de huellas de los polígonos; no es área de talud ni unión.")
+    if result.unsampled_instability_ids:
+        st.caption("Sin secciones: " + ", ".join(result.unsampled_instability_ids))
+    if result.warnings:
+        st.warning("Advertencias de inestabilidades: "
+                   + "; ".join(_INSTABILITY_WARNING_TEXT.get(code, code) for code in result.warnings)
+                   + ".")
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +482,7 @@ def _render_plan_view(results, config: dict) -> None:
     """
     from contextlib import nullcontext
 
+    from ui.instability_state import get_instability_files
     from ui.tabs.dashboard_plan_view import (
         build_plan_view_figure,
         build_topo_profile_map,
@@ -444,7 +529,8 @@ def _render_plan_view(results, config: dict) -> None:
     profiles_by_name = build_topo_profile_map(processed_sections, profiles_topo)
 
     fig = build_plan_view_figure(mesh, sections, section_status,
-                                 profiles_by_name=profiles_by_name)
+                                 profiles_by_name=profiles_by_name,
+                                 instability_files=get_instability_files())
     st.plotly_chart(fig, use_container_width=True)
 
 

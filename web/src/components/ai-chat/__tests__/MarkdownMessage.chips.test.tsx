@@ -16,13 +16,13 @@ vi.mock('../../../api/hooks', async (importOriginal) => ({
 describe('agent chips', () => {
   it('animates the idle pet and disables it under reduced motion', () => {
     const css = readFileSync('src/styles/globals.css', 'utf8');
-    expect(css).toMatch(/\.ai-pet__body\s*\{[^}]*animation:\s*ai-pet-breathe/);
-    expect(css).toMatch(/\.ai-pet__eye\s*\{[^}]*animation:\s*ai-pet-blink/);
+    expect(css).toMatch(/\.ai-pet__rig\s*\{[^}]*animation:\s*ai-pet-breathe/);
+    expect(css).toMatch(/\.ai-pet__eye-open ellipse\s*\{[^}]*animation:\s*ai-pet-blink/);
     const reducedMotionBlocks = [...css.matchAll(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]);
-    const reducedMotion = reducedMotionBlocks.find((block) => /\.ai-pet__body,/.test(block));
+    const reducedMotion = reducedMotionBlocks.find((block) => /\.ai-pet \*,/.test(block));
     expect(reducedMotion).toBeDefined();
-    expect(reducedMotion).toMatch(/\.ai-pet__body,\s*\.ai-pet__eye,[^{]*\{\s*animation:\s*none;/);
-    expect(css).toMatch(/animation:\s*ai-pet-dots/);
+    expect(reducedMotion).toMatch(/\.ai-pet \*,[^{]*\{\s*animation:\s*none !important;/);
+    expect(css).toMatch(/animation:\s*ai-pet-dot\b/);
   });
   it('renders the chip text inside its layout-preserving reveal from the first render', () => {
     initChatI18n();

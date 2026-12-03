@@ -36,6 +36,7 @@ vi.mock('../../sections/SectionList', () => ({ SectionList: () => <div /> }));
 vi.mock('../../analysis/ProcessButton', () => ({ ProcessButton: () => <div /> }));
 vi.mock('../../analysis/ProcessProgress', () => ({ ProcessProgress: () => <div /> }));
 vi.mock('../LanguageToggle', () => ({ LanguageToggle: () => <div /> }));
+vi.mock('../../instability/InstabilityUploader', () => ({ InstabilityUploader: () => <div data-testid="instability-uploader" /> }));
 
 const settingsData = { process: DEFAULT_SETTINGS, tolerances: DEFAULT_TOLERANCES };
 

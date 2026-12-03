@@ -6,6 +6,10 @@ const mocks = vi.hoisted(() => ({
   rows: [] as ComparisonResult[],
 }));
 
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityCrossing: () => ({ data: null, isFetching: false, isError: false }),
+}));
+
 vi.mock('../../../api/hooks', () => ({
   useResults: () => ({ data: mocks.rows }),
   useSections: () => ({ data: [] }),

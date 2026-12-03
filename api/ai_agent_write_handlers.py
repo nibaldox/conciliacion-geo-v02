@@ -29,11 +29,12 @@ Section semantics mirror the REST router (``api.routers.sections``):
   (``db.invalidate_analysis``). Mutations are rejected with
   ``process_running`` while the session is ``running`` or ``processing``.
 - ``run_reconciliation`` reuses ``_run_pipeline_sync`` off the event
-  loop through ``claim_and_run_pipeline_sync``, which claims the session
-  atomically (losing callers get a clean ``process_running`` observation)
-  and resets the status to ``idle`` in the worker thread whenever the
-  pipeline does not complete, so the session can never stay stuck at
-  ``running`` (not even if the awaiting coroutine is cancelled).
+  loop through ``run_claimed_pipeline_limited``, which claims the session
+  atomically (losing callers get a clean ``process_running`` observation),
+  queues on the bounded pipeline executor shared with ``POST /process`` and
+  resets the status to ``idle`` in a worker thread whenever the pipeline does
+  not complete, so the session can never stay stuck at ``running`` (not even
+  if the awaiting coroutine is cancelled).
 - ``export_report`` returns download METADATA only — never binary. Its
   ``sector``/``levels_by_sector`` filters are checked against the session's
   real sectors and nominal levels before they reach the router.
@@ -504,15 +505,15 @@ async def run_reconciliation(
 
     Guarded against concurrent runs with an atomic claim: the conditional UPDATE lets
     exactly one caller transition the session to ``running``, so the expensive pipeline
-    is never launched twice. The claim, the run and the return to ``idle`` on any
-    failure (rejection, error or a cancelled coroutine) all happen in the worker thread
-    (``claim_and_run_pipeline_sync``), so the session is never left stuck at ``running``.
+    is never launched twice. The claim, the run (on the bounded pipeline executor) and the
+    return to ``idle`` on any failure (rejection, error or a cancelled coroutine) all happen in
+    worker threads (``run_claimed_pipeline_limited``), so the session is never left stuck at
+    ``running``.
     """
     overrides = args.model_dump(exclude_none=True)
     to_save = ProcessOverridesToSave(overrides)
     try:
-        result = await asyncio.to_thread(
-            claim_and_run_pipeline_sync,
+        result = await run_claimed_pipeline_limited(
             session_id,
             {"process": overrides},
             _run_pipeline_sync,
@@ -825,7 +826,7 @@ from api.routers.process import (
     ProcessAlreadyRunning,
     ProcessOverridesToSave,
     _run_pipeline_sync,
-    claim_and_run_pipeline_sync,
+    run_claimed_pipeline_limited,
 )
 from api.routers.sections import (
     SectionNameTakenError,

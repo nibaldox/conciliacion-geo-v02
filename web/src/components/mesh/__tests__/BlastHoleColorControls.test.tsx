@@ -342,4 +342,23 @@ describe('BlastHoleColorControls manual range scope', () => {
     expect(screen.getByText('Fuente: Carga Explosiva (Kg) · Kilos_Cargados_real')).toBeInTheDocument();
     expect(screen.queryByText(/^Fuente: Cota Collar/)).toBeNull();
   });
+
+  it('selects the first variable with data (not an empty PF primary) when charge is unavailable', () => {
+    const empty = { pf_voronoi_bench_g_per_ton: null, Kilos_Cargados_real: null };
+    const records = [hole('a', { ...empty, Diam_mm: 251 }), hole('b', { ...empty, Diam_mm: 270 })];
+    const onColorsChange = vi.fn();
+    render(<BlastHoleColorControls records={records} filteredRecords={records} onColorsChange={onColorsChange} config={{ kind: 'variable', variable: 'charge', category: 'grid', palette: 'Turbo', rangeMode: 'legacy' }} />);
+    expect((screen.getByLabelText('Variable') as HTMLSelectElement).value).toBe('diameter');
+    const mapping = onColorsChange.mock.calls.at(-1)![0] as BlastHoleColorMapping;
+    expect(mapping.legend).toMatchObject({ kind: 'variable', min: 251, max: 270 });
+    expect(mapping.colorsByRowId.get('a')).not.toBe('#808080');
+  });
+
+  it('defaults to charge with the fixed 0-1000 kg range when charge values exist', () => {
+    const records = [hole('a', { pf_voronoi_bench_g_per_ton: null, Kilos_Cargados_real: 250 }), hole('b', { pf_voronoi_bench_g_per_ton: null, Kilos_Cargados_real: 800 })];
+    const onColorsChange = vi.fn();
+    render(<BlastHoleColorControls records={records} filteredRecords={records} onColorsChange={onColorsChange} config={{ kind: 'variable', variable: 'charge', category: 'grid', palette: 'Turbo', rangeMode: 'legacy' }} />);
+    expect((screen.getByLabelText('Variable') as HTMLSelectElement).value).toBe('charge');
+    expect((onColorsChange.mock.calls.at(-1)![0] as BlastHoleColorMapping).legend).toMatchObject({ min: 0, max: 1000, unit: 'kg' });
+  });
 });

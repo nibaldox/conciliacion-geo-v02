@@ -33,11 +33,17 @@ import { resolveCurveContextAction } from './curveContextSync';
 import type { CurveAnchor, CurveSelectionContext } from '../sections/curveSelectionState';
 import type { MiningPoint3D } from '../sections/curveSelectionTypes';
 import { BlastHolesLayer } from './BlastHolesLayer';
+import { BlastHoleCanvasOverlay } from './BlastHoleCanvasOverlay';
+import { SceneAxes } from './SceneAxes';
+import { boxFromArrays, boxFromHoles, boxFromPoints, resolveAxesBox, unionBoxes, type AxesBox } from './sceneAxes';
+import { computeBlastHolesBounds, computeBlastHolesFit, type BlastHolesBounds } from './blastHoleView';
 import { BlastHoleFilters, type BlastHole3DRecord } from './BlastHoleFilters';
 import { useBlastHoles3D } from './useBlastHoles3D';
 import { getSectionExtent } from './sectionExtent';
 import { buildTopoHeightIndex, heightAt, triangleHeightAt, type TopoHeightIndex } from './topoSurfaceHeight';
 import { BlastHoleColorControls } from './BlastHoleColorControls';
+import { InstabilityLayer, INSTABILITY_3D_COLOR } from './InstabilityLayer';
+import { useInstabilityFiles, useInstabilityOverlay } from '../../api/instabilities';
 import { Spinner } from '../ui/Spinner';
 import { BlastHoleColorLegendView } from './BlastHoleColorLegend';
 import type { BlastHoleColorLegend, BlastHoleColorMapping } from './blastHoleColors';
@@ -742,17 +748,34 @@ function Scene({
   );
 }
 
-function CameraRig({ controls, command, maxDim, showPivot }: {
+function CameraRig({ controls, command, fitRequest, maxDim, showPivot }: {
   controls: React.RefObject<OrbitControlsImpl | null>;
   command: React.RefObject<CameraView | null>;
+  fitRequest: React.RefObject<BlastHolesBounds | null>;
   maxDim: number;
   showPivot: boolean;
 }) {
-  const { camera, gl } = useThree();
+  const { camera, gl, size } = useThree();
   const marker = useRef<THREE.Points>(null);
   useFrame(() => {
     const orbit = controls.current;
     if (!orbit) return;
+    if (fitRequest.current) {
+      const bounds = fitRequest.current;
+      fitRequest.current = null;
+      const fov = camera instanceof THREE.PerspectiveCamera ? camera.fov : 50;
+      const direction = camera.position.clone().sub(orbit.target);
+      if (direction.lengthSq() < 1e-12) direction.set(1, 0.8, 1);
+      direction.normalize();
+      const { target, distance } = computeBlastHolesFit(bounds, fov, size.width / Math.max(size.height, 1), 1.1, direction.toArray());
+      const damping = orbit.enableDamping;
+      orbit.enableDamping = false;
+      orbit.update();
+      orbit.target.set(...target);
+      camera.position.set(target[0] + direction.x * distance, target[1] + direction.y * distance, target[2] + direction.z * distance);
+      orbit.update();
+      orbit.enableDamping = damping;
+    }
     if (command.current) {
       const view = command.current;
       const state = cameraView(view, maxDim, orbit.target.toArray() as [number, number, number]);
@@ -788,6 +811,8 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   const isDark = useTheme((s) => s.isDark);
   const cameraControls = useRef<OrbitControlsImpl | null>(null);
   const cameraCommand = useRef<CameraView | null>(null);
+  const fitRequest = useRef<BlastHolesBounds | null>(null);
+  const autoFramedHoles = useRef(false);
   const [cameraToggles, setCameraToggles] = useState(defaultCameraToggles);
   const [pickingPivot, setPickingPivot] = useState(false);
   const setCameraPivot = useCallback((point: THREE.Vector3) => {
@@ -803,13 +828,13 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
     setPickingPivot(false);
   }, []);
   const toggleCamera = (option: CameraOption) => setCameraToggles((state) => toggleCameraOption(state, option));
-  const cameraOverlay = <ViewerCameraControls toggles={cameraToggles} onToggle={toggleCamera} onView={(view) => { cameraCommand.current = view; }} pickingPivot={pickingPivot} onPickPivot={setPickingPivot} />;
   const sceneColors = useMemo(() => ({
     background: readThemeColor('--color-viewer-bg', '#111111'),
     topo: readThemeColor('--color-viewer-topo', TOPO_HEX),
     grid: readThemeColor('--color-viewer-grid', '#334155'),
     minorGrid: readThemeColor('--color-viewer-grid-minor', '#1e293b'),
   }), [isDark]);
+  const axesLineColor = useMemo(() => readThemeColor('--color-text-dim', '#7d8896'), [isDark]);
   const designMeshId = useSession((s) => s.designMeshId);
   const topoMeshId = useSession((s) => s.topoMeshId);
   const selectedSection = useSession((s) => s.selectedSection);
@@ -831,6 +856,8 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   const { data: designContours, isLoading: loadingContours } = useMeshBreaklines(designMeshId);
   const { data: sections } = useSections();
   const { data: comparisonRows } = useResults();
+  const instabilityOverlay = useInstabilityOverlay();
+  const instabilityFiles = useInstabilityFiles();
   const { t, i18n } = useTranslation();
 
   const isLoading = loadingDesign || loadingTopo || loadingContours;
@@ -840,9 +867,13 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
     topo: true,
     designContours: true,
     sections: true,
+    axes: true,
   });
   const [topoOpacity, setTopoOpacity] = useState(1);
   const [showHorizontalDeviation, setShowHorizontalDeviation] = useState(false);
+  // Independent informational layer: defaults to visible, never tied to the
+  // compliance/design/topography toggles or to CURRENT crossing state.
+  const [showInstability3D, setShowInstability3D] = useState(true);
   const storeShowBlastHoles = useBlastView((s) => s.showBlastHoles);
   const setStoreShowBlastHoles = useBlastView((s) => s.setShowBlastHoles);
   const [generalShowBlastHoles, setGeneralShowBlastHoles] = useState(false);
@@ -958,7 +989,28 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   const bounds = useMemo(() => {
     return calculateBounds(topoVerts, designVerts);
   }, [topoVerts, designVerts]);
-  const holeCenter = useMemo(() => [bounds.centerX, bounds.centerY, bounds.centerZ] as const, [bounds.centerX, bounds.centerY, bounds.centerZ]);
+  const sceneCenter = useMemo(() => [bounds.centerX, bounds.centerY, bounds.centerZ] as const, [bounds.centerX, bounds.centerY, bounds.centerZ]);
+  // The overlay is drawn only when both instability queries are settled on the
+  // SAME server bank revision. While either query refetches, both go hidden,
+  // so a previous bank's mesh can never be drawn over a newer STL. Raw file
+  // geometry does not depend on CURRENT crossings.
+  const instabilityPolygons = useMemo(() => {
+    if (hasDemoMeshes) return null;
+    if (instabilityOverlay.isFetching || instabilityFiles.isFetching) return null;
+    if (instabilityOverlay.isError || instabilityFiles.isError) return null;
+    const overlay = instabilityOverlay.data;
+    const files = instabilityFiles.data;
+    if (!overlay || !files || overlay.revision !== files.revision) return null;
+    return overlay.polygons;
+  }, [
+    hasDemoMeshes,
+    instabilityOverlay.data,
+    instabilityOverlay.isFetching,
+    instabilityOverlay.isError,
+    instabilityFiles.data,
+    instabilityFiles.isFetching,
+    instabilityFiles.isError,
+  ]);
   const hasHoleColorMapping = holeColorState?.source === filteredHoles.holes;
   const sceneHoles = useMemo(() => (filteredHoles.source === holesQuery.data ? filteredHoles.holes : []).map((hole) => ({
     key: hole.row_id,
@@ -966,6 +1018,65 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
     toe: hole.toe?.length === 3 ? hole.toe as [number, number, number] : null,
     color: holeColorState?.source === filteredHoles.holes ? holeColorState.mapping.colorsByRowId.get(hole.row_id) : undefined,
   })), [filteredHoles, holesQuery.data, holeColorState]);
+  const holesBounds = useMemo(
+    () => (showBlastHoles && confirmBlastSpatialReference ? computeBlastHolesBounds(sceneHoles, sceneCenter) : null),
+    [showBlastHoles, confirmBlastSpatialReference, sceneHoles, sceneCenter],
+  );
+  const axesCurveSnapshot = useMemo(() => getCurveGeometrySnapshot(designMeshId, designContours), [designMeshId, designContours]);
+  const topoAxesBox = useMemo(() => (topoVerts ? boxFromArrays(topoVerts.x, topoVerts.y, topoVerts.z) : null), [topoVerts]);
+  const designAxesBox = useMemo(() => {
+    if (!axesCurveSnapshot) return null;
+    const boxes: Array<AxesBox | null> = [];
+    axesCurveSnapshot.curves.forEach((curve) => boxes.push(boxFromPoints(curve.points)));
+    return unionBoxes(boxes);
+  }, [axesCurveSnapshot]);
+  const sectionsAxesBox = useMemo(() => {
+    if (!sections || sections.length === 0) return null;
+    const points: Array<[number, number]> = [];
+    for (const section of sections) {
+      const { start, end } = getSectionExtent(section);
+      points.push(start, end);
+    }
+    return boxFromPoints(points, false);
+  }, [sections]);
+  const instabilityAxesBox = useMemo(() => {
+    if (!instabilityPolygons || instabilityPolygons.length === 0) return null;
+    const boxes: Array<AxesBox | null> = [];
+    for (const polygon of instabilityPolygons) boxes.push(boxFromPoints(polygon.vertices));
+    return unionBoxes(boxes);
+  }, [instabilityPolygons]);
+  const deviationAxesBox = useMemo(() => {
+    const map = mapQuery.data;
+    if (!showHorizontalDeviation || !canRequestMap || !map) return null;
+    return boxFromArrays(map.vertices.x, map.vertices.y, map.drape_source === 'client' ? null : map.vertices.z);
+  }, [showHorizontalDeviation, canRequestMap, mapQuery.data]);
+  const holesAxesBox = useMemo(
+    () => (showBlastHoles && confirmBlastSpatialReference ? boxFromHoles(sceneHoles) : null),
+    [showBlastHoles, confirmBlastSpatialReference, sceneHoles],
+  );
+  const axesBox = useMemo(() => {
+    if (!layers.axes) return null;
+    if (isBlastMode && holesAxesBox) return holesAxesBox;
+    const visible = unionBoxes([
+      layers.topo ? topoAxesBox : null,
+      layers.designContours ? designAxesBox : null,
+      layers.sections ? sectionsAxesBox : null,
+      showInstability3D ? instabilityAxesBox : null,
+      deviationAxesBox,
+      holesAxesBox,
+    ]);
+    return resolveAxesBox(visible, unionBoxes([topoAxesBox, designAxesBox, holesAxesBox]));
+  }, [layers.axes, layers.topo, layers.designContours, layers.sections, isBlastMode, topoAxesBox, designAxesBox, sectionsAxesBox, instabilityAxesBox, showInstability3D, deviationAxesBox, holesAxesBox]);
+  const hasHoleTrajectories = useMemo(() => holesBounds !== null && sceneHoles.some((hole) => hole.toe !== null), [holesBounds, sceneHoles]);
+  const fitHoles = useCallback(() => {
+    if (holesBounds) fitRequest.current = holesBounds;
+  }, [holesBounds]);
+  useEffect(() => {
+    if (!isBlastMode || autoFramedHoles.current || !holesBounds) return;
+    autoFramedHoles.current = true;
+    fitRequest.current = holesBounds;
+  }, [isBlastMode, holesBounds]);
+  const cameraOverlay = <ViewerCameraControls toggles={cameraToggles} onToggle={toggleCamera} onView={(view) => { cameraCommand.current = view; }} pickingPivot={pickingPivot} onPickPivot={setPickingPivot} onFitHoles={holesBounds ? fitHoles : undefined} />;
   const selectedHole = filteredHoles.source === holesQuery.data ? filteredHoles.holes.find((hole) => hole.row_id === selectedHoleKey) : undefined;
   const selectedHoleRelation = selectedHole?.section_relation === 'exact_intersection' || selectedHole?.section_relation === 'incomplete'
     ? selectedHole.section_relation
@@ -986,6 +1097,9 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   const blastVisibleCount = filteredHoles.source === holesQuery.data ? filteredHoles.holes.length : 0;
   const blastTotalCount = holesQuery.data?.holes.length ?? 0;
   const legendMapping = holeLegendState && holeLegendState.data === holesQuery.data ? holeLegendState.mapping : null;
+  const renderHolesOverlay = (colorbarRightPx: number) => holesBounds && (
+    <BlastHoleCanvasOverlay legend={legendMapping?.legend ?? null} showTrajectories={hasHoleTrajectories} colorbarRightPx={colorbarRightPx} />
+  );
 
   const renderLayerToggles = () => (
     <>
@@ -1003,6 +1117,16 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
       )}
       <LayerToggle checked={layers.designContours} onChange={(checked) => setLayers(prev => ({ ...prev, designContours: checked }))} color={DESIGN_HEX} label={t('viewer.layer_design', { defaultValue: 'Curvas de diseño' })} />
       <LayerToggle checked={layers.sections} onChange={(checked) => setLayers(prev => ({ ...prev, sections: checked }))} color={SECTION_HEX} label={t('viewer.layer_sections', { defaultValue: 'Líneas de sección' })} />
+      <LayerToggle checked={layers.axes} onChange={(checked) => setLayers(prev => ({ ...prev, axes: checked }))} label={t('viewer.layer_axes', { defaultValue: 'Ejes' })} testId="axes-toggle" />
+      {instabilityPolygons !== null && instabilityPolygons.length > 0 && (
+        <LayerToggle
+          checked={showInstability3D}
+          onChange={setShowInstability3D}
+          color={INSTABILITY_3D_COLOR}
+          label={t('instability.show3d')}
+          testId="instability-3d-toggle"
+        />
+      )}
     </>
   );
 
@@ -1193,7 +1317,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
     >
       <CameraController maxDim={bounds.maxDim} />
       <OrbitControls ref={cameraControls} makeDefault />
-      <CameraRig controls={cameraControls} command={cameraCommand} maxDim={bounds.maxDim} showPivot={cameraToggles.pivot} />
+      <CameraRig controls={cameraControls} command={cameraCommand} fitRequest={fitRequest} maxDim={bounds.maxDim} showPivot={cameraToggles.pivot} />
       <Scene
         colors={sceneColors}
         topoVerts={topoVerts}
@@ -1209,7 +1333,11 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
         pickingPivot={pickingPivot}
         onPivot={setCameraPivot}
       />
-      {showBlastHoles && confirmBlastSpatialReference && holesQuery.data && <BlastHolesLayer holes={sceneHoles} center={holeCenter} selectedKey={selectedHoleKey} onSelect={setSelectedHoleKey} colorTrajectories={hasHoleColorMapping && blastColorTarget !== 'collars'} colorCollars={blastColorTarget !== 'trajectories'} trajectoryColor="#969696" />}
+      {instabilityPolygons !== null && instabilityPolygons.length > 0 && (
+        <InstabilityLayer polygons={instabilityPolygons} center={sceneCenter} visible={showInstability3D} />
+      )}
+      {showBlastHoles && confirmBlastSpatialReference && holesQuery.data && <BlastHolesLayer holes={sceneHoles} center={sceneCenter} selectedKey={selectedHoleKey} onSelect={setSelectedHoleKey} colorTrajectories={hasHoleColorMapping && blastColorTarget !== 'collars'} colorCollars={blastColorTarget !== 'trajectories'} trajectoryColor="#969696" />}
+      {axesBox && <SceneAxes box={axesBox} center={sceneCenter} lineColor={axesLineColor} />}
       {cameraToggles.compass && <GizmoHelper alignment="bottom-left" margin={[60, 60]}>
         <GizmoViewport
           axisColors={['#ff3653', '#0adb21', '#2c8fdf']}
@@ -1293,6 +1421,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
         {t('viewer.layers_toggle')}
       </button>
       {cameraOverlay}
+      {renderHolesOverlay(isNarrow ? 12 : controlsSize.width + 28)}
     </>
   );
 
@@ -1314,6 +1443,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
         <div className="relative min-h-[360px] min-w-0 flex-1 md:min-h-[420px]">
           <div className="absolute inset-0 bg-viewer-bg">{canvasNode}</div>
           {cameraOverlay}
+          {renderHolesOverlay(12)}
         </div>
         <div data-testid="blast-legend-strip" className="max-h-[30vh] shrink-0 overflow-y-auto border-t bg-surface-raised px-3 py-2 text-xs md:absolute md:bottom-0 md:left-0 md:right-[340px] md:z-10" style={borderStyle}>
           {legendMapping ? <BlastHoleColorLegendView legend={legendMapping.legend} /> : <p style={mutedStyle}>{t('blast.viewPanel.legendHelp')}</p>}

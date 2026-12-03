@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import tempfile
+import time
 import warnings
 from datetime import date, timedelta
 from pathlib import Path
@@ -28,7 +29,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 import api.database as db
 import api.schemas as schemas
-from api._async_db import run_blast_limited
+from api._async_db import run_blast_limited, run_db, run_process_limited
 from api.detection_options import (
     cutter_resolution,
     detection_options_from_settings,
@@ -57,7 +58,7 @@ from core.calculo_tronadura import proyectar_pozos_en_seccion
 from core.blast_correlation import compute_blast_geotech_correlation, compute_powder_factor
 from core.blast_model import fit_powder_factor_damage_model
 from core.column_utils import KILOS_CANDIDATES, first_present_column
-from core.config import DEFAULTS, TOLERANCES as DEFAULT_TOLERANCES
+from core.config import DEFAULTS, DEPLOY, TOLERANCES as DEFAULT_TOLERANCES
 from core.design_achievement import (
     build_design_achievement_summary,
     build_sector_achievement_summary,
@@ -400,8 +401,8 @@ def _run_pipeline_sync(
 ) -> dict:
     """Thin stable alias around :func:`_execute_pipeline_sync`.
 
-    Synchronous helper run by :func:`claim_and_run_pipeline_sync`, which owns the
-    failure reset in the worker thread (so this alias needs none).
+    Synchronous helper run by :func:`_run_claimed_pipeline_sync` on the bounded process
+    executor, which owns the failure reset in the worker thread (so this alias needs none).
     """
     return _execute_pipeline_sync(session_id, sections_raw, body_overrides)
 
@@ -470,6 +471,17 @@ def claim_and_run_pipeline_sync(
     run_id = db.begin_process_run(session_id)
     if run_id is None:
         raise ProcessAlreadyRunning(session_id)
+    return _run_claimed_pipeline_sync(session_id, run_id, body_overrides, pipeline, save_overrides)
+
+
+def _run_claimed_pipeline_sync(
+    session_id: str,
+    run_id: str,
+    body_overrides: dict,
+    pipeline: Optional[Callable[[str, list, dict], dict]] = None,
+    save_overrides: Optional[ProcessOverridesToSave] = None,
+) -> dict:
+    """Run the pipeline of a session already claimed under ``run_id``; release it on ANY failure."""
     token = _CURRENT_RUN_ID.set(run_id)
     save_token = _PENDING_PROCESS_SAVE.set(save_overrides)
     try:
@@ -483,6 +495,68 @@ def claim_and_run_pipeline_sync(
     finally:
         _PENDING_PROCESS_SAVE.reset(save_token)
         _CURRENT_RUN_ID.reset(token)
+
+
+def _claim_pipeline_run_sync(session_id: str) -> str:
+    """Claim the session for a run that will wait for a pipeline slot; refuse it if it has no sections."""
+    run_id = db.begin_process_run(session_id)
+    if run_id is None:
+        raise ProcessAlreadyRunning(session_id)
+    try:
+        if not db.get_sections(session_id):
+            raise NoSectionsToProcess(session_id)
+    except BaseException:
+        db.update_process_status(session_id, "idle", 0, 0, 0, run_id)
+        raise
+    return run_id
+
+
+_DETACHED_RUNS: set = set()
+
+
+def _forget_detached_run(task: "asyncio.Future[dict]") -> None:
+    _DETACHED_RUNS.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
+async def _claim_queue_and_run(
+    session_id: str,
+    body_overrides: dict,
+    pipeline: Optional[Callable[[str, list, dict], dict]],
+    save_overrides: Optional[ProcessOverridesToSave],
+) -> dict:
+    run_id = await run_db(_claim_pipeline_run_sync, session_id)
+    try:
+        return await run_process_limited(
+            _run_claimed_pipeline_sync, session_id, run_id, body_overrides, pipeline, save_overrides
+        )
+    except asyncio.CancelledError:
+        db.update_process_status(session_id, "idle", 0, 0, 0, run_id)
+        raise
+
+
+async def run_claimed_pipeline_limited(
+    session_id: str,
+    body_overrides: dict,
+    pipeline: Optional[Callable[[str, list, dict], dict]] = None,
+    save_overrides: Optional[ProcessOverridesToSave] = None,
+) -> dict:
+    """Claim the session, queue on the bounded pipeline executor and run (POST /process and the AI agent).
+
+    The claim is made in a worker thread BEFORE waiting for a slot, so a queued run already shows
+    ``running`` and a duplicate request is refused with :class:`ProcessAlreadyRunning`. The whole
+    claim -> queue -> run -> reset life cycle runs in a task detached from the caller: a cancelled
+    request (client gone) never leaves the session ``running``, nor abandons a claimed run in the
+    queue. Raises :class:`ProcessAlreadyRunning`, :class:`NoSectionsToProcess` or whatever the
+    pipeline raises, after the reset.
+    """
+    task = asyncio.ensure_future(
+        _claim_queue_and_run(session_id, body_overrides, pipeline, save_overrides)
+    )
+    _DETACHED_RUNS.add(task)
+    task.add_done_callback(_forget_detached_run)
+    return await asyncio.shield(task)
 
 
 def _tolerances_of(settings: Any) -> dict:
@@ -638,7 +712,8 @@ def _execute_pipeline_sync(
     # uses background threads; no event-loop blocking).
     completed = 0
     section_profile_warnings: Dict[str, Dict[str, List[str]]] = {}
-    with ThreadPoolExecutor() as executor:
+    last_status_write = time.monotonic()
+    with ThreadPoolExecutor(max_workers=DEPLOY.process_threads) as executor:
         for idx, sec, p_d, p_t, comps, profile_warnings in executor.map(
             _process_section, enumerate(sections)
         ):
@@ -647,9 +722,12 @@ def _execute_pipeline_sync(
             comparison_results.extend(comps)
             section_profile_warnings[sec.name] = profile_warnings
             completed += 1
-            db.update_process_status(
-                session_id, "processing", completed, len(sections), completed, run_id
-            )
+            now = time.monotonic()
+            if completed == len(sections) or now - last_status_write >= DEFAULTS.process_status_min_interval_s:
+                db.update_process_status(
+                    session_id, "processing", completed, len(sections), completed, run_id
+                )
+                last_status_write = time.monotonic()
 
     # Persist results: extraction cache, results and the ``complete`` status in ONE
     # transaction that first checks the topography is still the one the run started with.
@@ -707,12 +785,6 @@ def _execute_pipeline_sync(
     }
 
 
-def _claim_and_run_for_request(requested_session_id: Optional[str], body_overrides: dict) -> dict:
-    """Worker-thread body of ``POST /process``: resolve the session, then claim and run."""
-    session_id = db.get_or_create_session(requested_session_id)
-    return claim_and_run_pipeline_sync(session_id, body_overrides, _run_pipeline_sync)
-
-
 @router.post("")
 async def run_process(request: Request, body: Optional[schemas.ProcessSettings] = None):
     """
@@ -732,20 +804,22 @@ async def run_process(request: Request, body: Optional[schemas.ProcessSettings] 
     Results and extraction cache are persisted to the database.
 
     The bulk of the work (mesh loading, per-section cut/extract/compare,
-    DB persistence) is executed off the event loop via ``run_in_executor``.
+    DB persistence) is executed off the event loop on the bounded pipeline executor
+    (``DEPLOY.process_concurrency`` runs at once; the others queue).
     """
     try:
+        session_id = await run_db(db.get_or_create_session, request.state.session_id)
+
         body_overrides: dict = {}
         if body is not None:
             body_dict = body.model_dump() if hasattr(body, "model_dump") else body.dict()
             body_overrides = body_dict
 
-        # The session lookup, the claim, the run and the return to ``idle`` on any failure all
-        # happen in the worker thread: the reset survives a cancelled request and the SQLite
-        # round-trip of ``get_or_create_session`` never blocks the event loop (R29 F68D-03).
-        return await _run_in_executor(
-            _claim_and_run_for_request, request.state.session_id, body_overrides
-        )
+        # The claim, the run and the return to ``idle`` on any failure happen in worker threads
+        # (the claim before the run waits for a pipeline slot, so a queued run already shows
+        # ``running`` and a duplicate is refused), never in this coroutine: the reset survives a
+        # cancelled request (R28 F68AC-02).
+        return await run_claimed_pipeline_limited(session_id, body_overrides)
     except ProcessAlreadyRunning:
         logger.warning("Process rejected: status=409 code=process_running")
         raise HTTPException(

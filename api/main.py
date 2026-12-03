@@ -29,7 +29,7 @@ from api.ai_agent_conversations import CONVERSATION_TTL_HOURS
 from api.middleware import install_health_endpoints, install_middleware
 from api.middleware_auth import install_api_key_auth
 from api.middleware_ratelimit import install_rate_limiter
-from api.routers import ai, blast, mapping, meshes, sections, process, export, settings, simulations, session, topo_local, topo_local_upload
+from api.routers import ai, blast, instabilities, mapping, meshes, sections, process, export, settings, simulations, session, topo_local, topo_local_upload
 from core.config import DEFAULTS, DEPLOY, STORAGE_MAINTENANCE
 
 logger = logging.getLogger(__name__)
@@ -421,12 +421,14 @@ app.add_middleware(
         "Accept",
         "Origin",
         "Referer",
+        "If-Match",
     ],
     expose_headers=[
         "X-Session-ID",
         "X-Conversation-Id",
         "Content-Disposition",
         "X-Export-Filters-Applied",
+        "Retry-After",
     ],
 )
 
@@ -469,6 +471,7 @@ app.include_router(mapping.router, prefix="/api/v1")
 app.include_router(ai.router, prefix="/api/v1")
 app.include_router(simulations.router, prefix="/api/v1")
 app.include_router(session.router, prefix="/api/v1")
+app.include_router(instabilities.router, prefix="/api/v1")
 app.include_router(topo_local.router, prefix="/api/v1")
 app.include_router(topo_local_upload.router, prefix="/api/v1")
 

@@ -17,6 +17,11 @@ vi.mock('../../../api/hooks', () => ({
   useSections: () => ({ data: [{ id: '1', name: 'A', origin: [20, 20], azimuth: 0 }] }),
   useSectionProfiles: () => [{ data: { topo: { distances: [0, 50], elevations: [1, 2] } } }],
 }));
+// B11: the plan view reads two instability queries; these fixtures stay empty.
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityFiles: () => ({ data: null, isFetching: false, isError: false }),
+  useInstabilityOverlay: () => ({ data: null, isFetching: false, isError: false }),
+}));
 
 describe('selected 3D guide curve', () => {
   it('returns the saved original XY without requiring transient selection', () => {

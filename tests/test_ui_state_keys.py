@@ -19,6 +19,14 @@ class TestSharedKeys:
         assert StateKey.BLAST_DATA == "blast_data"
 
 
+class TestInstabilityKeys:
+    def test_instability_key_values(self):
+        assert StateKey.INSTABILITY_FILES == "instability_files"
+        assert StateKey.INSTABILITY_CROSSING == "instability_crossing"
+        assert StateKey.INSTABILITY_CROSSING_TOKEN == "instability_crossing_token"
+        assert StateKey.SHOW_INSTABILITIES == "show_instabilities"
+
+
 class TestTableFilterKeys:
     def test_all_filter_keys_present(self):
         for k in (

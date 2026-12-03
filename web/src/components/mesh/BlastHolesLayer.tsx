@@ -1,5 +1,18 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useThree } from '@react-three/fiber';
 import * as THREE from 'three';
+import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
+import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
+import {
+  BLAST_COLLAR_HALO_SIZE_PX,
+  BLAST_COLLAR_PICK_RADIUS_PX,
+  BLAST_COLLAR_SIZE_PX,
+  BLAST_TRAJECTORY_OPACITY,
+  BLAST_TRAJECTORY_WIDTH_PX,
+  getBlastPointSizePx,
+  pickBlastHoleCollar,
+} from './blastHoleView';
 
 export type BlastHolePoint = readonly [number, number, number] | null | undefined;
 
@@ -14,25 +27,18 @@ export interface BlastHoleGeometryData {
   linePositions: Float32Array;
   lineColors: Float32Array;
   collarPositions: Float32Array;
-  markerBatches: BlastHoleMarkerBatchData[];
+  collarHoles: BlastHole3D[];
   completeCount: number;
   collarOnlyCount: number;
   excludedCount: number;
 }
 
-export interface BlastHoleMarkerBatchData {
-  holes: BlastHole3D[];
-  positions: Float32Array;
-}
-
-export const BLAST_HOLE_PICKING_CELL_SIZE_M = 350;
-const SELECTION_HALO_SCALE = 2.2;
-
 export interface BlastHolesLayerProps {
   holes: readonly BlastHole3D[];
   center: readonly [number, number, number];
   visible?: boolean;
-  collarRadius?: number;
+  collarSizePx?: number;
+  trajectoryWidthPx?: number;
   trajectoryColor?: THREE.ColorRepresentation;
   completeCollarColor?: THREE.ColorRepresentation;
   collarOnlyColor?: THREE.ColorRepresentation;
@@ -42,6 +48,25 @@ export interface BlastHolesLayerProps {
   colorTrajectories?: boolean;
   colorCollars?: boolean;
 }
+
+const COLLAR_VERTEX_SHADER = `
+uniform float uSize;
+attribute vec3 aColor;
+varying vec3 vColor;
+void main() {
+  vColor = aColor;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  gl_PointSize = uSize;
+}`;
+
+const COLLAR_FRAGMENT_SHADER = `
+varying vec3 vColor;
+void main() {
+  vec2 p = gl_PointCoord - vec2(0.5);
+  if (dot(p, p) > 0.25) discard;
+  gl_FragColor = vec4(vColor, 1.0);
+  #include <colorspace_fragment>
+}`;
 
 function isPoint(point: BlastHolePoint): point is readonly [number, number, number] {
   return Array.isArray(point) && point.length === 3 && point.every(Number.isFinite);
@@ -102,6 +127,23 @@ export function getBlastHoleLocalCollar(
   return [hole.collar[0] - centerX, hole.collar[2] - centerZ, -(hole.collar[1] - centerY)];
 }
 
+export function buildBlastHoleCollarColors(
+  collarHoles: readonly BlastHole3D[],
+  completeCollarColor: THREE.ColorRepresentation,
+  collarOnlyColor: THREE.ColorRepresentation,
+  colorCollars = true,
+): Float32Array {
+  const colors = new Float32Array(collarHoles.length * 3);
+  const color = new THREE.Color();
+  for (let index = 0; index < collarHoles.length; index += 1) {
+    color.set(getBlastHoleCollarColor(collarHoles[index]!, completeCollarColor, collarOnlyColor, colorCollars));
+    colors[index * 3] = color.r;
+    colors[index * 3 + 1] = color.g;
+    colors[index * 3 + 2] = color.b;
+  }
+  return colors;
+}
+
 export function buildBlastHoleGeometry(
   holes: readonly BlastHole3D[],
   center: readonly [number, number, number] = [0, 0, 0],
@@ -109,34 +151,31 @@ export function buildBlastHoleGeometry(
   const linePositions: number[] = [];
   const lineColors: number[] = [];
   const collarPositions: number[] = [];
-  const markerBatches = new Map<string, { holes: BlastHole3D[]; positions: number[] }>();
+  const collarHoles: BlastHole3D[] = [];
   let completeCount = 0;
   let collarOnlyCount = 0;
   let excludedCount = 0;
+  const lineColor = new THREE.Color();
+  const [centerX, centerY, centerZ] = center;
+  const toLocal = (point: readonly [number, number, number]): [number, number, number] => [
+    point[0] - centerX,
+    point[2] - centerZ,
+    -(point[1] - centerY),
+  ];
 
   for (const hole of holes) {
     if (!isPoint(hole.collar)) {
       excludedCount += 1;
       continue;
     }
-
-    const [centerX, centerY, centerZ] = center;
-    const toLocal = (point: readonly [number, number, number]): [number, number, number] => [
-      point[0] - centerX,
-      point[2] - centerZ,
-      -(point[1] - centerY),
-    ];
     const localCollar = toLocal(hole.collar);
-    collarPositions.push(...localCollar);
-    const cellKey = localCollar.map((coordinate) => Math.floor(coordinate / BLAST_HOLE_PICKING_CELL_SIZE_M)).join(':');
-    const batch = markerBatches.get(cellKey) ?? { holes: [], positions: [] };
-    batch.holes.push(hole);
-    batch.positions.push(...localCollar);
-    markerBatches.set(cellKey, batch);
+    collarPositions.push(localCollar[0], localCollar[1], localCollar[2]);
+    collarHoles.push(hole);
     if (isPoint(hole.toe)) {
-      linePositions.push(...toLocal(hole.collar), ...toLocal(hole.toe));
-      const color = new THREE.Color(hole.color ?? '#969696');
-      lineColors.push(color.r, color.g, color.b, color.r, color.g, color.b);
+      const localToe = toLocal(hole.toe);
+      linePositions.push(localCollar[0], localCollar[1], localCollar[2], localToe[0], localToe[1], localToe[2]);
+      lineColor.set(hole.color ?? '#969696');
+      lineColors.push(lineColor.r, lineColor.g, lineColor.b, lineColor.r, lineColor.g, lineColor.b);
       completeCount += 1;
     } else {
       collarOnlyCount += 1;
@@ -147,22 +186,45 @@ export function buildBlastHoleGeometry(
     linePositions: new Float32Array(linePositions),
     lineColors: new Float32Array(lineColors),
     collarPositions: new Float32Array(collarPositions),
-    markerBatches: Array.from(markerBatches.values(), (batch) => ({
-      holes: batch.holes,
-      positions: new Float32Array(batch.positions),
-    })),
+    collarHoles,
     completeCount,
     collarOnlyCount,
     excludedCount,
   };
 }
 
+function createPointsGeometry(positions: Float32Array, colors: Float32Array): THREE.BufferGeometry {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+  return geometry;
+}
+
+function createCollarMaterial(sizePx: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: { uSize: { value: sizePx } },
+    vertexShader: COLLAR_VERTEX_SHADER,
+    fragmentShader: COLLAR_FRAGMENT_SHADER,
+  });
+}
+
+function readMaxPointSize(gl: THREE.WebGLRenderer | undefined): number {
+  try {
+    const context = gl?.getContext?.();
+    const range = context?.getParameter(context.ALIASED_POINT_SIZE_RANGE) as ArrayLike<number> | null | undefined;
+    return range && Number.isFinite(range[1]) ? range[1]! : Infinity;
+  } catch {
+    return Infinity;
+  }
+}
+
 export function BlastHolesLayer({
   holes,
   center,
   visible = true,
-  collarRadius = 0.35,
-  trajectoryColor = '#f59e0b',
+  collarSizePx = BLAST_COLLAR_SIZE_PX,
+  trajectoryWidthPx = BLAST_TRAJECTORY_WIDTH_PX,
+  trajectoryColor = '#969696',
   completeCollarColor = '#f97316',
   collarOnlyColor = '#38bdf8',
   selectedKey = null,
@@ -171,108 +233,101 @@ export function BlastHolesLayer({
   colorTrajectories = false,
   colorCollars = true,
 }: BlastHolesLayerProps) {
+  const get = useThree((state) => state.get);
+  const size = useThree((state) => state.size);
+  const gl = useThree((state) => state.gl);
+  const pixelRatio = useThree((state) => state.viewport?.dpr) ?? 1;
   const data = useMemo(() => buildBlastHoleGeometry(holes, center), [holes, center]);
   const selectedPosition = useMemo(() => getBlastHoleLocalCollar(holes, selectedKey, center), [holes, selectedKey, center]);
-  const lineGeometry = useMemo(() => {
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(data.linePositions, 3));
-    geometry.setAttribute('color', new THREE.BufferAttribute(data.lineColors, 3));
-    return geometry;
-  }, [data.linePositions, data.lineColors]);
-  const markerGeometry = useMemo(() => {
-    const geometry = new THREE.SphereGeometry(1, 6, 4);
-    return geometry;
-  }, []);
+  const maxPointSize = useMemo(() => readMaxPointSize(gl), [gl]);
+  const collarDevicePx = getBlastPointSizePx(collarSizePx, pixelRatio, maxPointSize);
+  const haloDevicePx = getBlastPointSizePx(Math.max(BLAST_COLLAR_HALO_SIZE_PX, collarSizePx + 8), pixelRatio, maxPointSize);
 
-  useEffect(() => () => lineGeometry.dispose(), [lineGeometry]);
-  useEffect(() => () => markerGeometry.dispose(), [markerGeometry]);
+  const collarGeometry = useMemo(() => createPointsGeometry(
+    data.collarPositions,
+    buildBlastHoleCollarColors(data.collarHoles, completeCollarColor, collarOnlyColor, colorCollars),
+  ), [data, completeCollarColor, collarOnlyColor, colorCollars]);
+  const collarMaterial = useMemo(() => createCollarMaterial(collarDevicePx), [collarDevicePx]);
+  const haloGeometry = useMemo(() => {
+    if (!selectedPosition) return null;
+    const color = new THREE.Color(selectedColor);
+    return createPointsGeometry(new Float32Array(selectedPosition), new Float32Array([color.r, color.g, color.b]));
+  }, [selectedPosition, selectedColor]);
+  const haloMaterial = useMemo(() => {
+    const material = createCollarMaterial(haloDevicePx);
+    material.depthTest = false;
+    material.depthWrite = false;
+    return material;
+  }, [haloDevicePx]);
+
+  const lines = useMemo(() => {
+    if (data.linePositions.length === 0) return null;
+    const geometry = new LineSegmentsGeometry();
+    geometry.setPositions(data.linePositions);
+    if (colorTrajectories) geometry.setColors(data.lineColors);
+    const material = new LineMaterial({
+      color: new THREE.Color(trajectoryColor).getHex(),
+      vertexColors: colorTrajectories,
+      transparent: true,
+      opacity: colorTrajectories ? 0.78 : BLAST_TRAJECTORY_OPACITY,
+      depthWrite: false,
+    });
+    const object = new LineSegments2(geometry, material);
+    object.raycast = () => undefined;
+    object.frustumCulled = false;
+    return object;
+  }, [data, colorTrajectories, trajectoryColor]);
+
+  useEffect(() => {
+    if (!lines) return;
+    lines.material.linewidth = trajectoryWidthPx * pixelRatio;
+    lines.material.resolution.set(size.width * pixelRatio, size.height * pixelRatio);
+  }, [lines, trajectoryWidthPx, pixelRatio, size.width, size.height]);
+
+  useEffect(() => () => collarGeometry.dispose(), [collarGeometry]);
+  useEffect(() => () => collarMaterial.dispose(), [collarMaterial]);
+  useEffect(() => () => haloGeometry?.dispose(), [haloGeometry]);
+  useEffect(() => () => haloMaterial.dispose(), [haloMaterial]);
+  useEffect(() => () => {
+    lines?.geometry.dispose();
+    lines?.material.dispose();
+  }, [lines]);
+
+  const collarsRef = useRef<THREE.Points>(null);
+  const viewProjection = useMemo(() => new THREE.Matrix4(), []);
+  const raycastCollars = useCallback((raycaster: THREE.Raycaster, intersects: THREE.Intersection[]) => {
+    const { pointer, size: viewSize, camera } = get();
+    viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    const pick = pickBlastHoleCollar(
+      data.collarPositions, viewProjection.elements, pointer.x, pointer.y,
+      viewSize.width, viewSize.height, BLAST_COLLAR_PICK_RADIUS_PX,
+    );
+    const object = collarsRef.current;
+    if (!pick || !object) return;
+    const offset = pick.index * 3;
+    const point = new THREE.Vector3(data.collarPositions[offset], data.collarPositions[offset + 1], data.collarPositions[offset + 2]);
+    intersects.push({ distance: raycaster.ray.origin.distanceTo(point) * 0.995, point, object, index: pick.index });
+  }, [get, data, viewProjection]);
 
   if (!visible) return null;
   return (
     <group name="blast-holes-layer">
-      {data.linePositions.length > 0 && (
-        <lineSegments geometry={lineGeometry}>
-          <lineBasicMaterial color={colorTrajectories ? '#ffffff' : trajectoryColor} vertexColors={colorTrajectories} transparent opacity={0.78} />
-        </lineSegments>
+      {lines && <primitive object={lines} name="blast-hole-trajectories" renderOrder={1} />}
+      {haloGeometry && (
+        <points name="blast-hole-selection-halo" geometry={haloGeometry} material={haloMaterial} renderOrder={2} frustumCulled={false} raycast={() => undefined} />
       )}
-      {data.markerBatches.map((batch, index) => (
-        <BlastHoleMarkerBatch
-          key={`${index}-${batch.holes[0]?.key ?? 'empty'}`}
-          batch={batch}
-          geometry={markerGeometry}
-          collarRadius={collarRadius}
-          completeCollarColor={completeCollarColor}
-          collarOnlyColor={collarOnlyColor}
-          colorCollars={colorCollars}
-          onSelect={onSelect}
+      {data.collarPositions.length > 0 && (
+        <points
+          ref={collarsRef}
+          name="blast-hole-collars"
+          geometry={collarGeometry}
+          material={collarMaterial}
+          renderOrder={3}
+          frustumCulled={false}
+          raycast={raycastCollars}
+          onClick={(event) => handleBlastHoleInstanceSelection(data.collarHoles, event.index, onSelect, () => event.stopPropagation())}
         />
-      ))}
-      {selectedPosition && (
-        <mesh
-          name="blast-hole-selection-halo"
-          geometry={markerGeometry}
-          position={selectedPosition}
-          scale={collarRadius * SELECTION_HALO_SCALE}
-          raycast={() => undefined}
-        >
-          <meshBasicMaterial color={selectedColor} side={THREE.BackSide} />
-        </mesh>
       )}
     </group>
-  );
-}
-
-interface BlastHoleMarkerBatchProps {
-  batch: BlastHoleMarkerBatchData;
-  geometry: THREE.SphereGeometry;
-  collarRadius: number;
-  completeCollarColor: THREE.ColorRepresentation;
-  collarOnlyColor: THREE.ColorRepresentation;
-  colorCollars: boolean;
-  onSelect?: (key: string) => void;
-}
-
-function BlastHoleMarkerBatch({
-  batch,
-  geometry,
-  collarRadius,
-  completeCollarColor,
-  collarOnlyColor,
-  colorCollars,
-  onSelect,
-}: BlastHoleMarkerBatchProps) {
-  const instancedRef = useRef<THREE.InstancedMesh>(null);
-
-  useEffect(() => {
-    const mesh = instancedRef.current;
-    if (!mesh) return;
-    const matrix = new THREE.Matrix4();
-    const color = new THREE.Color();
-    for (let index = 0; index < batch.holes.length; index += 1) {
-      const hole = batch.holes[index]!;
-      const positionOffset = index * 3;
-      matrix.makeScale(collarRadius, collarRadius, collarRadius);
-      matrix.setPosition(
-        batch.positions[positionOffset]!,
-        batch.positions[positionOffset + 1]!,
-        batch.positions[positionOffset + 2]!,
-      );
-      mesh.setMatrixAt(index, matrix);
-      color.set(getBlastHoleCollarColor(hole, completeCollarColor, collarOnlyColor, colorCollars));
-      mesh.setColorAt(index, color);
-    }
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    mesh.computeBoundingSphere();
-  }, [batch, collarRadius, completeCollarColor, collarOnlyColor, colorCollars]);
-
-  return (
-    <instancedMesh
-      ref={instancedRef}
-      args={[geometry, undefined, batch.holes.length]}
-      onClick={(event) => handleBlastHoleInstanceSelection(batch.holes, event.instanceId, onSelect, () => event.stopPropagation())}
-    >
-      <meshBasicMaterial />
-    </instancedMesh>
   );
 }

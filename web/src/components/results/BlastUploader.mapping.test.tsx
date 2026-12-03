@@ -341,4 +341,74 @@ describe('<BlastUploader /> mapping contract', () => {
     fireEvent.change(screen.getByTestId('map-X'), { target: { value: 'Y' } });
     expect(reset).not.toHaveBeenCalled();
   });
+
+  it('offers the total charge target and suggests it for a legacy kilos header', async () => {
+    mockPreview.mockResolvedValue(previewResponse({
+      headers: [...HEADERS, 'Kilos_Cargados', 'Kg_Col'],
+      suggested_mapping: { Incl: 'Inclinacion_real', Az: 'Azimuth_real', X: 'X', Y: 'Y', Z_collar: 'Z_collar', Len: 'longitud_real', Kilos_Cargados_real: 'Kilos_Cargados' },
+      confidence: { Kilos_Cargados_real: { kind: 'exact', score: 1 } },
+    }));
+    render(<BlastUploader />);
+    pickCsv();
+    await waitFor(() => expect(screen.getByTestId('blast-import-mapper')).toBeInTheDocument());
+    expect(screen.getByTestId('map-Kilos_Cargados_real')).toHaveValue('Kilos_Cargados');
+    expect(screen.getByText('Carga total (kg)')).toBeInTheDocument();
+    expect(screen.queryByTestId('charge-total-warning')).not.toBeInTheDocument();
+  });
+
+  it('warns without blocking when kilos are assigned to column charge and no total resolves', async () => {
+    mockPreview.mockResolvedValue(previewResponse({ headers: [...HEADERS, 'Kg_Col'] }));
+    render(<BlastUploader />);
+    pickCsv();
+    await waitFor(() => expect(screen.getByTestId('blast-import-mapper')).toBeInTheDocument());
+    expect(screen.queryByTestId('charge-total-warning')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByTestId('map-Carga_Columna_kg'), { target: { value: 'Kg_Col' } });
+    const warning = screen.getByTestId('charge-total-warning');
+    expect(warning).toHaveTextContent('Asignaste kilos a «Carga de columna» y no hay «Carga total (kg)»: el factor de carga y la energía no se calcularán. Si esa columna es la carga total del pozo, asígnala a «Carga total (kg)».');
+    completeGeometry();
+    fireEvent.click(screen.getByTestId('mapping-confirmed'));
+    fireEvent.click(screen.getByTestId('spatial-reference-confirmed'));
+    fireEvent.click(screen.getByTestId('geometry-confirmed'));
+    expect(screen.getByTestId('blast-upload-submit')).not.toBeDisabled();
+    fireEvent.change(screen.getByTestId('map-Kilos_Cargados_real'), { target: { value: 'Kg_Col' } });
+    expect(screen.getByTestId('blast-upload-submit')).toBeDisabled();
+    fireEvent.change(screen.getByTestId('map-Carga_Columna_kg'), { target: { value: '' } });
+    expect(screen.queryByTestId('charge-total-warning')).not.toBeInTheDocument();
+  });
+
+  it('does not warn when the total charge is mapped or a legacy kilos header stays available', async () => {
+    mockPreview.mockResolvedValue(previewResponse({ headers: [...HEADERS, 'Kg_Col', 'Carga_kg'] }));
+    render(<BlastUploader />);
+    pickCsv();
+    await waitFor(() => expect(screen.getByTestId('blast-import-mapper')).toBeInTheDocument());
+    fireEvent.change(screen.getByTestId('map-Carga_Fondo_kg'), { target: { value: 'Kg_Col' } });
+    expect(screen.queryByTestId('charge-total-warning')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByTestId('map-Carga_Fondo_kg'), { target: { value: 'Carga_kg' } });
+    expect(screen.getByTestId('charge-total-warning')).toHaveTextContent('«Carga de fondo»');
+    fireEvent.change(screen.getByTestId('map-Kilos_Cargados_real'), { target: { value: 'Kg_Col' } });
+    expect(screen.queryByTestId('charge-total-warning')).not.toBeInTheDocument();
+  });
+
+  it('rejects the same source column for total and column charge', async () => {
+    mockPreview.mockResolvedValue(previewResponse({ headers: [...HEADERS, 'Kg_Col'] }));
+    render(<BlastUploader />);
+    pickCsv();
+    await waitFor(() => expect(screen.getByTestId('blast-import-mapper')).toBeInTheDocument());
+    fireEvent.change(screen.getByTestId('map-Kilos_Cargados_real'), { target: { value: 'Kg_Col' } });
+    fireEvent.change(screen.getByTestId('map-Carga_Columna_kg'), { target: { value: 'Kg_Col' } });
+    expect(screen.getByText('Cada columna del archivo debe asignarse a un solo campo.')).toBeInTheDocument();
+    expect(screen.getByTestId('blast-upload-submit')).toBeDisabled();
+  });
+
+  it('shows the backend charge warning after the import', async () => {
+    const warning = { warning_code: 'CHARGE_TOTAL_UNMAPPED', message: 'Asignaste kilos a «Carga de columna» y no hay «Carga total (kg)»: aviso servidor.' };
+    mockUpload({
+      isSuccess: true,
+      data: { n_holes: 3, n_rows_skipped: 0, n_rows_loaded: 3, event_warnings: [warning], blocking_errors: [], rejected_rows: [], accepted_rows: [{}, {}, {}], processing_summary: {}, geometry_configuration: {}, spatial_diagnostics: {} },
+    });
+    render(<BlastUploader />);
+    pickCsv();
+    await waitFor(() => expect(screen.getByTestId('blast-import-mapper')).toBeInTheDocument());
+    expect(screen.getByTestId('event-warning-messages')).toHaveTextContent('aviso servidor');
+  });
 });

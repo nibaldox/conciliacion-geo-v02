@@ -2,6 +2,7 @@ import { SECTION_DEPENDENT_QUERY_KEYS } from '../stores/aiChat';
 import { useQuery, useQueries, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useCallback, useRef, useState } from 'react';
 import client, { getSessionId } from './client';
+import { invalidateInstabilityInputs, maskInstabilityCrossing } from './instabilities';
 import { GEOMETRY_CONFIGURATION_VERSION } from './types';
 import { useSession, DEMO_MESH_IDS, type DemoData } from '../stores/session';
 import { PROCESS_MUTATION_KEY } from './queryKeys';
@@ -100,6 +101,20 @@ export function invalidateSectionDependents(
   }
 }
 
+/**
+ * Shared lifecycle for every mutation that changes the inputs of the
+ * instability advisory (sections, results/reconciliation, process, meshes or
+ * settings). While the mutation is pending the cached CURRENT crossing is
+ * masked, and a failed mutation refreshes the authoritative GET instead of
+ * leaving a locally-stale snapshot displayed as vigente.
+ */
+function instabilityInputLifecycle(qc: QueryClient) {
+  return {
+    onMutate: () => maskInstabilityCrossing(qc),
+    onError: () => invalidateInstabilityInputs(qc),
+  };
+}
+
 // Loop-based min/max: Math.min(...xs) spread throws RangeError past
 // ~100-150K elements, and real meshes routinely exceed that.
 function safeMin(xs: number[]): number {
@@ -153,6 +168,7 @@ export function useMeshInfo(meshId: string | null) {
 export function useUploadMesh() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: ({ file, type }: { file: File; type: 'design' | 'topo' }): Promise<UploadResponse> => {
       const fd = new FormData();
       fd.append('file', file);
@@ -167,6 +183,7 @@ export function useUploadMesh() {
       // Una topografía subida reemplaza a la local: la barra lateral debe dejar de
       // mostrar el nombre local y «En este navegador».
       if (variables.type === 'topo') qc.invalidateQueries({ queryKey: ['recent-sessions'] });
+      invalidateInstabilityInputs(qc);
       invalidateSectionDependents(qc, { force: true });
     },
   });
@@ -189,6 +206,7 @@ export function useInspectDxf() {
 export function useConfirmDxf() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: ({ uploadId, layers, units }: { uploadId: string; layers: string[]; units: number }): Promise<UploadResponse & { import_report: DxfImportReport }> =>
       client.post(`/meshes/dxf/confirm`, { upload_id: uploadId, layers, units }).then((response) => response.data),
     onSuccess: () => {
@@ -196,6 +214,7 @@ export function useConfirmDxf() {
       // La confirmación no trae el tipo de malla: puede ser la topografía que reemplaza
       // a la local, así que se invalida siempre (consulta liviana).
       qc.invalidateQueries({ queryKey: ['recent-sessions'] });
+      invalidateInstabilityInputs(qc);
       invalidateSectionDependents(qc, { force: true });
     },
   });
@@ -311,6 +330,7 @@ export function useHorizontalDeviationMesh(
 export function useDeleteMesh() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: async (meshId: string) => {
       if (!isLocalMeshId(meshId)) {
         return client.delete(`/meshes/${meshId}`).then(r => r.data);
@@ -328,6 +348,7 @@ export function useDeleteMesh() {
     },
     onSuccess: (_data, meshId) => {
       qc.invalidateQueries({ queryKey: ['meshes'] });
+      invalidateInstabilityInputs(qc);
       invalidateSectionDependents(qc, { force: true });
       if (isLocalMeshId(meshId)) {
         // `horizontal-deviation-mesh` ya lo cubre `invalidateSectionDependents`; las
@@ -416,6 +437,7 @@ export function useSections() {
 export function useAutoSections() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: (params: SectionAutoParams) =>
       client.post<{ sections: SectionResponse[] }>('/sections/auto', params).then(r => r.data),
     onSuccess: () => invalidateSectionDependents(qc),
@@ -425,6 +447,7 @@ export function useAutoSections() {
 export function useManualSections() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: (sections: SectionCreate[]) =>
       client.post<{ sections: SectionResponse[] }>('/sections/manual', sections).then(r => r.data),
     onSuccess: () => invalidateSectionDependents(qc),
@@ -434,6 +457,7 @@ export function useManualSections() {
 export function useClickSection() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: (params: SectionClickParams) =>
       client.post<{ section: SectionResponse; total: number }>('/sections/click', params).then(r => r.data),
     onSuccess: () => invalidateSectionDependents(qc),
@@ -443,6 +467,7 @@ export function useClickSection() {
 export function useFileSections() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: ({ file, ...params }: { file: File; spacing: number; length: number; length_up?: number; length_down?: number; sector: string; az_mode: string }) => {
       const fd = new FormData();
       fd.append('file', file);
@@ -460,6 +485,7 @@ export function useFileSections() {
 export function useUpdateSection() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: ({ id, ...data }: { id: string } & SectionCreate) =>
       client.put(`/sections/${id}`, data).then(r => r.data),
     onSuccess: () => invalidateSectionDependents(qc),
@@ -469,6 +495,7 @@ export function useUpdateSection() {
 export function useDeleteSection() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: (id: string) => client.delete(`/sections/${id}`).then(r => r.data),
     onSuccess: () => invalidateSectionDependents(qc),
   });
@@ -477,6 +504,7 @@ export function useDeleteSection() {
 export function useClearSections() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: () => client.delete('/sections').then(r => r.data),
     onSuccess: () => invalidateSectionDependents(qc),
   });
@@ -490,6 +518,7 @@ export { PROCESS_MUTATION_KEY };
 export function useProcess() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationKey: PROCESS_MUTATION_KEY,
     mutationFn: async (settings: ProcessSettings & { tolerances?: Tolerances }) => {
       // Topo local: los perfiles se calculan en el navegador; se suben antes de
@@ -509,6 +538,7 @@ export function useProcess() {
       // El mapa de calor depende de la resolución y los umbrales con que se reprocesó.
       qc.invalidateQueries({ queryKey: ['horizontal-deviation-mesh'] });
       qc.invalidateQueries({ queryKey: ['export-levels'] });
+      invalidateInstabilityInputs(qc);
     },
   });
 }
@@ -614,12 +644,14 @@ export function useSectionProfiles(sectionIds: readonly string[]) {
 export function useUpdateReconciled() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     mutationFn: ({ sectionId, benches }: { sectionId: string; benches: BenchParams[] }) =>
       client.put(`/process/results/${sectionId}/reconciled`, benches).then(r => r.data),
     onSuccess: (_, vars) => {
       qc.invalidateQueries({ queryKey: ['profile', vars.sectionId] });
       qc.invalidateQueries({ queryKey: ['results'] });
       qc.invalidateQueries({ queryKey: ['export-levels'] });
+      invalidateInstabilityInputs(qc);
     },
   });
 }
@@ -1133,6 +1165,7 @@ export function useSettings() {
 export function useUpdateSettings() {
   const qc = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(qc),
     // Accepts a full SettingsResponse or a partial SettingsUpdate so callers
     // can PATCH a single block (e.g. `{ blast: {...} }`) without resending
     // the others — the router merges only the blocks actually present.
@@ -1140,6 +1173,7 @@ export function useUpdateSettings() {
       client.put('/settings', settings).then(r => r.data),
     onSuccess: (_data, settings) => {
       qc.invalidateQueries({ queryKey: ['settings'] });
+      invalidateInstabilityInputs(qc);
       // Resolución y umbrales cambian perfiles y mapa de calor: sin esto siguen sirviendo la
       // resolución anterior (staleTime del mapa). Con topo local, el refetch del mapa pasa una
       // vez por `withHeatmapStations`; invalidar no añade reintentos ni bucles.
@@ -1243,6 +1277,7 @@ export function useGenerateAIStream() {
 export function useCurveSection() {
   const queryClient = useQueryClient();
   return useMutation({
+    ...instabilityInputLifecycle(queryClient),
     mutationFn: async (params: SectionCurveParams) => {
       const { demoMode, demoData, designMeshId } = useSession.getState();
       // Only skip the API call if the user is actually using demo meshes

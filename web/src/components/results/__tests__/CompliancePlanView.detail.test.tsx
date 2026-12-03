@@ -7,6 +7,10 @@ import { CompliancePlanView } from '../CompliancePlanView';
 import { PLAN_DETAIL_DEBOUNCE_MS } from '../planGeometry';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock('../../../api/instabilities', () => ({
+  useInstabilityFiles: () => ({ data: null, isFetching: false, isError: false }),
+  useInstabilityOverlay: () => ({ data: null, isFetching: false, isError: false }),
+}));
 vi.mock('../../../stores/session', () => ({ useSession: (selector: (state: { topoMeshId: string; guideCurve: null }) => unknown) => selector({ topoMeshId: 'mesh', guideCurve: null }) }));
 // Una malla nueva por prueba: la imagen general se comparte por objeto `vertices`.
 const mesh = vi.hoisted(() => ({ current: null as unknown }));

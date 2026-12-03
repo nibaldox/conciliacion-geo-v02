@@ -14,10 +14,12 @@ import { planColor, planStatusStrokeDash, sectionParameterPassRate, sectionScore
 
 export type { PlanColorBy, PlanStatusKey } from './planColors';
 
+import { INSTABILITY_PLAN_COLOR, INSTABILITY_PLAN_LEGEND_TITLE_KEY, InstabilityPlanOverlay, useInstabilityPlanPolygons } from './InstabilityPlanOverlay';
 import { PlanSurfaceImage } from './PlanSurfaceImage';
 import { PLAN_VIEW_MAX_FACES, createPlanProjection, useSurfaceRaster, projectPlanPoint, sectionPlanPoints, planBounds, planVisibleFrame, type PlanViewFrame, type Projection } from './planGeometry';
 
 export { createPlanProjection, projectPlanPoint } from './planGeometry';
+export { INSTABILITY_PLAN_COLOR, INSTABILITY_PLAN_LEGEND_TITLE_KEY, useInstabilityPlanPolygons } from './InstabilityPlanOverlay';
 
 function StatusLegendItem({ status, label }: { status: PlanStatusKey; label: string }) {
   const dasharray = planStatusStrokeDash(status);
@@ -94,6 +96,9 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
   const enterSection = useCallback((name: string, event: React.MouseEvent<SVGGElement>) => { moveTooltip(event); setHovered(name); }, [moveTooltip]);
   const leaveSection = useCallback(() => setHovered(null), []);
   const [view, setView] = useState({ x: 0, y: 0, zoom: 1 });
+  // Independent informational layer: never tied to fullSurface, colorBy or the
+  // section status filters. Defaults to visible like the 3D instability layer.
+  const [showInstabilityPlan, setShowInstabilityPlan] = useState(true);
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const suppressClick = useRef(false);
   const selectSection = useCallback((name: string, enabled: boolean, keyboard: boolean) => { if (enabled && (keyboard || !suppressClick.current)) onSelectSection?.(name); if (!keyboard) suppressClick.current = false; }, [onSelectSection]);
@@ -127,6 +132,8 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
   const { data: vertices, isLoading, error } = useMeshVertices(topoMeshId, PLAN_VIEW_MAX_FACES);
   const { data: sections } = useSections();
   const names = new Set(results.map((row) => row.section));
+  const instabilityPolygons = useInstabilityPlanPolygons();
+  const hasInstabilityPlan = instabilityPolygons?.some((polygon) => polygon.plan_parts.length > 0) ?? false;
   const frameNames = new Set((frameResults ?? results).map((row) => row.section));
   const requestedNames = new Set([...names, ...frameNames]);
   const profileSections = sections?.filter((section) => requestedNames.has(section.name)) ?? [];
@@ -137,6 +144,7 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
   const frameBounds = planBounds(frameLines.flatMap((line) => line.points));
   const [xMin, yMin, xMax, yMax] = frameBounds ?? [];
   const projection = useMemo(() => vertices ? createPlanProjection(vertices, !fullSurface && xMin !== undefined && yMin !== undefined && xMax !== undefined && yMax !== undefined ? [[xMin, yMin], [xMax, yMax]] : [], variant === 'panel') : null, [vertices, fullSurface, xMin, yMin, xMax, yMax, variant]);
+  const projectInstabilityPoint = useCallback((x: number, y: number): [number, number] => projection ? projectPlanPoint(x, y, projection) : [0, 0], [projection]);
   // Solo la variante hero tiene zoom: con zoom > PLAN_DETAIL_MIN_ZOOM la imagen de detalle cubre el área visible.
   const detailFrame = useMemo<PlanViewFrame | null>(() => variant === 'hero' ? planVisibleFrame({ x: view.x, y: view.y, zoom: view.zoom, panelWidth: panel.width, panelHeight: panel.height, devicePixelRatio: panel.ratio }) : null, [variant, view, panel]);
   const raster = useSurfaceRaster(vertices, projection, detailFrame);
@@ -198,6 +206,7 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
           onPointerMove={move} onPointerUp={() => { suppressClick.current = drag.current?.moved ?? false; drag.current = null; }} onPointerCancel={() => { drag.current = null; }}
           onClick={() => { if (!suppressClick.current) onSelectSection?.(null); suppressClick.current = false; }}>
           <PlanSurfaceImage placement={raster} width={1000} height={600} />
+          {instabilityPolygons && instabilityPolygons.length > 0 && <InstabilityPlanOverlay polygons={instabilityPolygons} transform={projectInstabilityPoint} visible={showInstabilityPlan} />}
           {lines.map(({ section }) => {
             const values = sectionValues.get(section.name)!;
             const { status, color } = values;
@@ -216,9 +225,15 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
         </svg>
         {hovered && activeName && <div ref={tooltipRef} role="tooltip" className="pointer-events-none absolute z-10 bg-surface-raised p-2 text-xs text-text-primary" style={{ left: tooltipPosition.current.x + 12, top: tooltipPosition.current.y + 12 }}><div>{activeName}</div><div>{activeStatus === 'UNKNOWN' ? t('plan_view.no_score') : t('status.' + activeStatus.toLowerCase())}</div><div>{t('plan_view.score')}: {activeScore == null ? '—' : `${formatLocaleNumber(activeScore, language, 1)} /100`}</div></div>}
       </>}
-      <div className="absolute left-2 top-2 bg-surface-raised"><SegmentedControl label={t('plan_view.title')} options={[{ value: 'evaluated', label: t('plan_view.evaluated_area') }, { value: 'full', label: t('plan_view.full_surface') }]} value={fullSurface ? 'full' : 'evaluated'} onChange={(value) => setFullSurface(value === 'full')} /></div>
+      <div className="absolute left-2 top-2 flex flex-col items-start gap-1 bg-surface-raised">
+        <SegmentedControl label={t('plan_view.title')} options={[{ value: 'evaluated', label: t('plan_view.evaluated_area') }, { value: 'full', label: t('plan_view.full_surface') }]} value={fullSurface ? 'full' : 'evaluated'} onChange={(value) => setFullSurface(value === 'full')} />
+        {hasInstabilityPlan && <label className="flex cursor-pointer items-center gap-2 px-1 text-xs text-text-primary">
+          <input type="checkbox" data-testid="instability-plan-toggle" checked={showInstabilityPlan} onChange={(event) => setShowInstabilityPlan(event.target.checked)} />
+          <span>{t('instability.showPlan')}</span>
+        </label>}
+      </div>
       <div className="absolute right-2 top-2 flex flex-col bg-surface-raised text-text-primary">{([['zoom_in', '+', () => zoomAt(view.zoom * 1.5)], ['zoom_out', '−', () => zoomAt(view.zoom / 1.5)], ['zoom_reset', '↺', () => setView({ x: 0, y: 0, zoom: 1 })]] as const).map(([key, label, action]) => <button key={key} type="button" aria-label={t(`plan_view.${key}`)} className="h-8 w-8" onClick={action}>{label}</button>)}</div>
-      <div className="absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-3 whitespace-nowrap bg-surface-raised px-2.5 py-1 text-xs text-text-muted">{colorBy === 'status' ? <>{([['CUMPLE', 'passing'], ['NO_CUMPLE', 'failing'], ['UNKNOWN', 'no_score']] as const).map(([status, label]) => <StatusLegendItem status={status} label={t(`plan_view.${label}`)} key={status} />)}</> : <><span className="font-medium text-text-secondary">{t(`plan_view.scale_${colorBy}`)}</span><span>{colorBy === 'score' ? '0' : '0 %'}</span><span aria-label={t('plan_view.color_scale')} className="h-2 w-32" style={{ background: 'linear-gradient(to right, #eb485d, #e68f19, #39ab60)' }} /><span>{colorBy === 'score' ? '100' : '100 %'}</span></>}</div>
+      <div className="absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-3 whitespace-nowrap bg-surface-raised px-2.5 py-1 text-xs text-text-muted">{colorBy === 'status' ? <>{([['CUMPLE', 'passing'], ['NO_CUMPLE', 'failing'], ['UNKNOWN', 'no_score']] as const).map(([status, label]) => <StatusLegendItem status={status} label={t(`plan_view.${label}`)} key={status} />)}</> : <><span className="font-medium text-text-secondary">{t(`plan_view.scale_${colorBy}`)}</span><span>{colorBy === 'score' ? '0' : '0 %'}</span><span aria-label={t('plan_view.color_scale')} className="h-2 w-32" style={{ background: 'linear-gradient(to right, #eb485d, #e68f19, #39ab60)' }} /><span>{colorBy === 'score' ? '100' : '100 %'}</span></>}{hasInstabilityPlan && showInstabilityPlan && <span className="flex items-center gap-1.5"><span aria-hidden="true" className="inline-block h-2 w-2" style={{ backgroundColor: INSTABILITY_PLAN_COLOR }} />{t(INSTABILITY_PLAN_LEGEND_TITLE_KEY)}</span>}</div>
     </div>;
   }
   return (
@@ -228,20 +243,29 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
       title={t('plan_view.title')}
       info={<InfoTip label={t('dashboard.kpi.how_calculated', { defaultValue: '¿Cómo se calcula?' })}>{t('plan_view.description')}</InfoTip>}
       actions={(
-        <SegmentedControl
-          label={t('plan_view.title')}
-          options={[
-            { value: 'evaluated', label: t('plan_view.evaluated_area') },
-            { value: 'full', label: t('plan_view.full_surface') },
-          ]}
-          value={fullSurface ? 'full' : 'evaluated'}
-          onChange={(value) => setFullSurface(value === 'full')}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          <SegmentedControl
+            label={t('plan_view.title')}
+            options={[
+              { value: 'evaluated', label: t('plan_view.evaluated_area') },
+              { value: 'full', label: t('plan_view.full_surface') },
+            ]}
+            value={fullSurface ? 'full' : 'evaluated'}
+            onChange={(value) => setFullSurface(value === 'full')}
+          />
+          {hasInstabilityPlan && (
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-text-primary">
+              <input type="checkbox" data-testid="instability-plan-toggle" checked={showInstabilityPlan} onChange={(event) => setShowInstabilityPlan(event.target.checked)} />
+              <span>{t('instability.showPlan')}</span>
+            </label>
+          )}
+        </div>
       )}
     >
       {loading ? <div className="flex aspect-[5/3] items-center justify-center"><Spinner /></div> : error || !projection || !lines.length ? <p className="flex aspect-[5/3] items-center justify-center text-sm text-text-muted">{t('plan_view.unavailable')}</p> : (
         <svg viewBox="0 0 1000 600" role="img" aria-label={t('plan_view.title')} className="w-full rounded-md bg-surface-sunken" style={{ maxHeight: 620 }}>
           <PlanSurfaceImage placement={raster} width={1000} height={600} />
+          {instabilityPolygons && instabilityPolygons.length > 0 && <InstabilityPlanOverlay polygons={instabilityPolygons} transform={projectInstabilityPoint} visible={showInstabilityPlan} />}
           {Array.from({ length: 5 }, (_, index) => {
             const x = projection.xMin + (projection.xMax - projection.xMin) * index / 4;
             const y = projection.yMin + (projection.yMax - projection.yMin) * index / 4;
@@ -266,6 +290,7 @@ export function CompliancePlanView({ results, frameResults, statuses, variant = 
         <StatusLegendItem status="FUERA" label={t('plan_view.outside')} />
         <StatusLegendItem status="NO_CUMPLE" label={t('plan_view.failing')} />
         <StatusLegendItem status="UNKNOWN" label={t('plan_view.no_score')} />
+        {hasInstabilityPlan && showInstabilityPlan && <span className="flex items-center gap-1.5"><span aria-hidden="true" className="inline-block h-2 w-2" style={{ backgroundColor: INSTABILITY_PLAN_COLOR }} />{t(INSTABILITY_PLAN_LEGEND_TITLE_KEY)}</span>}
       </div>
     </SummaryPanel>
   );

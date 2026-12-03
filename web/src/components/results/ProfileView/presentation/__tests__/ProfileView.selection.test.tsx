@@ -41,6 +41,7 @@ vi.mock('../../../../charts/Plot', () => ({
 vi.mock('../../application', async () => ({
   ...await vi.importActual<typeof import('../../application')>('../../application'),
   useProfileViewModel: () => ({ viewModel, isLoading, error: null }),
+  useProfileInstabilities: () => ({ available: false, active: false, crossings: [], unsampledInstabilityIds: [] }),
 }));
 
 const baseViewModel: ProfileViewModel = {

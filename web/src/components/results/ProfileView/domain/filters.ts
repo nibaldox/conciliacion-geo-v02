@@ -28,6 +28,9 @@ export interface FilterState {
   readonly showBlastHoles: boolean;
   /** Overlay the guided proposal (solid toe + local floor). */
   readonly showProposalLayer: boolean;
+  /** Overlay the DXF instability bands projected onto this section.
+   *  Hidden by default; the bands never change compliance or scores. */
+  readonly showInstabilities: boolean;
   /** Maximum distance (m) from the section line for a blast hole
    *  to be considered "on" this section. Only meaningful when
    *  `showBlastHoles` is true. */
@@ -46,6 +49,7 @@ export const DEFAULT_FILTER_STATE: FilterState = Object.freeze({
   showHorizontalDeviation: true,
   showBlastHoles: true,
   showProposalLayer: false,
+  showInstabilities: false,
   blastTolerance: 10,
   statusFilter: [],
 });
@@ -65,6 +69,7 @@ export function isFilterActive(state: FilterState): boolean {
     state.showHorizontalDeviation !== d.showHorizontalDeviation ||
     state.showBlastHoles !== d.showBlastHoles ||
     state.showProposalLayer !== d.showProposalLayer ||
+    state.showInstabilities !== d.showInstabilities ||
     state.blastTolerance !== d.blastTolerance ||
     state.statusFilter.length > 0
   );

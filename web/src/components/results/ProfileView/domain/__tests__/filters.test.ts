@@ -84,6 +84,10 @@ describe('isFilterActive', () => {
     expect(isFilterActive({ ...DEFAULT_FILTER_STATE, showBlastHoles: false })).toBe(true);
   });
 
+  it('returns true when only the instability bands are enabled', () => {
+    expect(isFilterActive({ ...DEFAULT_FILTER_STATE, showInstabilities: true })).toBe(true);
+  });
+
   it('returns true when blastTolerance differs from default', () => {
     expect(isFilterActive({ ...DEFAULT_FILTER_STATE, blastTolerance: 5 })).toBe(true);
   });
@@ -150,5 +154,25 @@ describe('ALL_STATUSES_FOR_FILTER', () => {
 describe('DEFAULT_FILTER_STATE', () => {
   it('is frozen so callers cannot mutate it', () => {
     expect(Object.isFrozen(DEFAULT_FILTER_STATE)).toBe(true);
+  });
+
+  it('starts with the instability bands hidden', () => {
+    expect(DEFAULT_FILTER_STATE.showInstabilities).toBe(false);
+  });
+
+  it('reconstructs every boolean overlay flag (B12 completeness)', () => {
+    const restored = { ...DEFAULT_FILTER_STATE };
+    const flags = Object.entries(restored).filter(([, value]) => typeof value === 'boolean');
+    expect(flags.map(([key]) => key).sort()).toEqual([
+      'showAreas',
+      'showBlastHoles',
+      'showHorizontalDeviation',
+      'showInstabilities',
+      'showProposalLayer',
+      'showReconciledDesign',
+      'showReconciledTopo',
+      'showSemaphore',
+      'showSpillAreas',
+    ]);
   });
 });

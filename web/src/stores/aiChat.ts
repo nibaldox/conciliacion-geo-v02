@@ -23,6 +23,7 @@ import {
 } from '../api/aiChat';
 import type { AgentEvent, AgentToolResultDownload } from '../api/agentChat';
 import { getSessionId } from '../api/client';
+import { INSTABILITY_QUERY_KEYS } from '../api/instabilityKeys';
 import {
   resolveChatModelSelection,
   shouldClearSessionModel,
@@ -77,6 +78,11 @@ export interface PendingConfirmation {
   argsSummary: string;
 }
 
+export interface PanelScrollState {
+  top: number;
+  atBottom: boolean;
+}
+
 export const SECTION_DEPENDENT_QUERY_KEYS: ReadonlyArray<ReadonlyArray<string>> = [
   ['sections'],
   ['results'],
@@ -87,6 +93,9 @@ export const SECTION_DEPENDENT_QUERY_KEYS: ReadonlyArray<ReadonlyArray<string>> 
   ['blast-damage-model'],
   ['horizontal-deviation-mesh'],
   ['export-levels'],
+  [...INSTABILITY_QUERY_KEYS.files],
+  [...INSTABILITY_QUERY_KEYS.overlay],
+  [...INSTABILITY_QUERY_KEYS.crossing],
 ];
 
 export const WRITE_TOOL_QUERY_KEYS: Record<string, ReadonlyArray<ReadonlyArray<string>>> = {
@@ -103,6 +112,9 @@ export const WRITE_TOOL_QUERY_KEYS: Record<string, ReadonlyArray<ReadonlyArray<s
     ['results'],
     ['profile'],
     ['export-levels'],
+    [...INSTABILITY_QUERY_KEYS.files],
+    [...INSTABILITY_QUERY_KEYS.overlay],
+    [...INSTABILITY_QUERY_KEYS.crossing],
     ['blast-correlation'],
     ['blast-damage-model'],
   ],
@@ -284,6 +296,7 @@ interface AIChatState {
   turnToolResultIsOutput: boolean;
   abortController: AbortController | null;
   writeResultObserver: ((toolName: string) => void) | null;
+  panelScroll: PanelScrollState | null;
 
   init: () => Promise<void>;
   send: (message: string) => Promise<boolean>;
@@ -298,6 +311,7 @@ interface AIChatState {
   setWriteResultObserver: (
     observer: ((toolName: string) => void) | null,
   ) => void;
+  setPanelScroll: (panelScroll: PanelScrollState | null) => void;
   applyAgentEvent: (event: AgentEvent) => void;
   reset: () => void;
 }
@@ -323,6 +337,7 @@ const initialState = {
   turnToolResultIsOutput: false,
   abortController: null as AbortController | null,
   writeResultObserver: null as ((toolName: string) => void) | null,
+  panelScroll: null as PanelScrollState | null,
 };
 
 /**
@@ -832,6 +847,7 @@ export const useAIChat = create<AIChatState>((set, get) => ({
         messages: [],
         activeTextId: null,
         pendingConfirmation: null,
+        panelScroll: null,
         notice: { severity: 'info', key: 'aiChat.notice.cleared' },
       });
     } finally {
@@ -840,6 +856,8 @@ export const useAIChat = create<AIChatState>((set, get) => ({
   },
 
   setWriteResultObserver: (observer) => set({ writeResultObserver: observer }),
+
+  setPanelScroll: (panelScroll) => set({ panelScroll }),
 
   applyAgentEvent: (event: AgentEvent) => {
     const turn = get();
