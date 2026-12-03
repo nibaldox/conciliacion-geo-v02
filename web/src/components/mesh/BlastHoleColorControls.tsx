@@ -9,6 +9,7 @@ import {
   COLOR_SCALE_NAMES,
   getAvailableBlastHoleCategories,
   getAvailableBlastHoleVariables,
+  getDefaultBlastHoleVariable,
   mapBlastHoleColors,
   type BlastHoleCategory,
   type BlastHoleColorLegend,
@@ -86,7 +87,8 @@ export function BlastHoleColorControls({
     else setLocal((previous) => ({ ...previous, ...partial }));
   };
 
-  const activeVariable = availableVariables.includes(variable) ? variable : availableVariables[0];
+  const defaultVariable = useMemo(() => getDefaultBlastHoleVariable(records), [records]);
+  const activeVariable = availableVariables.includes(variable) ? variable : defaultVariable;
   const activeCategory = availableCategories.includes(category) ? category : availableCategories[0] ?? 'grid';
   const missingLabel = t('blast.colors.missing', { defaultValue: 'Sin dato' });
   const manualInvalid = kind === 'variable' && rangeMode === 'manual' && !isValidRange(rangeMin, rangeMax);

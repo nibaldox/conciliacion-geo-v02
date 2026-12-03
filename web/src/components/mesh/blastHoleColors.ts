@@ -162,6 +162,18 @@ export function getAvailableBlastHoleVariables(holes: readonly BlastHole3DRecord
   return available;
 }
 
+export function blastHoleVariableHasValues(holes: readonly BlastHole3DRecord[], variable: BlastHoleVariable, attributeKey?: string): boolean {
+  const key = variable === 'collarElevation' ? undefined : sourceKey(holes, variableKeysFor(variable, attributeKey));
+  if (variable !== 'collarElevation' && key === undefined) return false;
+  return holes.some((hole) => variableValue(hole, variable, key) !== null);
+}
+
+export function getDefaultBlastHoleVariable(holes: readonly BlastHole3DRecord[]): BlastHoleVariable | undefined {
+  const available = getAvailableBlastHoleVariables(holes);
+  if (available.includes('charge') && blastHoleVariableHasValues(holes, 'charge')) return 'charge';
+  return available.find((variable) => blastHoleVariableHasValues(holes, variable)) ?? available[0];
+}
+
 export function getAvailableBlastHoleCategories(holes: readonly BlastHole3DRecord[]): BlastHoleCategory[] {
   return (Object.keys(CATEGORY_KEYS) as BlastHoleCategory[]).filter((category) => {
     const key = sourceKey(holes, CATEGORY_KEYS[category]);

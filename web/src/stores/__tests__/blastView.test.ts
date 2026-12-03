@@ -8,7 +8,7 @@ const DEFAULT_FILTERS = {
   depthMin: '', depthMax: '', chargeMin: '', chargeMax: '', date: '', datePresence: '',
   geometryStatus: '', provenance: '', surfaceSampleStatus: '', sectionRelation: '', corridorM: 10,
 };
-const DEFAULT_COLOR = { kind: 'variable', variable: 'charge', category: 'grid', palette: 'Turbo', rangeMode: 'data' };
+const DEFAULT_COLOR = { kind: 'variable', variable: 'charge', category: 'grid', palette: 'Turbo', rangeMode: 'legacy' };
 
 const key1 = createBlastViewContextKey('session-1', 'design-1', 'topo-1', REV_A) as string;
 const key2 = createBlastViewContextKey('session-1', 'design-1', 'topo-1', REV_B) as string;
@@ -26,7 +26,7 @@ describe('blastView store defaults and reset', () => {
     expect(state.confirmedSpatialContext).toBeNull();
     expect(state.filters).toEqual(DEFAULT_FILTERS);
     expect(state.colorConfig).toEqual(DEFAULT_COLOR);
-    expect(state.colorTarget).toBe('both');
+    expect(state.colorTarget).toBe('collars');
     expect(state.showBlastHoles).toBe(false);
     expect(state.workspaceTab).toBe('explore');
     expect(state.surveyDate).toBe('');
@@ -48,7 +48,7 @@ describe('blastView store defaults and reset', () => {
     expect(state.showBlastHoles).toBe(false);
     expect(state.workspaceTab).toBe('explore');
     expect(state.surveyDate).toBe('');
-    expect(state.colorTarget).toBe('both');
+    expect(state.colorTarget).toBe('collars');
     expect(state.filters).toEqual(DEFAULT_FILTERS);
     expect(state.colorConfig).toEqual(DEFAULT_COLOR);
   });

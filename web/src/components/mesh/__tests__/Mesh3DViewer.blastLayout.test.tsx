@@ -351,6 +351,6 @@ describe('Mesh3DViewer · modo blast', () => {
     const colors = JSON.parse(screen.getByTestId('blast-layer').getAttribute('data-colors') ?? '[]');
     expect(colors).toHaveLength(2);
     expect(colors[0]).not.toBeNull();
-    expect(useBlastView.getState().colorTarget).toBe('both');
+    expect(useBlastView.getState().colorTarget).toBe('collars');
   });
 });

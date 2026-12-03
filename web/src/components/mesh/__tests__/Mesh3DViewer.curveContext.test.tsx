@@ -241,6 +241,8 @@ describe('Mesh3DViewer · contexto de geometría de curvas', () => {
     expect(layer.getAttribute('data-selected')).toBe('row-2');
     expect(screen.getByText(/blast\.selection: H-2/)).toBeTruthy();
 
+    expect(layer.getAttribute('data-trajectories')).toBe('false');
+    fireEvent.change(screen.getByLabelText('blast.colors.target'), { target: { value: 'both' } });
     fireEvent.change(screen.getByLabelText('blast.colors.mode'), { target: { value: 'category' } });
     fireEvent.change(screen.getByLabelText('blast.colors.categoryLabel'), { target: { value: 'bench' } });
     expect(screen.getByLabelText('blast.colors.palette')).toBeDisabled();

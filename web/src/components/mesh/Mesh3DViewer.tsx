@@ -33,6 +33,8 @@ import { resolveCurveContextAction } from './curveContextSync';
 import type { CurveAnchor, CurveSelectionContext } from '../sections/curveSelectionState';
 import type { MiningPoint3D } from '../sections/curveSelectionTypes';
 import { BlastHolesLayer } from './BlastHolesLayer';
+import { BlastHoleCanvasOverlay } from './BlastHoleCanvasOverlay';
+import { computeBlastHolesBounds, computeBlastHolesFit, type BlastHolesBounds } from './blastHoleView';
 import { BlastHoleFilters, type BlastHole3DRecord } from './BlastHoleFilters';
 import { useBlastHoles3D } from './useBlastHoles3D';
 import { getSectionExtent } from './sectionExtent';
@@ -744,17 +746,34 @@ function Scene({
   );
 }
 
-function CameraRig({ controls, command, maxDim, showPivot }: {
+function CameraRig({ controls, command, fitRequest, maxDim, showPivot }: {
   controls: React.RefObject<OrbitControlsImpl | null>;
   command: React.RefObject<CameraView | null>;
+  fitRequest: React.RefObject<BlastHolesBounds | null>;
   maxDim: number;
   showPivot: boolean;
 }) {
-  const { camera, gl } = useThree();
+  const { camera, gl, size } = useThree();
   const marker = useRef<THREE.Points>(null);
   useFrame(() => {
     const orbit = controls.current;
     if (!orbit) return;
+    if (fitRequest.current) {
+      const bounds = fitRequest.current;
+      fitRequest.current = null;
+      const fov = camera instanceof THREE.PerspectiveCamera ? camera.fov : 50;
+      const direction = camera.position.clone().sub(orbit.target);
+      if (direction.lengthSq() < 1e-12) direction.set(1, 0.8, 1);
+      direction.normalize();
+      const { target, distance } = computeBlastHolesFit(bounds, fov, size.width / Math.max(size.height, 1), 1.1, direction.toArray());
+      const damping = orbit.enableDamping;
+      orbit.enableDamping = false;
+      orbit.update();
+      orbit.target.set(...target);
+      camera.position.set(target[0] + direction.x * distance, target[1] + direction.y * distance, target[2] + direction.z * distance);
+      orbit.update();
+      orbit.enableDamping = damping;
+    }
     if (command.current) {
       const view = command.current;
       const state = cameraView(view, maxDim, orbit.target.toArray() as [number, number, number]);
@@ -790,6 +809,8 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   const isDark = useTheme((s) => s.isDark);
   const cameraControls = useRef<OrbitControlsImpl | null>(null);
   const cameraCommand = useRef<CameraView | null>(null);
+  const fitRequest = useRef<BlastHolesBounds | null>(null);
+  const autoFramedHoles = useRef(false);
   const [cameraToggles, setCameraToggles] = useState(defaultCameraToggles);
   const [pickingPivot, setPickingPivot] = useState(false);
   const setCameraPivot = useCallback((point: THREE.Vector3) => {
@@ -805,7 +826,6 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
     setPickingPivot(false);
   }, []);
   const toggleCamera = (option: CameraOption) => setCameraToggles((state) => toggleCameraOption(state, option));
-  const cameraOverlay = <ViewerCameraControls toggles={cameraToggles} onToggle={toggleCamera} onView={(view) => { cameraCommand.current = view; }} pickingPivot={pickingPivot} onPickPivot={setPickingPivot} />;
   const sceneColors = useMemo(() => ({
     background: readThemeColor('--color-viewer-bg', '#111111'),
     topo: readThemeColor('--color-viewer-topo', TOPO_HEX),
@@ -994,6 +1014,20 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
     toe: hole.toe?.length === 3 ? hole.toe as [number, number, number] : null,
     color: holeColorState?.source === filteredHoles.holes ? holeColorState.mapping.colorsByRowId.get(hole.row_id) : undefined,
   })), [filteredHoles, holesQuery.data, holeColorState]);
+  const holesBounds = useMemo(
+    () => (showBlastHoles && confirmBlastSpatialReference ? computeBlastHolesBounds(sceneHoles, sceneCenter) : null),
+    [showBlastHoles, confirmBlastSpatialReference, sceneHoles, sceneCenter],
+  );
+  const hasHoleTrajectories = useMemo(() => holesBounds !== null && sceneHoles.some((hole) => hole.toe !== null), [holesBounds, sceneHoles]);
+  const fitHoles = useCallback(() => {
+    if (holesBounds) fitRequest.current = holesBounds;
+  }, [holesBounds]);
+  useEffect(() => {
+    if (!isBlastMode || autoFramedHoles.current || !holesBounds) return;
+    autoFramedHoles.current = true;
+    fitRequest.current = holesBounds;
+  }, [isBlastMode, holesBounds]);
+  const cameraOverlay = <ViewerCameraControls toggles={cameraToggles} onToggle={toggleCamera} onView={(view) => { cameraCommand.current = view; }} pickingPivot={pickingPivot} onPickPivot={setPickingPivot} onFitHoles={holesBounds ? fitHoles : undefined} />;
   const selectedHole = filteredHoles.source === holesQuery.data ? filteredHoles.holes.find((hole) => hole.row_id === selectedHoleKey) : undefined;
   const selectedHoleRelation = selectedHole?.section_relation === 'exact_intersection' || selectedHole?.section_relation === 'incomplete'
     ? selectedHole.section_relation
@@ -1014,6 +1048,9 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
   const blastVisibleCount = filteredHoles.source === holesQuery.data ? filteredHoles.holes.length : 0;
   const blastTotalCount = holesQuery.data?.holes.length ?? 0;
   const legendMapping = holeLegendState && holeLegendState.data === holesQuery.data ? holeLegendState.mapping : null;
+  const renderHolesOverlay = (colorbarRightPx: number) => holesBounds && (
+    <BlastHoleCanvasOverlay legend={legendMapping?.legend ?? null} showTrajectories={hasHoleTrajectories} colorbarRightPx={colorbarRightPx} />
+  );
 
   const renderLayerToggles = () => (
     <>
@@ -1230,7 +1267,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
     >
       <CameraController maxDim={bounds.maxDim} />
       <OrbitControls ref={cameraControls} makeDefault />
-      <CameraRig controls={cameraControls} command={cameraCommand} maxDim={bounds.maxDim} showPivot={cameraToggles.pivot} />
+      <CameraRig controls={cameraControls} command={cameraCommand} fitRequest={fitRequest} maxDim={bounds.maxDim} showPivot={cameraToggles.pivot} />
       <Scene
         colors={sceneColors}
         topoVerts={topoVerts}
@@ -1333,6 +1370,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
         {t('viewer.layers_toggle')}
       </button>
       {cameraOverlay}
+      {renderHolesOverlay(isNarrow ? 12 : controlsSize.width + 28)}
     </>
   );
 
@@ -1354,6 +1392,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
         <div className="relative min-h-[360px] min-w-0 flex-1 md:min-h-[420px]">
           <div className="absolute inset-0 bg-viewer-bg">{canvasNode}</div>
           {cameraOverlay}
+          {renderHolesOverlay(12)}
         </div>
         <div data-testid="blast-legend-strip" className="max-h-[30vh] shrink-0 overflow-y-auto border-t bg-surface-raised px-3 py-2 text-xs md:absolute md:bottom-0 md:left-0 md:right-[340px] md:z-10" style={borderStyle}>
           {legendMapping ? <BlastHoleColorLegendView legend={legendMapping.legend} /> : <p style={mutedStyle}>{t('blast.viewPanel.legendHelp')}</p>}

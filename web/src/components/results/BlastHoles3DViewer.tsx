@@ -148,7 +148,7 @@ function BlastHolesCanvas({ holes }: { holes: BlastHoleSummary[] }) {
           <ambientLight intensity={0.5} />
           <directionalLight position={[10, 10, 5]} intensity={1} />
           <gridHelper args={[radius * 3, 20, gridColor, gridMinorColor]} />
-          <BlastHolesLayer holes={meshHoles} center={center} collarRadius={0.35} />
+          <BlastHolesLayer holes={meshHoles} center={center} />
           <OrbitControls enablePan enableZoom enableRotate target={[0, 0, 0]} />
         </Canvas>
       </div>

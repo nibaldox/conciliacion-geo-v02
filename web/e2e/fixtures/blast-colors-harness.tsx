@@ -37,8 +37,8 @@ function Harness() {
         window.__ready = true;
       }}
     >
-      <BlastHolesLayer holes={holes} center={[0, 0, 0]} collarRadius={0.9} selectedKey={selectedKey} />
-      <BlastHolesLayer holes={neutralHoles} center={[0, 0, 0]} collarRadius={0.9} colorCollars={false} />
+      <BlastHolesLayer holes={holes} center={[0, 0, 0]} collarSizePx={12} selectedKey={selectedKey} />
+      <BlastHolesLayer holes={neutralHoles} center={[0, 0, 0]} collarSizePx={12} colorCollars={false} />
     </Canvas>
   );
 }

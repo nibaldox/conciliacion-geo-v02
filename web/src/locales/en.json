@@ -906,7 +906,14 @@
     "consolidation_copies": "Exact copies removed: {{n}}",
     "consolidation_decks": "Holes with decks: {{n}}",
     "consolidation_conflicts": "Conflicts: {{n}}",
-    "consolidation_by_malla": "Copies by blast pattern"
+    "consolidation_by_malla": "Copies by blast pattern",
+    "overlay": {
+      "trajectories": "Trajectories",
+      "collars": "Collars",
+      "colorbar": "Color scale",
+      "colorbarNoData": "No numeric values",
+      "categories": "Category legend"
+    }
   },
   "section_list": {
     "loading": "Loading sections...",
@@ -1115,7 +1122,8 @@
       "pivot": "Show pivot",
       "grid": "Grid",
       "compass": "Compass",
-      "setPivot": "Set pivot"
+      "setPivot": "Set pivot",
+      "fitHoles": "Frame holes"
     },
     "panel_resize_corner": "Resize panel width and height",
     "panel_resize_hint": "Drag the corner to resize",

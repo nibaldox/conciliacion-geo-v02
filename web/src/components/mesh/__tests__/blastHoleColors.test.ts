@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { BlastHole3DRecord } from '../BlastHoleFilters';
-import { BLAST_HOLE_VARIABLE_OPTIONS, COLOR_SCALE_NAMES, getAvailableBlastHoleVariables, mapBlastHoleColors } from '../blastHoleColors';
+import { BLAST_HOLE_VARIABLE_OPTIONS, COLOR_SCALE_NAMES, getAvailableBlastHoleVariables, getDefaultBlastHoleVariable, mapBlastHoleColors } from '../blastHoleColors';
 
 function hole(rowId: string, attributes: Record<string, unknown> = {}): BlastHole3DRecord {
   return {
@@ -447,5 +447,35 @@ describe('finite extreme ranges without overflow', () => {
     });
 
     expect(result.legend).toMatchObject({ min: -1e308, max: 1e308, belowCount: 0, aboveCount: 1, missingCount: 0 });
+  });
+});
+
+describe('default blast hole variable', () => {
+  const pfKeys = { pf_voronoi_bench_g_per_ton: null, pf_voronoi_bench_status: 'MISSING_DENSITY' };
+
+  it('prefers charge when it has numeric values, even if PF primary is listed first', () => {
+    const holes = [hole('a', { ...pfKeys, Kilos_Cargados_real: 300 }), hole('b', { ...pfKeys, Kilos_Cargados_real: 700 })];
+    expect(getAvailableBlastHoleVariables(holes)[0]).toBe('powderFactorPrimary');
+    expect(getDefaultBlastHoleVariable(holes)).toBe('charge');
+  });
+
+  it('uses the legacy 0-1000 kg range by default for charge', () => {
+    const holes = [hole('a', { Kilos_Cargados_real: 0 }), hole('b', { Kilos_Cargados_real: 1000 })];
+    const legend = mapBlastHoleColors(holes, { kind: 'variable', variable: getDefaultBlastHoleVariable(holes) }).legend;
+    expect(legend).toMatchObject({ kind: 'variable', min: 0, max: 1000, unit: 'kg' });
+  });
+
+  it('skips variables whose columns exist but are all null (the PF-primary regression)', () => {
+    const holes = [
+      hole('a', { ...pfKeys, Kilos_Cargados_real: null, Diam_mm: 251, Len: 16 }),
+      hole('b', { ...pfKeys, Kilos_Cargados_real: null, Diam_mm: 251, Len: 18 }),
+    ];
+    expect(getAvailableBlastHoleVariables(holes)[0]).toBe('powderFactorPrimary');
+    expect(getDefaultBlastHoleVariable(holes)).toBe('diameter');
+  });
+
+  it('falls back to the first available variable when none has values and to undefined when there are none', () => {
+    expect(getDefaultBlastHoleVariable([hole('a', pfKeys)])).toBe('powderFactorPrimary');
+    expect(getDefaultBlastHoleVariable([hole('a')])).toBeUndefined();
   });
 });

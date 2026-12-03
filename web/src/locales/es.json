@@ -906,7 +906,14 @@
     "consolidation_copies": "Copias exactas quitadas: {{n}}",
     "consolidation_decks": "Pozos con decks: {{n}}",
     "consolidation_conflicts": "Conflictos: {{n}}",
-    "consolidation_by_malla": "Copias por malla"
+    "consolidation_by_malla": "Copias por malla",
+    "overlay": {
+      "trajectories": "Trayectorias",
+      "collars": "Collares",
+      "colorbar": "Escala de color",
+      "colorbarNoData": "Sin valores numéricos",
+      "categories": "Leyenda por categoría"
+    }
   },
   "section_list": {
     "loading": "Cargando secciones...",
@@ -1115,7 +1122,8 @@
       "pivot": "Mostrar pivote",
       "grid": "Cuadrícula",
       "compass": "Brújula",
-      "setPivot": "Fijar pivote"
+      "setPivot": "Fijar pivote",
+      "fitHoles": "Encuadrar pozos"
     },
     "panel_resize_corner": "Cambiar ancho y alto del panel",
     "panel_resize_hint": "Arrastra la esquina para ajustar",

@@ -9,6 +9,7 @@ import {
   handleBlastHoleInstanceSelection,
   type BlastHole3D,
 } from '../BlastHolesLayer';
+import { pickBlastHoleCollar } from '../blastHoleView';
 
 describe('buildBlastHoleGeometry', () => {
   it('builds shared buffers and counts complete, collar-only, and excluded records', () => {
@@ -21,9 +22,7 @@ describe('buildBlastHoleGeometry', () => {
 
     expect(data.linePositions).toEqual(new Float32Array([1, 3, -2, 4, 6, -5]));
     expect(data.collarPositions).toEqual(new Float32Array([1, 3, -2, -1, 2, -0]));
-    expect(data.markerBatches.map((batch) => batch.holes.map((hole) => hole.key))).toEqual([
-      ['complete'], ['collar-only'],
-    ]);
+    expect(data.collarHoles.map((hole) => hole.key)).toEqual(['complete', 'collar-only']);
     expect(data.completeCount).toBe(1);
     expect(data.collarOnlyCount).toBe(1);
     expect(data.excludedCount).toBe(2);
@@ -113,49 +112,24 @@ describe('BlastHolesLayer selection', () => {
     expect(getBlastHoleLocalCollar(haloHoles, null, [0, 0, 0])).toBeNull();
   });
 
-  it('returns the same selected hole from a batched Three.js raycast as the original flat instance list', () => {
+  it('picks the collar nearest to the pointer in screen space with the same key mapping as the flat list', () => {
     const selectedHoles: BlastHole3D[] = [
       { key: 'a', collar: [-30, 0, 0] as const },
+      { key: 'omitted', collar: null },
       { key: 'b', collar: [15, 0, 0] as const },
       { key: 'c', collar: [410, 0, 0] as const },
     ];
     const data = buildBlastHoleGeometry(selectedHoles, [0, 0, 0]);
-    const geometry = new THREE.SphereGeometry(0.35, 6, 4);
-    const material = new THREE.MeshBasicMaterial();
-    const flat = new THREE.InstancedMesh(geometry, material, selectedHoles.length);
-    const matrix = new THREE.Matrix4();
-    data.markerBatches.forEach((batch) => batch.holes.forEach((hole) => {
-      const flatIndex = selectedHoles.indexOf(hole);
-      matrix.makeScale(0.35, 0.35, 0.35);
-      matrix.setPosition(...hole.collar!);
-      flat.setMatrixAt(flatIndex, matrix);
-    }));
-    flat.instanceMatrix.needsUpdate = true;
-    flat.computeBoundingSphere();
-    const raycaster = new THREE.Raycaster(new THREE.Vector3(15, 0, 5), new THREE.Vector3(0, 0, -1), 0, 10);
-    const flatHits: THREE.Intersection[] = [];
-    flat.raycast(raycaster, flatHits);
-    const batchedHits: Array<{ key: string; distance: number }> = [];
-    for (const batch of data.markerBatches) {
-      const mesh = new THREE.InstancedMesh(geometry, material, batch.holes.length);
-      batch.holes.forEach((hole, index) => {
-        matrix.makeScale(0.35, 0.35, 0.35);
-        matrix.setPosition(...hole.collar!);
-        mesh.setMatrixAt(index, matrix);
-      });
-      mesh.instanceMatrix.needsUpdate = true;
-      mesh.computeBoundingSphere();
-      const hits: THREE.Intersection[] = [];
-      mesh.raycast(raycaster, hits);
-      for (const hit of hits) {
-        if (hit.instanceId !== undefined) batchedHits.push({ key: batch.holes[hit.instanceId]!.key, distance: hit.distance });
-      }
-    }
-
-    expect(flatHits[0]).toBeDefined();
-    const flatKey = selectedHoles[flatHits[0]!.instanceId!]?.key;
-    batchedHits.sort((left, right) => left.distance - right.distance);
-    expect(batchedHits[0]?.key).toBe(flatKey);
-    expect(flatKey).toBe('b');
+    const camera = new THREE.PerspectiveCamera(50, 800 / 600, 1, 5000);
+    camera.position.set(0, 400, 0.001);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld();
+    const viewProjection = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    const target = new THREE.Vector3(...data.collarPositions.slice(3, 6)).project(camera);
+    const hit = pickBlastHoleCollar(data.collarPositions, viewProjection.elements, target.x + 2 / 800, target.y, 800, 600, 8);
+    expect(hit).not.toBeNull();
+    expect(getBlastHoleKeyByInstanceId(selectedHoles, hit!.index)).toBe('b');
+    expect(hit!.screenDistancePx).toBeCloseTo(1, 5);
+    expect(pickBlastHoleCollar(data.collarPositions, viewProjection.elements, target.x + 20 / 800, target.y, 800, 600, 8)).toBeNull();
   });
 });

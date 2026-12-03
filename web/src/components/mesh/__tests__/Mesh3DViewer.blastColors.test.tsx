@@ -103,6 +103,7 @@ beforeEach(() => {
   blastHolesData = undefined;
   useSession.getState().reset();
   useBlastView.getState().reset();
+  useBlastView.getState().setColorTarget('both');
 });
 
 afterEach(() => {
@@ -124,6 +125,19 @@ describe('Mesh3DViewer · colores de trayectorias por variable numérica', () =>
     expect(colors[0]).not.toBeNull();
     expect(colors[0]).not.toBe(colors[1]);
     expect(layer.getAttribute('data-trajectories')).toBe('true');
+  });
+
+  it('por defecto solo colorea los collares y deja las trayectorias grises', () => {
+    blastHolesData = numericHoles();
+    useSession.setState({ designMeshId: 'design-numeric', topoMeshId: 'topo-numeric' });
+    useBlastView.getState().reset();
+
+    render(<Mesh3DViewer />);
+    const layer = openConfirmedLayer();
+
+    expect(layer.getAttribute('data-collars')).toBe('true');
+    expect(layer.getAttribute('data-trajectories')).toBe('false');
+    expect(layer.getAttribute('data-trajectory-color')).toBe('#969696');
   });
 
   it('sin mapping disponible deja las trayectorias sin color y no bloquea la capa', () => {
