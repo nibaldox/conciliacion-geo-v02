@@ -310,6 +310,17 @@ El 3 de noviembre se añadieron pruebas de selección y filtros de perfil; la su
 
 Tras el rediseño inicial de informes, se ejecutaron **167 pruebas** de datos, gráficos, Word, PDF y exportación, usando pypdf del runtime incluido para verificar extracción del PDF. La revisión visual cubrió un PDF sintético; la paginación de Word y la validación con datos reales siguen pendientes.
 
+### Verificación local — 3 de diciembre de 2026
+
+Rama `deploy/r16-topo-local`, con r19 (`f34d970`) desplegada en el N100; no es validación con datos reales de pozos.
+
+| Validación | Resultado ejecutado | Alcance |
+|---|---|---|
+| Backend | 7.496 aprobadas, 17 omitidas, 1 fallo de entorno | Suite completa sobre `40ca4fa`; Python 3.14; `MemoryMax=6G` sin swap; `pytest tests/ -q --ignore=tests/test_openblast.py`. El fallo es `tests/test_r8_report_time.py` por un módulo ausente en el `.venv` del worktree (7/7 con el `.venv` principal). Sobre `f34d970`, subconjunto blast/mapping/column/tronadura: 1.153 aprobadas y 2 omitidas. `test_pipeline.py` OK |
+| Frontend | 3.826 aprobadas, 7 omitidas en 275 archivos | vitest |
+| TypeScript / ESLint / build | Aprobados | `npx tsc -b`; ESLint con la advertencia preexistente en `e2e/blast-colors.spec.ts`; `npm run build` OK |
+| Navegador | Pozos coloreados por kg; ejes legibles; scroll de importación verificado en 1600×1000 y 1366×760 | Playwright sobre copia local de r19 con 630 pozos sintéticos |
+
 ### Verificación local — 15 de noviembre de 2026
 
 Ola 2 del agente de IA en la rama `feat/ai-agent-wave2`; no es validación con el modelo en vivo.

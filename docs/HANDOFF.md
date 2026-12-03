@@ -1,5 +1,38 @@
 # Continuidad para agentes de codificación
 
+## Producción r16–r19 y PR a main — 3 de diciembre de 2026
+
+Estado: el N100 corre **r19**, commit `f34d970` (rama `deploy/r16-topo-local`), desde el 3 de diciembre de 2026 a las 18:25 (-03). Artefactos desplegados: API `sha256:b3ca677018d5…` y web `sha256:19bfdd97d7b3…`. La web se compiló con `VITE_AI_FIRST=true` y `VITE_AI_CHAT=true`.
+
+Rollback: descrito en `~/conciliacion/despliegues/r19-20261203-f34d970/DEPLOY.txt` en el N100; tags `rollback-*-pre-r19`. Respaldo previo: 15 sesiones y 1.836 resultados, con ensayo sin pérdidas.
+
+**Cadena de versiones**
+
+| Versión | Commit | Contenido |
+|---|---|---|
+| r16 | `b68ef50` | Merge de producción r15 (`a1b71ef`) con `main` `c0da922` (PR #49: topografía local, espacio IA, dashboard) |
+| r17 | `fb4de3c` | Tronadura › Datos vuelve a hacer scroll. El envoltorio `.workspace-view` de `d6e1d25` rompía la cadena de alturas: el botón Importar quedaba inalcanzable y no se importaban pozos |
+| r18 | `ae6eadf` | Pozos 3D como la figura de Streamlit: collares de tamaño constante en pantalla, Turbo por kg 0–1.000, trayectorias grises, barra de color, leyenda y «Encuadrar pozos». La variable por defecto ya no cae en PF sin valores |
+| r19 | `40ca4fa` | Destino de mapeo «Carga total (kg)» (`Kilos_Cargados_real`, alias `KILOS_CANDIDATES`); cargas de columna y de fondo como variables 3D; aviso `CHARGE_TOTAL_UNMAPPED`. No promueve carga parcial a total y no cambia `BLAST_ALGORITHM_VERSION` |
+| r19 | `f34d970` | Ejes 3D Este/Norte/Elevación en coordenadas reales. En Explorar se ajustan a los pozos; casilla «Ejes» |
+
+**Verificación**
+
+- Vitest: 3.826 aprobadas y 7 omitidas en 275 archivos.
+- `npx tsc -b`: OK. ESLint: 0 errores; advertencia preexistente en `e2e/blast-colors.spec.ts`. `npm run build`: OK.
+- Backend, suite completa sobre `40ca4fa`: 7.496 aprobadas, 17 omitidas y 1 fallo de entorno en `tests/test_r8_report_time.py` (módulo ausente en el `.venv` del worktree; 7/7 con el `.venv` principal).
+- Backend, sobre `f34d970`, subconjunto blast/mapping/column/tronadura: 1.153 aprobadas y 2 omitidas (el commit de ejes es solo web).
+- `test_pipeline.py`: OK.
+- Navegador (Playwright sobre copia local de r19 con 630 pozos sintéticos): pozos coloreados por kg, ejes legibles y scroll de importación verificado en 1600×1000 y 1366×760.
+
+**Pendiente**
+
+- El agente IA no está disponible en producción: `strata.service` inactivo desde el 25 de noviembre de 2026; un `llama-server` de LM Studio ocupa las 4 GPU; `LMSTUDIO_BASE_URL` apunta a `:8080` y responde `connection refused`. No se tocó sin autorización.
+- Falta la validación del usuario con sus pozos reales en la nueva vista 3D.
+- Limitaciones de la vista 3D: las etiquetas de ejes no rotan; con un solo pozo, un eje puede quedar sin ticks; el picking de collares ignora la oclusión; la casilla «Ejes» no se recuerda; la franja de leyenda inferior de Explorar duplica la barra.
+- No se deriva carga total = fondo + columna.
+- Ramas experimentales NO incluidas: `perf/rust-native`, `perf/stl-subida-gzip`, `perf/process-optimization`.
+
 ## Agente de IA, ola 2 — 15 de noviembre de 2026
 
 Estado: ola 2 del agente conversacional **verificada localmente**, en la rama `feat/ai-agent-wave2` con **7 commits locales sin push** (6 de código y 1 de documentación). La rama de integración de despliegue `deploy/r11-agent-wave2` fusiona `feat/ai-agent-wave2` en producción `8343092` (inestabilidades DXF). Pendiente la validación con el modelo en vivo, la revisión del usuario en la instancia, el push y la PR.
