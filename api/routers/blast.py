@@ -47,7 +47,7 @@ def _run_in_executor(func, *args):
 
 router = APIRouter(prefix="/blast", tags=["blast"])
 
-from api.blast_import import mapping_errors, preview_payload, read_blast_file
+from api.blast_import import charge_total_warning, mapping_errors, preview_payload, read_blast_file
 from core.blast_dates import (
     BlastDateContractError,
     apply_date_column,
@@ -451,6 +451,10 @@ def _build_upload_payload(
                     "inclination_convention": config.inclination_convention,
                 },
             })
+
+    charge_warning = charge_total_warning(column_map, df.columns)
+    if charge_warning is not None:
+        result.event_warnings.append(charge_warning)
 
     # Enrichment runs over the accepted frame only. Failures here are
     # non-fatal — the canonical result is preserved either way. The
@@ -1170,6 +1174,7 @@ def _build_holes_3d(
                 "Azimuth_real", "Diam_mm", "hole_type",
                 "Nombre_Malla_Original", "holes_polygon", "Malla", "Nombre_Fase", "Fase",
                 "Kilos_Cargados_real", "Kilos_Cargados", "Carga_kg", "Explosivo_kg", "carga",
+                "Carga_Columna_kg", "Carga_Fondo_kg",
                 "PF", "pf_g_per_ton", "PF_g_per_ton", "pf_g_per_ton_net", "pf_g_per_ton_inf",
                 "pf_voronoi_bench_g_per_ton", "pf_voronoi_bench_status",
                 "pf_voronoi_bench_unit", "pf_voronoi_bench_source",

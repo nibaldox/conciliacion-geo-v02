@@ -515,6 +515,12 @@
     "field_Fila": "Row",
     "field_Carga_Fondo_kg": "Bottom charge (kg)",
     "field_Carga_Columna_kg": "Column charge (kg)",
+    "field_Kilos_Cargados_real": "Total charge (kg)",
+    "charge_total_label": "Total charge (kg)",
+    "charge_partial_label_Carga_Columna_kg": "Column charge",
+    "charge_partial_label_Carga_Fondo_kg": "Bottom charge",
+    "charge_partial_join": " and ",
+    "charge_total_warning": "You assigned kilos to {{fields}} and there is no «{{total}}»: the powder factor and energy will not be calculated. If that column is the hole's total charge, assign it to «{{total}}».",
     "field_Longitud_Carga_m": "Charged length (m)",
     "field_Tipo_Pozo": "Hole type",
     "field_Az_Diseno": "Design azimuth",
@@ -632,7 +638,9 @@
         "depth": "Depth (m)",
         "inclination": "Inclination (°)",
         "attribute": "Numeric attribute",
-        "powderFactorPrimary": "Primary PF (footprint Voronoi · bench, g/t)"
+        "powderFactorPrimary": "Primary PF (footprint Voronoi · bench, g/t)",
+        "columnCharge": "Column charge (kg)",
+        "bottomCharge": "Bottom charge (kg)"
       },
       "category": {
         "grid": "Blast grids",

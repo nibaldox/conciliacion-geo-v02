@@ -22,7 +22,7 @@ export interface BlastHoles3DResponse extends BlastResponseProvenance {
 export function useBlastHoles3D(enabled: boolean, sectionId: number | null, sectionGeometry: string) {
   const sessionId = getSessionId();
   return useQuery({
-    queryKey: ['blast-holes-3d', 'attributes-v3', sessionId, sectionId, sectionGeometry],
+    queryKey: ['blast-holes-3d', 'attributes-v4', sessionId, sectionId, sectionGeometry],
     queryFn: () => client.get<BlastHoles3DResponse>('/blast/holes/3d', {
       params: sectionId === null ? {} : { section_id: sectionId, corridor_m: 10 },
     }).then((response) => response.data),

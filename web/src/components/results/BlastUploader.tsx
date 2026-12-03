@@ -21,8 +21,8 @@ const IMPORT_FIELDS = [
   ['Incl', 'Inclinación', true], ['Az', 'Azimut', true], ['Len', 'Longitud perforada', true],
   ['Burden', 'Burden', false], ['Esp', 'Espaciamiento', false], ['Diam_mm', 'Diámetro', false],
   ['Tipo_Explosivo', 'Tipo de explosivo', false], ['Taco_m', 'Taco', false], ['Secuencia', 'Secuencia', false],
-  ['Retardo_ms', 'Retardo', false], ['Fila', 'Fila', false], ['Carga_Fondo_kg', 'Carga de fondo', false],
-  ['Carga_Columna_kg', 'Carga de columna', false], ['Longitud_Carga_m', 'Longitud cargada', false],
+  ['Retardo_ms', 'Retardo', false], ['Fila', 'Fila', false], ['Kilos_Cargados_real', 'Carga total (kg)', false],
+  ['Carga_Fondo_kg', 'Carga de fondo', false], ['Carga_Columna_kg', 'Carga de columna', false], ['Longitud_Carga_m', 'Longitud cargada', false],
   ['Tipo_Pozo', 'Tipo de pozo', false], ['Az_Diseno', 'Azimut de diseño', false], ['Incl_Diseno', 'Inclinación de diseño', false],
 ] as const;
 
@@ -38,6 +38,17 @@ function StatusLine({ tone, children, ...rest }: { tone: 'nok' | 'warn'; childre
       <div className="min-w-0">{children}</div>
     </div>
   );
+}
+
+const TOTAL_CHARGE_HEADERS = ['Kilos_Cargados_real', 'Kilos_Cargados', 'Carga_kg', 'Explosivo_kg'] as const;
+const PARTIAL_CHARGE_FIELDS = ['Carga_Fondo_kg', 'Carga_Columna_kg'] as const;
+
+function partialChargeWithoutTotal(columnMap: Record<string, string>, sourceColumns: string[]): (typeof PARTIAL_CHARGE_FIELDS)[number][] {
+  const partial = PARTIAL_CHARGE_FIELDS.filter((key) => columnMap[key]);
+  if (partial.length === 0 || columnMap.Kilos_Cargados_real) return [];
+  const consumed = new Set(Object.values(columnMap).filter(Boolean));
+  const resolved = TOTAL_CHARGE_HEADERS.some((header) => sourceColumns.includes(header) && !consumed.has(header));
+  return resolved ? [] : [...partial];
 }
 
 const INCL_CONVENTIONS = ['FROM_VERTICAL', 'DIP_FROM_HORIZONTAL'] as const;
@@ -230,6 +241,7 @@ export function BlastUploader({ onUploaded, collapsible = false }: BlastUploader
   const requiredMissing = IMPORT_FIELDS.filter(([key, , required]) => required && key !== 'Z_collar' && !columnMap[key]).map(([key]) => key);
   if (state.collarElevationSource !== 'design_surface' && !columnMap.Z_collar) requiredMissing.push('Z_collar');
   const duplicateMappings = Object.entries(columnMap).filter(([, source]) => source).map(([, source]) => source).filter((source, index, values) => values.indexOf(source) !== index);
+  const chargeWithoutTotal = partialChargeWithoutTotal(columnMap, sourceColumns);
   const dateColumnConflict = dateSourceColumn !== '' && Object.values(columnMap).includes(dateSourceColumn);
   const dateSourceMissing = dateSourceColumn !== '' && sourceColumns.length > 0 && !sourceColumns.includes(dateSourceColumn);
   const dateFormatMissing = dateSourceColumn !== '' && dateFormat === '';
@@ -366,7 +378,7 @@ export function BlastUploader({ onUploaded, collapsible = false }: BlastUploader
         }}>{preview.sheets.map((sheet) => <option key={sheet} value={sheet}>{sheet}</option>)}</select></label>}
         <p className="text-xs text-text-muted">{t('blast.mapping_title', { defaultValue: 'Asigne las columnas del archivo a los campos de tronadura. Las sugerencias deben confirmarse.' })} {preview.encoding ? `${t('blast.encoding', { defaultValue: 'Codificación' })}: ${preview.encoding}` : ''}</p>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">{IMPORT_FIELDS.filter(([, , required]) => required).map(([key, label, required]) => { const confidence = preview.confidence[key] as { kind?: string; score?: number } | undefined; return <label key={key} className="flex flex-col gap-1"><span>{t(`blast.field_${key}`, { defaultValue: label })}{required && (key !== 'Z_collar' || state.collarElevationSource === 'bench_height') ? ' *' : ''}</span><select data-testid={`map-${key}`} disabled={upload.isPending} value={columnMap[key] ?? ''} className={PROJECT_INPUT_CLASS} onChange={(event) => applyColumnMap((previous) => ({ ...previous, [key]: event.target.value }))}><option value="">{t('blast.unmapped', { defaultValue: 'Sin asignar' })}</option>{preview.headers.map((column) => <option key={`${key}-${column}`} value={column}>{column}</option>)}</select>{confidence && preview.suggested_mapping[key] === columnMap[key] && <span className="text-[11px] text-text-muted">{t('blast.mapping_confidence', { defaultValue: 'Sugerencia: {{kind}} ({{score}}%)', kind: t(`blast.mapping_kind_${confidence.kind ?? 'unmatched'}`, { defaultValue: confidence.kind ?? 'unmatched' }), score: Math.round((confidence.score ?? 0) * 100) })}</span>}</label>; })}</div>
-        <details><summary className="cursor-pointer">{t('blast.optional_fields', { defaultValue: 'Campos opcionales (14)' })}</summary><div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">{IMPORT_FIELDS.filter(([, , required]) => !required).map(([key, label]) => <label key={key} className="flex flex-col gap-1"><span>{t(`blast.field_${key}`, { defaultValue: label })}</span><select data-testid={`map-${key}`} disabled={upload.isPending} value={columnMap[key] ?? ''} className={PROJECT_INPUT_CLASS} onChange={(event) => applyColumnMap((previous) => ({ ...previous, [key]: event.target.value }))}><option value="">{t('blast.unmapped', { defaultValue: 'Sin asignar' })}</option>{preview.headers.map((column) => <option key={`${key}-${column}`} value={column}>{column}</option>)}</select></label>)}</div></details>
+        <details><summary className="cursor-pointer">{t('blast.optional_fields', { defaultValue: 'Campos opcionales' })}</summary><div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">{IMPORT_FIELDS.filter(([, , required]) => !required).map(([key, label]) => <label key={key} className="flex flex-col gap-1"><span>{t(`blast.field_${key}`, { defaultValue: label })}</span><select data-testid={`map-${key}`} disabled={upload.isPending} value={columnMap[key] ?? ''} className={PROJECT_INPUT_CLASS} onChange={(event) => applyColumnMap((previous) => ({ ...previous, [key]: event.target.value }))}><option value="">{t('blast.unmapped', { defaultValue: 'Sin asignar' })}</option>{preview.headers.map((column) => <option key={`${key}-${column}`} value={column}>{column}</option>)}</select></label>)}</div></details>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" data-testid="date-import-controls">
           <label className="flex flex-col gap-1"><span>{t('blast.date_source_column', { defaultValue: 'Columna de fecha de tronadura (opcional)' })}</span><select value={dateSourceColumn} disabled={upload.isPending} data-testid="date-source-column" className={PROJECT_INPUT_CLASS} onChange={(event) => applyDateControl(() => setDateSourceColumn(event.target.value))}><option value="">{t('blast.unmapped', { defaultValue: 'Sin asignar' })}</option>{preview.headers.map((column) => <option key={`date-${column}`} value={column}>{column}</option>)}</select></label>
           <label className="flex flex-col gap-1"><span>{t('blast.date_format', { defaultValue: 'Formato de fecha' })}</span><select value={dateFormat} disabled={upload.isPending} data-testid="date-format" className={PROJECT_INPUT_CLASS} onChange={(event) => applyDateControl(() => setDateFormat(event.target.value as '' | 'ISO' | 'DMY' | 'MDY'))}><option value="">{t('blast.select_option', { defaultValue: 'Seleccione una opción' })}</option><option value="ISO">{t('blast.date_format_ISO', { defaultValue: 'ISO (AAAA-MM-DD)' })}</option><option value="DMY">{t('blast.date_format_DMY', { defaultValue: 'Día/Mes/Año (DMY)' })}</option><option value="MDY">{t('blast.date_format_MDY', { defaultValue: 'Mes/Día/Año (MDY)' })}</option></select></label>
@@ -376,6 +388,7 @@ export function BlastUploader({ onUploaded, collapsible = false }: BlastUploader
           {dateColumnConflict && <p role="alert" className="col-span-2 text-xs text-mine-red" data-testid="date-column-conflict">{t('blast.date_column_conflict', { defaultValue: 'La columna de fecha no puede ser la misma asignada a otro campo de tronadura.' })}</p>}
         </div>
         <label className="flex items-center gap-2"><input type="checkbox" data-testid="mapping-confirmed" disabled={upload.isPending} checked={mappingConfirmed} onChange={(event) => { if (upload.isPending) return; setMappingConfirmed(event.target.checked); update('confirmed', false); }} />{t('blast.mapping_confirm', { defaultValue: 'Confirmo que el mapeo de columnas es correcto.' })}</label>
+        {chargeWithoutTotal.length > 0 && <p role="status" className="text-xs text-text-secondary" data-testid="charge-total-warning">{t('blast.charge_total_warning', { fields: chargeWithoutTotal.map((key) => `«${t(`blast.charge_partial_label_${key}`)}»`).join(t('blast.charge_partial_join')), total: t('blast.charge_total_label'), defaultValue: 'Asignaste kilos a {{fields}} y no hay «{{total}}»: el factor de carga y la energía no se calcularán. Si esa columna es la carga total del pozo, asígnala a «{{total}}».' })}</p>}
         {requiredMissing.length > 0 && <p role="alert" className="text-xs text-mine-red">{t('blast.mapping_missing', { defaultValue: 'Asigne todos los campos obligatorios: {{fields}}', fields: requiredMissing.join(', ') })}</p>}
         {duplicateMappings.length > 0 && <p role="alert" className="text-xs text-mine-red">{t('blast.mapping_duplicate', { defaultValue: 'Cada columna del archivo debe asignarse a un solo campo.' })}</p>}
         {missingSources.length > 0 && <p role="alert" className="text-xs text-mine-red">{t('blast.mapping_source_missing', { defaultValue: 'Las columnas asignadas no existen en el encabezado del archivo: {{columns}}', columns: missingSources.join(', ') })}</p>}

@@ -25,6 +25,8 @@ from typing import Iterable
 
 import pandas as pd
 
+from core.column_utils import KILOS_CANDIDATES
+
 
 # ─── Canonical schema (single source of truth) ─────────────────────────────
 
@@ -36,6 +38,7 @@ class CanonicalField:
     unit: str
     aliases: tuple[str, ...]
     dtype: str = "float"  # "float" | "int" | "str"
+    alias_priority: bool = False
 
 
 CANONICAL_FIELDS: tuple[CanonicalField, ...] = (
@@ -53,6 +56,7 @@ CANONICAL_FIELDS: tuple[CanonicalField, ...] = (
     CanonicalField("Secuencia",      False, "Secuencia de detonación",    "",   ("Secuencia", "Secuencia_Iniciacion", "Detonador_Nro", "Sequence")),
     CanonicalField("Retardo_ms",     False, "Retardo",                    "ms", ("Retardo_ms", "Delay_ms", "Tiempo_Retardo")),
     CanonicalField("Fila",           False, "Fila del pozo",              "",   ("Numero_Fila", "Fila_Pozo", "Row", "Fila")),
+    CanonicalField("Kilos_Cargados_real", False, "Carga total (kg)",           "kg", KILOS_CANDIDATES, alias_priority=True),
     CanonicalField("Carga_Fondo_kg",     False, "Carga de fondo",          "kg", ("Carga_Fondo_kg", "Kilos_Fondo", "Bottom_Charge")),
     CanonicalField("Carga_Columna_kg",   False, "Carga de columna",        "kg", ("Carga_Columna_kg", "Kilos_Columna", "Column_Charge")),
     CanonicalField("Longitud_Carga_m",   False, "Longitud cargada",        "m",  ("Longitud_Carga_m", "Charge_Length")),
@@ -146,14 +150,17 @@ def auto_map(source_columns: Iterable[str]) -> MappingResult:
 
     # Pass 1: exact (normalized) matches
     for fdef in CANONICAL_FIELDS:
-        for src in sources:
+        if fdef.alias_priority:
+            ordered = [src for alias in fdef.aliases for src in sources if _normalize(src) == _normalize(alias)]
+        else:
+            ordered = [src for src in sources if any(_normalize(src) == _normalize(a) for a in fdef.aliases)]
+        for src in ordered:
             if src in claimed:
                 continue
-            if any(_normalize(src) == _normalize(a) for a in fdef.aliases):
-                mapping[fdef.name] = src
-                confidence[fdef.name] = ("exact", 1.0)
-                claimed.add(src)
-                break
+            mapping[fdef.name] = src
+            confidence[fdef.name] = ("exact", 1.0)
+            claimed.add(src)
+            break
 
     # Pass 2: fuzzy matches for remaining unmatched fields
     for fdef in CANONICAL_FIELDS:

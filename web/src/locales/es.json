@@ -515,6 +515,12 @@
     "field_Fila": "Fila",
     "field_Carga_Fondo_kg": "Carga de fondo (kg)",
     "field_Carga_Columna_kg": "Carga de columna (kg)",
+    "field_Kilos_Cargados_real": "Carga total (kg)",
+    "charge_total_label": "Carga total (kg)",
+    "charge_partial_label_Carga_Columna_kg": "Carga de columna",
+    "charge_partial_label_Carga_Fondo_kg": "Carga de fondo",
+    "charge_partial_join": " y ",
+    "charge_total_warning": "Asignaste kilos a {{fields}} y no hay «{{total}}»: el factor de carga y la energía no se calcularán. Si esa columna es la carga total del pozo, asígnala a «{{total}}».",
     "field_Longitud_Carga_m": "Longitud cargada (m)",
     "field_Tipo_Pozo": "Tipo de pozo",
     "field_Az_Diseno": "Azimut de diseño",
@@ -632,7 +638,9 @@
         "depth": "Profundidad (m)",
         "inclination": "Inclinación (°)",
         "attribute": "Atributo numérico",
-        "powderFactorPrimary": "PF principal (huella Voronoi · banco, g/t)"
+        "powderFactorPrimary": "PF principal (huella Voronoi · banco, g/t)",
+        "columnCharge": "Carga de columna (kg)",
+        "bottomCharge": "Carga de fondo (kg)"
       },
       "category": {
         "grid": "Mallas de tronadura (Grid)",

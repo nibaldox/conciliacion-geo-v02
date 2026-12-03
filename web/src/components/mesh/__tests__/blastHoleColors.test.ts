@@ -166,7 +166,7 @@ describe('mapBlastHoleColors', () => {
 
   it('exports Streamlit variable labels for selector integration', () => {
     expect(BLAST_HOLE_VARIABLE_OPTIONS.map(({ value }) => value)).toEqual([
-      'charge', 'powderFactorPrimary', 'powderFactor', 'powderFactorGeometry', 'collarElevation', 'hardness', 'diameter', 'hardnessIndex',
+      'charge', 'columnCharge', 'bottomCharge', 'powderFactorPrimary', 'powderFactor', 'powderFactorGeometry', 'collarElevation', 'hardness', 'diameter', 'hardnessIndex',
       'penetrationRate', 'depth', 'inclination', 'attribute',
     ]);
   });
@@ -477,5 +477,43 @@ describe('default blast hole variable', () => {
   it('falls back to the first available variable when none has values and to undefined when there are none', () => {
     expect(getDefaultBlastHoleVariable([hole('a', pfKeys)])).toBe('powderFactorPrimary');
     expect(getDefaultBlastHoleVariable([hole('a')])).toBeUndefined();
+  });
+
+  it('offers column and bottom charge as numeric kg variables only when they have values', () => {
+    const holes = [hole('a', { Kilos_Cargados_real: null, Carga_Columna_kg: 90, Carga_Fondo_kg: null }), hole('b', { Kilos_Cargados_real: null, Carga_Columna_kg: 130, Carga_Fondo_kg: null })];
+    const available = getAvailableBlastHoleVariables(holes);
+    expect(available).toContain('columnCharge');
+    expect(available).not.toContain('bottomCharge');
+    expect(available).not.toContain('charge');
+    expect(BLAST_HOLE_VARIABLE_OPTIONS.find(({ value }) => value === 'columnCharge')?.label).toBe('Carga de columna (kg)');
+    expect(BLAST_HOLE_VARIABLE_OPTIONS.find(({ value }) => value === 'bottomCharge')?.label).toBe('Carga de fondo (kg)');
+    expect(getAvailableBlastHoleVariables([hole('c', { Carga_Fondo_kg: 40 })])).toContain('bottomCharge');
+  });
+
+  it('colours column and bottom charge with Turbo over the fixed legacy 0-1000 kg range', () => {
+    const holes = [hole('low', { Carga_Columna_kg: 0, Carga_Fondo_kg: 0 }), hole('high', { Carga_Columna_kg: 1000, Carga_Fondo_kg: 1000 }), hole('none', { Carga_Columna_kg: null, Carga_Fondo_kg: null })];
+    for (const variable of ['columnCharge', 'bottomCharge'] as const) {
+      const result = mapBlastHoleColors(holes, { kind: 'variable', variable });
+      expect(result.legend).toMatchObject({ kind: 'variable', min: 0, max: 1000, unit: 'kg', palette: 'Turbo', missingCount: 1 });
+      expect(result.colorsByRowId.get('low')).toBe('#30123b');
+      expect(result.colorsByRowId.get('high')).toBe('#7a0402');
+      expect(result.colorsByRowId.get('none')).toBe('#808080');
+    }
+  });
+
+  it('keeps total charge and column charge independent', () => {
+    const holes = [hole('a', { Kilos_Cargados_real: 500, Carga_Columna_kg: 100 })];
+    const total = mapBlastHoleColors(holes, { kind: 'variable', variable: 'charge' });
+    const column = mapBlastHoleColors(holes, { kind: 'variable', variable: 'columnCharge' });
+    expect(total.legend).toMatchObject({ sourceKey: 'Kilos_Cargados_real' });
+    expect(column.legend).toMatchObject({ sourceKey: 'Carga_Columna_kg' });
+    expect(total.colorsByRowId.get('a')).not.toBe(column.colorsByRowId.get('a'));
+  });
+
+  it('defaults to charge, then column charge, then the first variable with values', () => {
+    expect(getDefaultBlastHoleVariable([hole('a', { Kilos_Cargados_real: 200, Carga_Columna_kg: 100 })])).toBe('charge');
+    expect(getDefaultBlastHoleVariable([hole('a', { Kilos_Cargados_real: null, Carga_Columna_kg: 100, Carga_Fondo_kg: 50, Diam_mm: 251 })])).toBe('columnCharge');
+    expect(getDefaultBlastHoleVariable([hole('a', { Carga_Columna_kg: null, Carga_Fondo_kg: 50, Diam_mm: 251 })])).toBe('bottomCharge');
+    expect(getDefaultBlastHoleVariable([hole('a', { Kilos_Cargados_real: null, Carga_Columna_kg: null, Diam_mm: 251 })])).toBe('diameter');
   });
 });

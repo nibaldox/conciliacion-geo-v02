@@ -30,7 +30,7 @@ export interface BlastHoleColorControlsProps {
 
 type ColorState = Partial<BlastViewColorConfig>;
 
-const FIXED_RANGE_VARIABLES: readonly BlastHoleVariable[] = ['charge', 'powderFactor', 'powderFactorGeometry', 'powderFactorPrimary'];
+const FIXED_RANGE_VARIABLES: readonly BlastHoleVariable[] = ['charge', 'columnCharge', 'bottomCharge', 'powderFactor', 'powderFactorGeometry', 'powderFactorPrimary'];
 const ERROR_COLOR = 'var(--status-error, #b91c1c)';
 
 function isValidRange(min: number | null | undefined, max: number | null | undefined): min is number {
@@ -64,7 +64,7 @@ export function BlastHoleColorControls({
 
   const availableVariables = useMemo(() => getAvailableBlastHoleVariables(records), [records]);
   const availableCategories = useMemo(() => getAvailableBlastHoleCategories(records), [records]);
-  const defaultKind: 'variable' | 'category' = availableVariables.some((item) => item === 'charge' || item === 'powderFactor')
+  const defaultKind: 'variable' | 'category' = availableVariables.some((item) => item === 'charge' || item === 'columnCharge' || item === 'powderFactor')
     ? 'variable'
     : availableCategories.length > 0 ? 'category' : 'variable';
 

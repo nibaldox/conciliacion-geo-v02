@@ -1123,6 +1123,9 @@ export interface BlastHole3DAttributes extends Record<string, unknown> {
   pf_voronoi_bench_g_per_ton?: number | null;
   pf_voronoi_bench_status?: string | null;
   kg_per_meter_loaded_column?: number | null;
+  Kilos_Cargados_real?: number | null;
+  Carga_Columna_kg?: number | null;
+  Carga_Fondo_kg?: number | null;
   n_decks?: number | null;
   explosive_mixed?: boolean | null;
   burden_source?: 'design_column' | 'knn_proxy' | null;

@@ -11,6 +11,8 @@ export type BlastHoleCategory = 'grid' | 'polygon' | 'phase' | 'bench';
 export type BlastHoleRangeMode = 'legacy' | 'data' | 'manual';
 export type BlastHoleVariable =
   | 'charge'
+  | 'columnCharge'
+  | 'bottomCharge'
   | 'powderFactor'
   | 'powderFactorPrimary'
   | 'powderFactorGeometry'
@@ -25,6 +27,8 @@ export type BlastHoleVariable =
 
 export const BLAST_HOLE_VARIABLE_OPTIONS: readonly { value: BlastHoleVariable; label: string }[] = [
   { value: 'charge', label: 'Carga Explosiva (Kg)' },
+  { value: 'columnCharge', label: 'Carga de columna (kg)' },
+  { value: 'bottomCharge', label: 'Carga de fondo (kg)' },
   { value: 'powderFactorPrimary', label: 'PF principal (huella Voronoi · banco, g/t)' },
   { value: 'powderFactor', label: 'PF g/t (área de influencia · largo vertical · densidad)' },
   { value: 'powderFactorGeometry', label: 'PF g/t (B·S·largo vertical·densidad)' },
@@ -103,10 +107,14 @@ export const BLAST_HOLE_CATEGORY_OPTIONS: readonly { value: BlastHoleCategory; l
 ];
 
 const CHARGE_KEYS = ['Kilos_Cargados_real', 'Kilos_Cargados', 'Carga_kg', 'Explosivo_kg'];
+const COLUMN_CHARGE_KEYS = ['Carga_Columna_kg'];
+const BOTTOM_CHARGE_KEYS = ['Carga_Fondo_kg'];
 const POWDER_FACTOR_KEYS = ['pf_g_per_ton_inf'];
 const GEOMETRY_POWDER_FACTOR_KEYS = ['pf_g_per_ton'];
 const VARIABLE_UNITS: Partial<Record<BlastHoleVariable, string>> = {
   charge: 'kg',
+  columnCharge: 'kg',
+  bottomCharge: 'kg',
   powderFactorPrimary: 'g/t',
   powderFactor: 'g/t',
   powderFactorGeometry: 'g/t',
@@ -117,11 +125,13 @@ const VARIABLE_UNITS: Partial<Record<BlastHoleVariable, string>> = {
 };
 const FIXED_RANGES: Partial<Record<BlastHoleVariable, readonly [number, number]>> = {
   charge: [0, 1000],
+  columnCharge: [0, 1000],
+  bottomCharge: [0, 1000],
   powderFactorPrimary: [0, 200],
   powderFactor: [0, 200],
   powderFactorGeometry: [0, 200],
 };
-const VARIABLE_ATTRIBUTE_KEYS: Partial<Record<Exclude<BlastHoleVariable, 'charge' | 'powderFactor' | 'powderFactorPrimary' | 'collarElevation' | 'hardness' | 'attribute'>, readonly string[]>> = {
+const VARIABLE_ATTRIBUTE_KEYS: Partial<Record<Exclude<BlastHoleVariable, 'charge' | 'columnCharge' | 'bottomCharge' | 'powderFactor' | 'powderFactorPrimary' | 'collarElevation' | 'hardness' | 'attribute'>, readonly string[]>> = {
   diameter: ['Diam_mm', 'Diametro', 'Diameter', 'Diametro_mm', 'diameter_mm'],
   hardnessIndex: ['indice_dureza', 'Indice_Dureza', 'hardness_index'],
   penetrationRate: ['tasa_penetracion', 'Tasa_Penetracion', 'penetration_rate'],
@@ -143,6 +153,8 @@ function hasResolvableValue(holes: readonly BlastHole3DRecord[], variable: Blast
 export function getAvailableBlastHoleVariables(holes: readonly BlastHole3DRecord[]): BlastHoleVariable[] {
   const conditional: readonly (readonly [BlastHoleVariable, readonly string[]])[] = [
     ['charge', CHARGE_KEYS],
+    ['columnCharge', COLUMN_CHARGE_KEYS],
+    ['bottomCharge', BOTTOM_CHARGE_KEYS],
     ['powderFactor', POWDER_FACTOR_KEYS],
     ['powderFactorGeometry', GEOMETRY_POWDER_FACTOR_KEYS],
     ['diameter', VARIABLE_ATTRIBUTE_KEYS.diameter ?? []],
@@ -171,6 +183,7 @@ export function blastHoleVariableHasValues(holes: readonly BlastHole3DRecord[], 
 export function getDefaultBlastHoleVariable(holes: readonly BlastHole3DRecord[]): BlastHoleVariable | undefined {
   const available = getAvailableBlastHoleVariables(holes);
   if (available.includes('charge') && blastHoleVariableHasValues(holes, 'charge')) return 'charge';
+  if (available.includes('columnCharge') && blastHoleVariableHasValues(holes, 'columnCharge')) return 'columnCharge';
   return available.find((variable) => blastHoleVariableHasValues(holes, variable)) ?? available[0];
 }
 
@@ -276,6 +289,8 @@ function validateManualRange(min: number | undefined, max: number | undefined): 
 
 function variableKeysFor(variable: BlastHoleVariable, attributeKey: string | undefined): readonly string[] {
   if (variable === 'charge') return CHARGE_KEYS;
+  if (variable === 'columnCharge') return COLUMN_CHARGE_KEYS;
+  if (variable === 'bottomCharge') return BOTTOM_CHARGE_KEYS;
   if (variable === 'powderFactorPrimary') return ['pf_voronoi_bench_g_per_ton'];
   if (variable === 'powderFactor') return POWDER_FACTOR_KEYS;
   if (variable === 'powderFactorGeometry') return GEOMETRY_POWDER_FACTOR_KEYS;
