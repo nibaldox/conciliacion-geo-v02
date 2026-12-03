@@ -1103,7 +1103,8 @@ def build_report_data(
 ) -> ReportData:
     """Assemble the frozen report model from persisted comparison rows."""
     settings = settings or {}
-    tolerances = dict(settings.get("tolerances") or {})
+    raw_tolerances = settings.get("tolerances") if isinstance(settings, Mapping) else None
+    tolerances = dict(raw_tolerances) if isinstance(raw_tolerances, Mapping) else {}
     unfiltered = [dict(r) for r in (comparisons or ()) if isinstance(r, Mapping)]
     level_assignment = assign_nominal_levels(unfiltered)
     filtered = _filter_with_levels(unfiltered, filters, level_assignment)

@@ -738,7 +738,18 @@ export function buildAnnotations(
       x: bench.toeDistance,
       y: bench.toeElevation,
       text: `B${bench.benchNumber}'<br><b>${bench.toeElevation.toFixed(0)}m</b>`,
-      showarrow: false,
+      // Label sits off the curve, 36 px left and 12 px up from the toe, joined
+      // to the toe by a thin leader line. axref/ayref 'pixel': ax/ay are screen
+      // pixels; the arrow tail is at (x+ax, y+ay), and ay < 0 is above the toe.
+      showarrow: true,
+      axref: 'pixel',
+      ayref: 'pixel',
+      ax: -36,
+      ay: -12,
+      xanchor: 'right',
+      arrowwidth: 1,
+      arrowcolor: '#888',
+      arrowsize: 0.3,
       font: { size: 10, color: '#888' },
     });
   }

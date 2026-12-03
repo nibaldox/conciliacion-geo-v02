@@ -23,6 +23,7 @@ const resultsMock = vi.hoisted(() => ({ current: [] as ComparisonResult[] }));
 
 vi.mock('../../../api/hooks', () => ({
   useResults: () => ({ data: resultsMock.current, isLoading: false, error: null }),
+  useSections: () => ({ data: [], isLoading: false, error: null }),
 }));
 
 vi.mock('../../../api/instabilities', () => ({

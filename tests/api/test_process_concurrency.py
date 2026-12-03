@@ -122,7 +122,9 @@ def test_pipeline_pool_and_status_throttle(isolated_data_dir, monkeypatch, pit_m
     intermediate = [w for w in writes if w[1] == 'processing' and w[2] > 0]
     assert len(intermediate) <= 10
     assert intermediate[-1][2:4] == (50, 50)
-    assert writes[-1][1:4] == ('complete', 50, 50)
+    assert writes[-1][1:4] == ('processing', 50, 50)
+    final = db.get_process_status("pipeline")
+    assert (final['status'], final['total_sections'], final['completed_sections']) == ('complete', 50, 50)
 
 
 @pytest.mark.parametrize('raw', ['', 'invalid', '0', '-1', '1.5'])

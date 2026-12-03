@@ -279,8 +279,8 @@ def test_preserved_keys_survive_and_other_keys_are_dropped() -> None:
     assert content == _compact_dumps(
         {
             "ok": True,
-            "weighted_score": {"global_score": 67.0},
             "pct_by_parameter": {"berma": 80.0},
+            "weighted_score": {"global_score": 67.0},
             "warnings": ["sección sin datos"],
             "tolerances": {"altura": {"neg": -1.0, "pos": 1.5}},
         }

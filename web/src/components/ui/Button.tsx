@@ -19,13 +19,17 @@ interface VariantStyle {
   hover?: React.CSSProperties;
   focus: string;
   textClass?: string;
+  hoverClass?: string;
 }
 
 const VARIANT_STYLES: Record<Variant, VariantStyle> = {
+  // Fondo con contraste AA (blanco sobre azul) en tema oscuro. El realce al
+  // pasar el cursor es una sombra interior que oscurece solo el fondo; el texto
+  // no cambia, así que el contraste no baja.
   primary: {
-    base: { backgroundColor: 'var(--color-mine-blue)', color: 'var(--color-accent-fg)' },
-    hover: { filter: 'brightness(1.1)' },
+    base: { backgroundColor: 'var(--color-action-primary)', color: 'var(--color-accent-fg)' },
     focus: 'focus-visible:ring-mine-blue',
+    hoverClass: 'hover:shadow-[inset_0_0_0_999px_rgba(0,0,0,0.12)]',
   },
   secondary: {
     base: {
@@ -45,18 +49,15 @@ const VARIANT_STYLES: Record<Variant, VariantStyle> = {
     hover: { filter: 'brightness(1.1)' },
     focus: 'focus-visible:ring-mine-red',
   },
-  // The Mission Control hero CTA — orange accent, uppercase,
-  // tracking, neon glow on hover. The "LAUNCH ENGINE" style.
+  // The Mission Control hero CTA. Resting style is the base accent (AA contrast);
+  // hover only lifts the button through hoverClass (no filter, so the text never dims).
   launch: {
     base: {
       backgroundColor: 'var(--color-accent)',
       color: 'var(--color-accent-fg)',
       boxShadow: '0 0 0 1px var(--color-accent-bright) inset, var(--shadow-glow-accent)',
     },
-    hover: {
-      backgroundColor: 'var(--color-accent-bright)',
-      boxShadow: 'none',
-    },
+    hoverClass: 'hover:-translate-y-px',
     focus: 'focus-visible:ring-accent',
     textClass: 'font-semibold',
   },
@@ -121,6 +122,7 @@ export function Button({
         'disabled:opacity-50 disabled:cursor-not-allowed',
         v.focus,
         v.textClass ?? '',
+        v.hoverClass ?? '',
         sizeCls,
         fullWidth ? 'w-full' : '',
         className,

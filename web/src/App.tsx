@@ -1,6 +1,6 @@
 import { applyTheme } from './utils/theme';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Suspense, useState, useEffect, useRef } from 'react';
+import { Suspense, useState, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { AppLayout } from './components/layout/AppLayout';
@@ -8,7 +8,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { useHotkeys } from './hooks/useHotkeys';
 import { DEMO_MESH_IDS, useSession } from './stores/session';
 import { useTheme } from './stores/theme';
-import { useSections } from './api/hooks';
+import { useResults, useSections } from './api/hooks';
 import { useWorkflowStatus } from './hooks/useWorkflowStatus';
 
 // Workspace Views
@@ -26,8 +26,89 @@ import { IconGrid, IconList, IconPlay, IconSections, IconUpload } from './compon
 import { EmptyState, type EmptyStateProps } from './components/ui/EmptyState';
 import { useStartDemo } from './components/demo/TryDemoButton';
 
-import { ExportPanel } from './components/export/ExportPanel';
-import { FloatingChatButton } from './components/ai-chat/FloatingChatButton';
+import { ExportBlastGate } from './components/export/ExportBlastGate';
+import { FloatingChatButton, isChatUiEnabled } from './components/ai-chat/FloatingChatButton';
+import { useWorkspaceModeCoordinator } from './components/ai-chat/useWorkspaceModeCoordinator';
+import { useWorkspaceMode } from './stores/workspaceMode';
+import { LocalTopoGate, isLocalTopoGateOpen } from './components/session/LocalTopoGate';
+import { TopoStorageNotice, isTopoStorageNoticeOpen } from './components/session/TopoStorageNotice';
+import { useTopoSync } from './localTopo/useTopoSync';
+import { LocalMeshCachePurge } from './localTopo/hooks';
+import { TOPO_GENERIC_ERROR_KEY, topoErrorKey } from './localTopo/errorKeys';
+import type { TopoSyncError } from './localTopo/sync';
+import { Button } from './components/ui/Button';
+import { useLocalTopo } from './stores/localTopo';
+
+function WorkspaceModeCoordinator() {
+  useWorkspaceModeCoordinator();
+  return null;
+}
+
+/**
+ * Sincroniza los perfiles de la topografía local con el servidor (F4.8a).
+ * Solo se monta con la topografía lista: el hook ya es inerte en cualquier otro
+ * estado y así las sesiones sin topografía local no abren consultas de más.
+ */
+function TopoSync({ onFailure }: { onFailure: (failure: TopoSyncFailure | null) => void }) {
+  const { error, retry } = useTopoSync();
+  // El aviso vive en el diseño (banner o columna principal), fuera de este árbol: se publica
+  // el fallo hacia `App` y se retira al sanar o al desmontarse la sincronización.
+  useEffect(() => {
+    onFailure(error ? { error, retry } : null);
+  }, [error, retry, onFailure]);
+  useEffect(() => () => onFailure(null), [onFailure]);
+  return null;
+}
+
+function TopoSyncMount({ onFailure }: { onFailure: (failure: TopoSyncFailure | null) => void }) {
+  const ready = useLocalTopo((s) => s.status === 'ready');
+  return ready ? <TopoSync onFailure={onFailure} /> : null;
+}
+
+interface TopoSyncFailure {
+  error: TopoSyncError;
+  retry: () => Promise<unknown>;
+}
+
+/**
+ * Aviso no bloqueante de que la sincronización de perfiles en segundo plano falló, con
+ * un botón para reintentar. El texto sale de la tabla única de códigos (C13).
+ */
+export function TopoSyncNotice({
+  failure,
+  className = '',
+}: {
+  failure: TopoSyncFailure;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
+  const onRetry = async () => {
+    if (retryingRef.current) return;
+    retryingRef.current = true;
+    setRetrying(true);
+    try {
+      await failure.retry();
+    } finally {
+      retryingRef.current = false;
+      setRetrying(false);
+    }
+  };
+  return (
+    <div
+      role="status"
+      data-slot="topo-sync-notice"
+      data-code={failure.error.code}
+      className={`flex flex-wrap items-center gap-2 rounded-lg border border-[var(--status-warn-border)] bg-surface px-3 py-2 text-xs text-text-secondary ${className}`.trim()}
+    >
+      <p className="min-w-0 flex-1">{t(topoErrorKey(failure.error.code) ?? TOPO_GENERIC_ERROR_KEY)}</p>
+      <Button type="button" size="sm" variant="secondary" loading={retrying} disabled={retrying} onClick={() => void onRetry()}>
+        {t('common.retry')}
+      </Button>
+    </div>
+  );
+}
 
 function WorkspaceEmptyState(props: EmptyStateProps) {
   return (
@@ -39,11 +120,40 @@ function WorkspaceEmptyState(props: EmptyStateProps) {
 
 // ─── Profiles workspace (grid ↔ detail toggle) ─────────────
 
-function ProfilesWorkspace() {
+export function ProfilesWorkspace() {
   const { t } = useTranslation();
   const setSelectedSection = useSession((s) => s.setSelectedSection);
+  const selectedSection = useSession((s) => s.selectedSection);
   const mode = useSession((s) => s.profilesMode);
   const setMode = useSession((s) => s.setProfilesMode);
+  const { data: sections } = useSections();
+  const { data: results } = useResults();
+
+  // Primera sección (orden de useSections) con al menos una fila de resultados.
+  // Coincidencia exacta por nombre, igual que el Dashboard (coverageSelectors.ts).
+  const firstSectionWithResults = useMemo(() => {
+    if (!sections || !results) return null;
+    const sectionsWithRows = new Set(results.map((row) => row.section));
+    return sections.find((section) => sectionsWithRows.has(section.name))?.id ?? null;
+  }, [sections, results]);
+
+  // Autoselección: una vez por entrada a Detalle (también al montar directamente en Detalle).
+  // Se rearma al salir de Detalle. Usa useSession.setState para no marcar selectedByUser.
+  const detailEntryHandled = useRef(false);
+  useEffect(() => {
+    if (mode !== 'detail') {
+      detailEntryHandled.current = false;
+      return;
+    }
+    if (detailEntryHandled.current) return;
+    if (selectedSection !== null) {
+      detailEntryHandled.current = true;
+      return;
+    }
+    if (firstSectionWithResults === null) return;
+    detailEntryHandled.current = true;
+    useSession.setState({ selectedSection: firstSectionWithResults, selectedByUser: false });
+  }, [mode, selectedSection, firstSectionWithResults]);
 
   const handleGridSelect = (id: string) => {
     setSelectedSection(id);
@@ -99,7 +209,16 @@ function ProfilesWorkspace() {
 
 
 
-function WorkspaceRouter() {
+function WorkspaceFrame({ aiFirst }: { aiFirst: boolean }) {
+  const { t } = useTranslation();
+  return <div className="h-full min-h-0">
+    <Suspense fallback={<div role="status" aria-label={t('common.loading', { defaultValue: 'Cargando…' })} className="workspace-skeleton"><div /><div /></div>}>
+      <WorkspaceRouter aiFirst={aiFirst} />
+    </Suspense>
+  </div>;
+}
+
+function WorkspaceRouter({ aiFirst }: { aiFirst: boolean }) {
   const activeWorkspaceView = useSession((s) => s.activeWorkspaceView);
   const designMeshId = useSession((s) => s.designMeshId);
   const topoMeshId = useSession((s) => s.topoMeshId);
@@ -122,12 +241,13 @@ function WorkspaceRouter() {
   const bothUploaded = !!designMeshId && !!topoMeshId;
   const hasSections = sections && sections.length > 0;
   useEffect(() => {
-    if (isComplete && !wasComplete.current && useSession.getState().activeWorkspaceView === '3d') {
+    if (!aiFirst && isComplete && !wasComplete.current && useSession.getState().activeWorkspaceView === '3d') {
       setActiveWorkspaceView('dashboard');
     }
     wasComplete.current = isComplete;
-  }, [isComplete, setActiveWorkspaceView]);
+  }, [aiFirst, isComplete, setActiveWorkspaceView]);
 
+  const content = (() => {
   if (!bothUploaded && activeWorkspaceView !== '3d') {
     return (
       <WorkspaceEmptyState
@@ -192,13 +312,15 @@ function WorkspaceRouter() {
     case 'export-ai':
       return (
         <div data-slot="export-workspace" className="h-full flex flex-col gap-5 overflow-y-auto pb-4">
-          <ExportPanel />
+          <ExportBlastGate />
           {!isVirtualDemoSession && <LazyAIReporter />}
         </div>
       );
     default:
       return null;
   }
+  })();
+  return <div key={activeWorkspaceView} className="workspace-view h-full min-h-0"><ErrorBoundary>{content}</ErrorBoundary></div>;
 }
 
 function LoadingSpinner() {
@@ -227,10 +349,16 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
   const { isDark } = useTheme();
   const { i18n } = useTranslation();
   const setActiveWorkspaceView = useSession((s) => s.setActiveWorkspaceView);
+  const aiFirst = isChatUiEnabled(import.meta.env.VITE_AI_CHAT) && import.meta.env.VITE_AI_FIRST === 'true';
+  const [restoreNoticeDismissed, setRestoreNoticeDismissed] = useState(false);
+  const topoGateOpen = useLocalTopo(isLocalTopoGateOpen);
+  const topoStorageNoticeOpen = useLocalTopo(isTopoStorageNoticeOpen);
+  const [topoSyncFailure, setTopoSyncFailure] = useState<TopoSyncFailure | null>(null);
 
   // Workspace view hotkeys
   useHotkeys(['1', '2', '3', '4', '5'], (e) => {
     const target = e.key;
+    if (aiFirst) useWorkspaceMode.getState().enterCopilot('manualView');
     if (target === '1') setActiveWorkspaceView('dashboard');
     if (target === '2') setActiveWorkspaceView('profiles');
     if (target === '3') setActiveWorkspaceView('3d');
@@ -253,21 +381,50 @@ function App({ sessionRestoreFailed = false }: { sessionRestoreFailed?: boolean 
     return () => i18n.off('languageChanged', handler);
   }, [i18n]);
 
+  const restoreNotice = sessionRestoreFailed && !restoreNoticeDismissed ? (
+    <div role="alert" className={`flex items-start justify-between gap-3 rounded-lg border p-3 text-sm ${aiFirst ? 'bg-surface-raised' : 'mx-4 mt-3'}`} style={{ borderColor: 'var(--status-nok-border)', color: 'var(--status-nok-text)' }}>
+      <span>{i18n.t('sessionRecovery.failed')}</span>
+      <button type="button" aria-label={i18n.t('sessionRecovery.dismiss')} onClick={() => setRestoreNoticeDismissed(true)} className="inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded text-text-secondary hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">×</button>
+    </div>
+  ) : null;
+
+  // Con la puerta abierta la sincronización no corre (la topografía no está `ready`) y el
+  // aviso se retira solo; con el aviso de almacenamiento ambos son independientes.
+  const syncNotice = topoSyncFailure ? (
+    <TopoSyncNotice failure={topoSyncFailure} className={aiFirst ? '' : 'mx-4 mt-3'} />
+  ) : null;
+
+  const workspace = (
+    <AppLayout
+      assistant={aiFirst}
+      banner={aiFirst && (restoreNotice || topoGateOpen || topoStorageNoticeOpen || syncNotice) ? (
+        <div className="flex flex-col gap-2">
+          {restoreNotice}
+          <LocalTopoGate />
+          <TopoStorageNotice />
+          {syncNotice}
+        </div>
+      ) : undefined}
+    >
+      {!aiFirst && restoreNotice}
+      {!aiFirst && <LocalTopoGate className="mx-4 mt-3" />}
+      {!aiFirst && <TopoStorageNotice className="mx-4 mt-3" />}
+      {!aiFirst && syncNotice}
+      <ErrorBoundary>
+        <WorkspaceFrame aiFirst={aiFirst} />
+      </ErrorBoundary>
+    </AppLayout>
+  );
   return (
     <QueryClientProvider client={queryClient}>
-      <AppLayout>
-        {sessionRestoreFailed && (
-          <div role="alert" className="mx-4 mt-3 rounded-lg border p-3 text-sm" style={{ borderColor: 'var(--color-status-error)', color: 'var(--color-status-error)' }}>
-            {i18n.t('sessionRecovery.failed')}
-          </div>
-        )}
-        <ErrorBoundary>
-          <Suspense fallback={<LoadingSpinner />}>
-            <WorkspaceRouter />
-          </Suspense>
-        </ErrorBoundary>
-      </AppLayout>
-      <FloatingChatButton />
+      <TopoSyncMount onFailure={setTopoSyncFailure} />
+      <LocalMeshCachePurge />
+      {aiFirst ? (
+        <>
+          <WorkspaceModeCoordinator />
+          {workspace}
+        </>
+      ) : <>{workspace}<FloatingChatButton /></>}
     </QueryClientProvider>
   );
 }

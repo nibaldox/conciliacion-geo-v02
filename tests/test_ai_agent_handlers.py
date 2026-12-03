@@ -839,12 +839,8 @@ class TestQueryResults:
         )
         query = await READ_HANDLERS["query_results"](session_id, ResultQueryArgs())
         pct_angle = query["pct_by_parameter"]["angle"]
-        assert pct_angle["n_evaluable"] == 3
-        assert pct_angle["pct"] == {
-            STATUS_CUMPLE: 33.3,
-            STATUS_FUERA: 33.3,
-            STATUS_NO_CUMPLE: 33.3,
-        }
+        assert pct_angle["n_evaluable"] == 1
+        assert pct_angle["pct"] == {STATUS_CUMPLE: 100.0}
         assert abs(sum(pct_angle["pct"].values()) - 100.0) < 0.2
         assert "-" not in pct_angle["pct"]
         assert "sin_medir" not in pct_angle["pct"]

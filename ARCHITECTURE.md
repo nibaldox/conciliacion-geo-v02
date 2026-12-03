@@ -81,6 +81,8 @@ For a single section run, the pipeline is:
 5. **Export** — `GET /api/v1/export/{excel|word|dxf|images}` reads the
    cached results and produces the artefact.
 
+Topografía local (rama `feat/topo-local`): el STL de la topografía se lee, corta y hashea en el navegador (Worker + wasm); el servidor solo guarda perfiles por sección, la grilla de planta y los perfiles del mapa de calor. Ver [docs/TOPO_LOCAL.md](docs/TOPO_LOCAL.md).
+
 For Drill & Blast, the web/API and Streamlit adapters share the processing
 contracts and domain functions in `core/`:
 

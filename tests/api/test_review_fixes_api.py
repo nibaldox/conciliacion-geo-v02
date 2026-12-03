@@ -97,11 +97,11 @@ def test_absent_hole_identifier_is_not_an_ordinal(client):
     assert [hole['hole_id'] for hole in holes] == ['sin dato', 'sin dato']
 
 
-def test_projected_profile_reports_legacy_status(client):
+def test_projected_profile_reports_no_data_status(client):
     sid = db.create_session()
     response = client.get('/api/v1/process/profiles/0/blast-holes', headers={'X-Session-ID': sid})
     assert response.status_code == 200
-    assert response.json()['data_status'] == 'legacy_reimport_required'
+    assert response.json()['data_status'] == 'no_data'
     assert response.json()['algorithm_version'] is None
 
 

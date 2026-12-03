@@ -25,6 +25,7 @@ vi.mock('../../../api/hooks', () => ({
   useResults: () => ({ data: mocks.rows }),
   useSections: () => ({ data: [{ id: '0', name: 'S-001' }] }),
   useSettings: () => ({ data: undefined }),
+  useMeshInfo: () => ({ data: undefined }),
 }));
 
 vi.mock('react-chartjs-2', () => ({

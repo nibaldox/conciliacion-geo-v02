@@ -111,6 +111,8 @@ Session via `X-Session-ID` header (auto-generated if absent, stored in SQLite). 
 
 Web quirks: **Cesium is pre-bundled at `web/public/Cesium/` (git-tracked, ~22 MB) — NOT an npm dep, do not add `cesium` to package.json.** PWA via Workbox (runtime-cache only; disable with `VITE_PWA=false` for Electron). Dev server polls the FS by default (avoids inotify ENOSPC on ~33k files). Bilingual i18n (ES/EN).
 
+- Topografía local (rama `feat/topo-local`): el STL de la topografía se procesa en el navegador (`web/src/engine` wasm + `web/src/localTopo`); el servidor guarda solo perfiles TPF1, grilla TPG1 y el registro de huella (`api/topo_local_*.py`). Contratos en `docs/TOPO_LOCAL_CONTRACT.md`.
+
 ### Persistence
 
 SQLite (`api/database.py`, `data/conciliacion.db`): tables for meshes, sections, extractions, results, settings, process_status. **Single-machine only — Render free-tier restarts wipe it; ephemeral by design.**

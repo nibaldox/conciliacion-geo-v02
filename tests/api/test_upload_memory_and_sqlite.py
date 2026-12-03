@@ -88,6 +88,9 @@ def handler_probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[Dict[str, Any]]:
 
     monkeypatch.setattr(db, "get_or_create_session", before_first_db_await(db.get_or_create_session))
     monkeypatch.setattr(db, "get_mesh", before_first_db_await(db.get_mesh))
+    monkeypatch.setattr(
+        db, "get_all_meshes_with_local", before_first_db_await(db.get_all_meshes_with_local)
+    )
 
     real_save_mesh_arrays = db.save_mesh_arrays
 

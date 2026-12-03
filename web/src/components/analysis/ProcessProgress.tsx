@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { useProcessStatus } from '../../api/hooks';
+import { isPipelineBusyStatus } from '../../localTopo/sync';
 
 export function ProcessProgress() {
   const { data: status } = useProcessStatus();
@@ -7,7 +8,7 @@ export function ProcessProgress() {
 
   if (!status || status.status === 'idle') return null;
 
-  const isProcessing = status.status === 'processing';
+  const isProcessing = isPipelineBusyStatus(status.status);
   const total = status.total_sections ?? 0;
   const completed = status.completed_sections ?? 0;
   const current = status.current_section;

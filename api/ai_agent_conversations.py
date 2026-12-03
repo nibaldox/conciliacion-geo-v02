@@ -76,6 +76,17 @@ _UI_CONTEXT_LINE = re.compile(
 _COMPACT_MAX_CHARS = 600
 _COMPACT_SUFFIX = "...[compacted]"
 _TOOL_KEEP_KEYS = frozenset({"ok", "error"}) | _OBSERVATION_PRESERVE_KEYS
+_COMPACT_DROP_KEYS = frozenset({"counts_meaning"})
+"""Preserved keys the compacted copy drops: the model already read them."""
+_COMPACT_PRIORITY_KEYS = (
+    "ok",
+    "error",
+    "n_compared_benches",
+    "n_truncated_berm_design",
+    "n_sections",
+    "pct_by_parameter",
+)
+"""Keys laid out first, in this order; the cut never falls inside them."""
 
 _CONVERSATION_ID_PREFIX = "conv_"
 
@@ -214,8 +225,11 @@ def _compact_tool_content(content: str) -> str:
     """Reduce one observation to its critical keys; idempotent.
 
     A JSON object keeps only ``ok``, ``error`` and the observation keys
-    of :data:`_OBSERVATION_PRESERVE_KEYS`; any other content is kept as
-    is. The result is cut to :data:`_COMPACT_MAX_CHARS` plus
+    of :data:`_OBSERVATION_PRESERVE_KEYS`, without ``counts_meaning``;
+    ``weighted_score`` keeps only its scalar entries. The priority keys
+    of :data:`_COMPACT_PRIORITY_KEYS` (bench counts, ``pct_by_parameter``)
+    come first and the cut never falls inside them. Any other content is
+    kept as is. The result is cut to :data:`_COMPACT_MAX_CHARS` plus
     :data:`_COMPACT_SUFFIX` when longer. Content already compacted stays
     identical.
     """
@@ -225,24 +239,39 @@ def _compact_tool_content(content: str) -> str:
         parsed = json.loads(content)
     except (ValueError, RecursionError):
         parsed = None
+    limit = _COMPACT_MAX_CHARS
     if isinstance(parsed, dict):
         if (
             set(parsed) <= _TOOL_KEEP_KEYS
             and len(content) <= _COMPACT_MAX_CHARS
         ):
             return content
-        text = _dumps_compact(
-            {
+        kept = {
+            key: value
+            for key, value in parsed.items()
+            if key in _TOOL_KEEP_KEYS and key not in _COMPACT_DROP_KEYS
+        }
+        score = kept.get("weighted_score")
+        if isinstance(score, dict):
+            kept["weighted_score"] = {
                 key: value
-                for key, value in parsed.items()
-                if key in _TOOL_KEEP_KEYS
+                for key, value in score.items()
+                if value is None or isinstance(value, (bool, int, float))
             }
-        )
+        block = {
+            key: kept[key] for key in _COMPACT_PRIORITY_KEYS if key in kept
+        }
+        ordered = {
+            **block,
+            **{key: value for key, value in kept.items() if key not in block},
+        }
+        limit = max(_COMPACT_MAX_CHARS, len(_dumps_compact(block)))
+        text = _dumps_compact(ordered)
     else:
         text = content
-    if len(text) <= _COMPACT_MAX_CHARS:
+    if len(text) <= limit:
         return text
-    return text[:_COMPACT_MAX_CHARS] + _COMPACT_SUFFIX
+    return text[:limit] + _COMPACT_SUFFIX
 
 
 def strip_screen_context(content: str) -> str:

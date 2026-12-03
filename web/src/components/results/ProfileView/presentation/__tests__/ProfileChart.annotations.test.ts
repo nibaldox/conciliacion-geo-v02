@@ -115,7 +115,7 @@ describe('buildAnnotations', () => {
     expect(buildAnnotations(vm, false)).toHaveLength(0);
   });
 
-  it("formats toe labels as B{number}' anchored at the toe point with no arrow", () => {
+  it("formats toe labels as B{number}' anchored at the toe point with a leader line", () => {
     const vm = makeViewModel([
       makeBench({ benchNumber: 7, toeDistance: 42, toeElevation: 3099 }),
     ]);
@@ -129,7 +129,7 @@ describe('buildAnnotations', () => {
     expect(annotation?.text).toContain("3099");
     expect(annotation?.x).toBe(42);
     expect(annotation?.y).toBe(3099);
-    expect(annotation?.showarrow).toBe(false);
+    expect(annotation?.showarrow).toBe(true);
     expect(annotation?.font).toEqual({ size: 10, color: '#888' });
   });
 });

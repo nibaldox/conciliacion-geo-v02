@@ -1,0 +1,121 @@
+{
+  "contract": "section-nodes.v1",
+  "note": "Golden de transporte TPF1 (W0.3). 'section' -> tpf1_golden.bin, 'station' -> tpf1_station_golden.bin.",
+  "section": {
+    "kind": "section",
+    "topo_sha256": "36ba20f4026c47844cfb324c6f44605819bbc5fdb128a52fef298d9f45d69629",
+    "cutter_version": "section-nodes.v1/mesh_plane-trimesh4.12.2/weld1e-3/round3",
+    "engine": {
+      "kind": "wasm",
+      "version": "0.1.0",
+      "fp_mode": 26
+    },
+    "items": [
+      {
+        "section_key": "0edb01f0ba88a3e8678e01ba14ba155e",
+        "status": "ok",
+        "warnings": [],
+        "n": 6,
+        "offset": 0,
+        "distances": [
+          -100.0,
+          -62.417,
+          -20.003,
+          0.0,
+          41.25,
+          99.999
+        ],
+        "elevations": [
+          3101.234567891,
+          3104.5,
+          3110.0000001,
+          3112.75,
+          3109.125,
+          3103.333333333
+        ]
+      },
+      {
+        "section_key": "b39ba5a65bfd187d32799a3ebd4ace6f",
+        "status": "ok",
+        "warnings": [],
+        "n": 3,
+        "offset": 12,
+        "distances": [
+          -75.0,
+          -10.5,
+          60.125
+        ],
+        "elevations": [
+          3098.0,
+          3099.987654321,
+          3105.5
+        ]
+      },
+      {
+        "section_key": "5801e0cf1d9e85db4bddd859485e6c5d",
+        "status": "failed",
+        "warnings": [
+          "no_section_intersection"
+        ],
+        "n": 0,
+        "offset": 0,
+        "distances": [],
+        "elevations": []
+      }
+    ],
+    "bin_sha256": "76d94bbc0e78e1f537b0a3fa8d5921128da34550814a9e1ecc915d17652c866b"
+  },
+  "station": {
+    "kind": "station",
+    "sector": "Sector Ñ-1",
+    "longitudinal_step": 2.0,
+    "topo_sha256": "36ba20f4026c47844cfb324c6f44605819bbc5fdb128a52fef298d9f45d69629",
+    "cutter_version": "section-nodes.v1/mesh_plane-trimesh4.12.2/weld1e-3/round3",
+    "engine": {
+      "kind": "wasm",
+      "version": "0.1.0",
+      "fp_mode": 26
+    },
+    "items": [
+      {
+        "section_key": "992bbf994c78cfb4f14a559c0ae4de2c",
+        "status": "ok",
+        "warnings": [],
+        "n": 5,
+        "offset": 0,
+        "distances": [
+          -40.0,
+          -12.345,
+          0.0,
+          17.5,
+          40.0
+        ],
+        "elevations": [
+          3100.5,
+          3101.25,
+          3102.0,
+          3101.8125,
+          3100.0625
+        ]
+      },
+      {
+        "section_key": "78ee5b60809c3ad08977f190e3dbfc1e",
+        "status": "ok",
+        "warnings": [],
+        "n": 3,
+        "offset": 10,
+        "distances": [
+          -40.0,
+          0.0,
+          40.0
+        ],
+        "elevations": [
+          3099.0,
+          3100.123456789,
+          3098.5
+        ]
+      }
+    ],
+    "bin_sha256": "7fb7e5d17cc2f60bbc94fc4665b0c7cc0ef84cc8e178b0acebc35a552560eaf9"
+  }
+}

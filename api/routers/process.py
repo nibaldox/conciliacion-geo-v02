@@ -9,6 +9,7 @@ Endpoints:
 """
 
 import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -18,7 +19,7 @@ import time
 import warnings
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -29,6 +30,12 @@ from fastapi import APIRouter, HTTPException, Query, Request
 import api.database as db
 import api.schemas as schemas
 from api._async_db import run_blast_limited, run_db, run_process_limited
+from api.detection_options import (
+    cutter_resolution,
+    detection_options_from_settings,
+    extract_parameters_options,
+    saved_process_settings,
+)
 from api.blast_identity import blast_data_status, blast_hole_id, blast_row_ids
 from core import (
     load_mesh,
@@ -51,12 +58,14 @@ from core.calculo_tronadura import proyectar_pozos_en_seccion
 from core.blast_correlation import compute_blast_geotech_correlation, compute_powder_factor
 from core.blast_model import fit_powder_factor_damage_model
 from core.column_utils import KILOS_CANDIDATES, first_present_column
-from core.config import DEFAULTS, DEPLOY, DETECTION, TOLERANCES as DEFAULT_TOLERANCES
+from core.config import DEFAULTS, DEPLOY, TOLERANCES as DEFAULT_TOLERANCES
 from core.design_achievement import (
     build_design_achievement_summary,
     build_sector_achievement_summary,
 )
 from core.report_data import ReportFilters, filter_comparisons as _filter_report_comparisons
+from core.section_cutter import section_line_from_dict
+from api.topo_source import TopoProfilesMissing, TopoSource, resolve_topo_source
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +111,39 @@ def _load_mesh_from_db(session_id: str, mesh_type: str) -> trimesh.Trimesh:
         raise HTTPException(400, f"Error loading {mesh_type} mesh: {exc}")
 
 
+def _load_topo_source(session_id: str, resolution: Optional[float] = None) -> TopoSource:
+    """Topography source of the session: server mesh, or stored local profiles.
+
+    The mesh path keeps calling ``_load_mesh_from_db`` and
+    ``cut_mesh_with_section_diagnostics`` by name of THIS module (looked up at
+    each call) so tests that monkeypatch them keep working. Only the
+    "topo mesh not uploaded" 400 of a session with a local registration falls
+    back to the stored profiles. ``resolution`` is the session's densification step.
+    """
+    return resolve_topo_source(
+        session_id,
+        lambda: _load_mesh_from_db(session_id, "topo"),
+        cutter="api.routers.process:cut_mesh_with_section_diagnostics",
+        resolution=resolution,
+    )
+
+
+def _session_cut_resolution(session_id: str) -> Optional[float]:
+    """Densification step of the saved ``process`` settings (``None`` = the cutter's default).
+
+    Raises 422 ``invalid_detection_setting`` for an invalid saved value.
+    """
+    options = detection_options_from_settings(saved_process_settings(db.get_settings(session_id)))
+    return cutter_resolution(options)
+
+
+def _cut_design(mesh: trimesh.Trimesh, section: SectionLine, resolution: Optional[float]):
+    """Design cut at the session's step; the cutter is looked up by name on each call."""
+    if resolution is None:
+        return cut_mesh_with_section_diagnostics(mesh, section)
+    return cut_mesh_with_section_diagnostics(mesh, section, resolution=resolution)
+
+
 def _extraction_to_dict(er: ExtractionResult) -> dict:
     """Convert an ExtractionResult to a JSON-serialisable dict."""
     return {
@@ -135,15 +177,7 @@ def _extraction_to_dict(er: ExtractionResult) -> dict:
 
 def _section_from_dict(d: dict) -> SectionLine:
     """Reconstruct a SectionLine from a database dict."""
-    return SectionLine(
-        name=d["name"],
-        origin=np.array(d["origin"]),
-        azimuth=float(d["azimuth"]),
-        length=float(d.get("length", 200)),
-        sector=d.get("sector", ""),
-        length_up=d.get("length_up"),
-        length_down=d.get("length_down"),
-    )
+    return section_line_from_dict(d)
 
 
 def _bench_to_dict(b: BenchParams) -> dict:
@@ -367,27 +401,180 @@ def _run_pipeline_sync(
 ) -> dict:
     """Thin stable alias around :func:`_execute_pipeline_sync`.
 
-    Synchronous helper invoked via the dedicated process executor from
-    :func:`run_process` and the agent's ``run_reconciliation`` handler.
-
-    CALLERS OWN THE FAILURE RESET: every caller must reset
-    ``process_status`` to ``idle`` on failure (:func:`run_process` does;
-    the agent's ``run_reconciliation`` handler does). Never add a
-    defensive reset here: a second idle-write after another request
-    claimed the session would clobber its ``running`` state and re-open
-    the concurrent-run hole this wrapper exists to close.
+    Synchronous helper run by :func:`_run_claimed_pipeline_sync` on the bounded process
+    executor, which owns the failure reset in the worker thread (so this alias needs none).
     """
     return _execute_pipeline_sync(session_id, sections_raw, body_overrides)
+
+
+class ProcessAlreadyRunning(Exception):
+    """The session is already ``running``/``processing``: the claim was refused."""
+
+
+class NoSectionsToProcess(Exception):
+    """The session has no sections; the claim was released."""
+
+
+#: Token of the run executing in this worker thread (set by :func:`claim_and_run_pipeline_sync`).
+_CURRENT_RUN_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "pipeline_run_id", default=None
+)
+
+
+class ProcessOverridesToSave:
+    """Per-run ``process`` overrides that must become the session's settings WITH the run's results.
+
+    Handed to :func:`claim_and_run_pipeline_sync` (the AI agent does it, ``POST /process`` does
+    not). Nothing is written when the run starts: the pipeline passes :attr:`values` to
+    :func:`api.database.commit_pipeline_results`, which merges them into ``settings.process`` in
+    the same ``BEGIN IMMEDIATE`` transaction as the results (after the run id, the busy status, the
+    topography and the detection settings were checked) and bumps ``settings_version`` once.
+    ``saved`` stays empty until that transaction commits, so a run that is rejected, superseded or
+    fails leaves the settings untouched (O12C-01).
+    """
+
+    def __init__(self, values: Dict[str, Any]) -> None:
+        self.values: Dict[str, Any] = dict(values)
+        self.saved: Dict[str, Any] = {}
+
+
+#: Overrides to save with the results of the run in this worker thread (see :class:`ProcessOverridesToSave`).
+_PENDING_PROCESS_SAVE: contextvars.ContextVar[Optional[ProcessOverridesToSave]] = contextvars.ContextVar(
+    "pipeline_pending_process_save", default=None
+)
+
+
+def claim_and_run_pipeline_sync(
+    session_id: str,
+    body_overrides: dict,
+    pipeline: Optional[Callable[[str, list, dict], dict]] = None,
+    save_overrides: Optional[ProcessOverridesToSave] = None,
+) -> dict:
+    """Claim the session, run the pipeline and release it on ANY failure, in the worker thread.
+
+    The whole life cycle of the ``running`` status lives here, in the thread that does the
+    work, so it never depends on the ASGI coroutine awaiting it: a cancelled coroutine
+    (client gone, shutdown; ``asyncio.CancelledError`` is not an ``Exception``) used to skip
+    the caller's ``except`` and leave the session ``running`` for ever, answering 409
+    ``process_running`` to every topography / mesh change (R28 F68AC-02). Claiming here
+    also closes the window between the claim and the start of the thread.
+
+    The return to ``idle`` carries the run token (R28 F68AC-03): if the lock was released
+    elsewhere and a newer run claimed the session, this one cannot touch its state.
+
+    Raises :class:`ProcessAlreadyRunning`, :class:`NoSectionsToProcess` or whatever the
+    pipeline raises (``HTTPException`` included), after the reset. ``pipeline`` is the
+    callable to run (default :func:`_run_pipeline_sync`; the agent handler passes its own
+    reference). ``save_overrides`` (optional) is saved into ``settings.process`` only if the run is
+    committed with the results, see :class:`ProcessOverridesToSave`.
+    """
+    run_id = db.begin_process_run(session_id)
+    if run_id is None:
+        raise ProcessAlreadyRunning(session_id)
+    return _run_claimed_pipeline_sync(session_id, run_id, body_overrides, pipeline, save_overrides)
+
+
+def _run_claimed_pipeline_sync(
+    session_id: str,
+    run_id: str,
+    body_overrides: dict,
+    pipeline: Optional[Callable[[str, list, dict], dict]] = None,
+    save_overrides: Optional[ProcessOverridesToSave] = None,
+) -> dict:
+    """Run the pipeline of a session already claimed under ``run_id``; release it on ANY failure."""
+    token = _CURRENT_RUN_ID.set(run_id)
+    save_token = _PENDING_PROCESS_SAVE.set(save_overrides)
+    try:
+        sections_raw = db.get_sections(session_id)
+        if not sections_raw:
+            raise NoSectionsToProcess(session_id)
+        return (pipeline or _run_pipeline_sync)(session_id, sections_raw, body_overrides)
+    except BaseException:
+        db.update_process_status(session_id, "idle", 0, 0, 0, run_id)
+        raise
+    finally:
+        _PENDING_PROCESS_SAVE.reset(save_token)
+        _CURRENT_RUN_ID.reset(token)
+
+
+def _claim_pipeline_run_sync(session_id: str) -> str:
+    """Claim the session for a run that will wait for a pipeline slot; refuse it if it has no sections."""
+    run_id = db.begin_process_run(session_id)
+    if run_id is None:
+        raise ProcessAlreadyRunning(session_id)
+    try:
+        if not db.get_sections(session_id):
+            raise NoSectionsToProcess(session_id)
+    except BaseException:
+        db.update_process_status(session_id, "idle", 0, 0, 0, run_id)
+        raise
+    return run_id
+
+
+_DETACHED_RUNS: set = set()
+
+
+def _forget_detached_run(task: "asyncio.Future[dict]") -> None:
+    _DETACHED_RUNS.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
+async def _claim_queue_and_run(
+    session_id: str,
+    body_overrides: dict,
+    pipeline: Optional[Callable[[str, list, dict], dict]],
+    save_overrides: Optional[ProcessOverridesToSave],
+) -> dict:
+    run_id = await run_db(_claim_pipeline_run_sync, session_id)
+    try:
+        return await run_process_limited(
+            _run_claimed_pipeline_sync, session_id, run_id, body_overrides, pipeline, save_overrides
+        )
+    except asyncio.CancelledError:
+        db.update_process_status(session_id, "idle", 0, 0, 0, run_id)
+        raise
+
+
+async def run_claimed_pipeline_limited(
+    session_id: str,
+    body_overrides: dict,
+    pipeline: Optional[Callable[[str, list, dict], dict]] = None,
+    save_overrides: Optional[ProcessOverridesToSave] = None,
+) -> dict:
+    """Claim the session, queue on the bounded pipeline executor and run (POST /process and the AI agent).
+
+    The claim is made in a worker thread BEFORE waiting for a slot, so a queued run already shows
+    ``running`` and a duplicate request is refused with :class:`ProcessAlreadyRunning`. The whole
+    claim -> queue -> run -> reset life cycle runs in a task detached from the caller: a cancelled
+    request (client gone) never leaves the session ``running``, nor abandons a claimed run in the
+    queue. Raises :class:`ProcessAlreadyRunning`, :class:`NoSectionsToProcess` or whatever the
+    pipeline raises, after the reset.
+    """
+    task = asyncio.ensure_future(
+        _claim_queue_and_run(session_id, body_overrides, pipeline, save_overrides)
+    )
+    _DETACHED_RUNS.add(task)
+    task.add_done_callback(_forget_detached_run)
+    return await asyncio.shield(task)
+
+
+def _tolerances_of(settings: Any) -> dict:
+    """Copy of the saved ``tolerances`` block; a missing, null or non-mapping one is empty (defaults)."""
+    raw = settings.get("tolerances") if isinstance(settings, dict) else None
+    return dict(raw) if isinstance(raw, dict) else {}
 
 
 def _merge_process_cfg(settings: dict, body_overrides: dict) -> dict:
     """Return the saved process settings with per-run overrides applied.
 
-    Pure: neither argument is mutated. Overrides win key by key.
+    Pure: neither argument is mutated. Overrides win key by key. A missing or ``None`` block is
+    empty; one that is not a mapping is a 422 ``invalid_detection_setting: process`` (never a
+    ``TypeError`` from unpacking it).
     """
     return {
-        **settings.get("process", {}),
-        **body_overrides.get("process", {}),
+        **saved_process_settings(settings),
+        **saved_process_settings(body_overrides),
     }
 
 
@@ -403,21 +590,32 @@ def _execute_pipeline_sync(
     run per-section work in a ``ThreadPoolExecutor``, persist extractions,
     and return a result dict ready for JSON encoding.
     """
-    # Load both meshes (will raise 400 if missing)
+    # Topography the run starts with (local fingerprint / topo mesh id): the results are only
+    # saved if it is still the current one (R27 F68A-01). Taken BEFORE loading the source.
+    topo_identity = db.get_topo_identity(session_id)
+    run_id = _CURRENT_RUN_ID.get()  # token of this run: progress is only written while it is current
+
+    # Merge settings: DB defaults ← body overrides. The detection options are the heatmap's too
+    # (``api.detection_options``); an invalid saved value is a 422 before any work starts.
+    settings = db.get_settings(session_id) or {}
+    process_cfg = _merge_process_cfg(settings, body_overrides)
+    detection_options = detection_options_from_settings(process_cfg)
+    extract_kwargs = extract_parameters_options(detection_options)
+    resolution = cutter_resolution(detection_options)  # None = the cutters' default (0.1 m)
+
+    # Load the design mesh and the topography source (raise 400 if missing)
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
-        mesh_topo = _load_mesh_from_db(session_id, "topo")
+        topo_source = _load_topo_source(session_id, resolution)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(400, f"Error loading meshes: {exc}")
 
-    # Merge settings: DB defaults ← body overrides
-    settings = db.get_settings(session_id) or {}
-    process_cfg = _merge_process_cfg(settings, body_overrides)
-    tolerances = settings.get("tolerances", {})
-
-    tolerances.update(body_overrides.get("tolerances", {}))
+    tolerances = _tolerances_of(settings)
+    override_tolerances = body_overrides.get("tolerances")
+    if isinstance(override_tolerances, dict):
+        tolerances.update(override_tolerances)
 
     # Fall back to DEFAULT_TOLERANCES if no tolerances were provided
     if not tolerances:
@@ -429,15 +627,32 @@ def _execute_pipeline_sync(
             "overall_angle": DEFAULT_TOLERANCES.overall_angle,
         }
 
-    resolution = process_cfg.get("resolution", 0.1)
-    face_threshold = process_cfg.get("face_threshold", DETECTION.face_threshold)
-    berm_threshold = process_cfg.get("berm_threshold", DETECTION.berm_threshold)
-
     # Reconstruct SectionLine objects
     sections = [_section_from_dict(s) for s in sections_raw]
 
+    # Missing local profiles -> 409 BEFORE opening the pool or touching the
+    # status (run_process then leaves the session at ``idle``).
+    topo_source.require_sections(sections)
+
+    # Per-run overrides that the caller wants kept (the AI agent's) are saved together with the
+    # results, never earlier. ``baseline_process`` is the SAVED ``process`` block the run started
+    # from: ``commit_pipeline_results`` compares it with the stored block at commit time, so a
+    # process-settings change made while the run worked supersedes it.
+    pending_save = _PENDING_PROCESS_SAVE.get()
+    pending_values: Dict[str, Any] = dict(pending_save.values) if pending_save is not None else {}
+    # A valid saved block is compared by the options it gives (a PUT that only materialises the
+    # defaults, or re-orders / re-spells the same values, is not a change). An INVALID one, masked by
+    # a per-run override, has no options to compare: its RAW snapshot is (O12D-02), so any change of
+    # the stored block during the run supersedes it.
+    baseline_detection: Optional[dict] = None
+    baseline_process: Optional[str] = None
+    try:
+        baseline_detection = detection_options_from_settings(saved_process_settings(settings))
+    except HTTPException:
+        baseline_process = db.process_block_snapshot(settings.get("process"))
+
     # Mark processing started
-    db.update_process_status(session_id, "processing", 0, len(sections))
+    db.update_process_status(session_id, "processing", 0, len(sections), 0, run_id)
 
     # Allocate result containers
     params_design_list: List[Optional[ExtractionResult]] = [None] * len(sections)
@@ -448,8 +663,8 @@ def _execute_pipeline_sync(
         """Worker: cut → extract → compare for a single section."""
         idx, sec = args
         try:
-            design_cut = cut_mesh_with_section_diagnostics(mesh_design, sec)
-            topo_cut = cut_mesh_with_section_diagnostics(mesh_topo, sec)
+            design_cut = _cut_design(mesh_design, sec, resolution)
+            topo_cut = topo_source.cut(sec)
             pd_prof = design_cut.profile
             pt_prof = topo_cut.profile
             if pd_prof is not None:
@@ -458,9 +673,7 @@ def _execute_pipeline_sync(
                     pd_prof.elevations,
                     sec.name,
                     sec.sector,
-                    resolution,
-                    face_threshold,
-                    berm_threshold,
+                    **extract_kwargs,
                 )
             else:
                 p_d = ExtractionResult(section_name=sec.name, sector=sec.sector)
@@ -470,9 +683,7 @@ def _execute_pipeline_sync(
                     pt_prof.elevations,
                     sec.name,
                     sec.sector,
-                    resolution,
-                    face_threshold,
-                    berm_threshold,
+                    **extract_kwargs,
                 )
             else:
                 p_t = ExtractionResult(section_name=sec.name, sector=sec.sector)
@@ -514,27 +725,18 @@ def _execute_pipeline_sync(
             now = time.monotonic()
             if completed == len(sections) or now - last_status_write >= DEFAULTS.process_status_min_interval_s:
                 db.update_process_status(
-                    session_id, "processing", completed, len(sections), completed
+                    session_id, "processing", completed, len(sections), completed, run_id
                 )
                 last_status_write = time.monotonic()
 
-    # Persist results
-    # Save extraction cache for each section
+    # Persist results: extraction cache, results and the ``complete`` status in ONE
+    # transaction that first checks the topography is still the one the run started with.
+    extractions: List[tuple] = []
     for idx, sec in enumerate(sections):
         if params_design_list[idx] is not None:
-            db.save_extraction(
-                session_id,
-                sec.name,
-                "design",
-                _extraction_to_dict(params_design_list[idx]),
-            )
+            extractions.append((sec.name, "design", _extraction_to_dict(params_design_list[idx])))
         if params_topo_list[idx] is not None:
-            db.save_extraction(
-                session_id,
-                sec.name,
-                "topo",
-                _extraction_to_dict(params_topo_list[idx]),
-            )
+            extractions.append((sec.name, "topo", _extraction_to_dict(params_topo_list[idx])))
 
     # Make comparison results JSON-safe before saving
     safe_results = []
@@ -542,10 +744,38 @@ def _execute_pipeline_sync(
         safe_c = {k: v for k, v in c.items() if k not in ("bench_design", "bench_real")}
         safe_results.append(safe_c)
 
-    db.save_results(session_id, safe_results)
-    db.update_process_status(
-        session_id, "complete", len(sections), len(sections), len(sections)
-    )
+    try:
+        saved = db.commit_pipeline_results(
+            session_id,
+            topo_identity,
+            extractions,
+            safe_results,
+            len(sections),
+            run_id=run_id,
+            process_overrides=pending_values,
+            expected_detection=baseline_detection,
+            expected_process=baseline_process,
+        )
+        if pending_save is not None:
+            pending_save.saved = dict(saved or {})
+    except db.StaleProcessRunError:
+        logger.warning("Pipeline of session %s discarded: a newer run owns the session", session_id)
+        raise HTTPException(
+            409,
+            detail={
+                "code": "process_superseded",
+                "message": "A newer analysis run took over the session; this run's results were discarded",
+            },
+        )
+    except db.TopoChangedDuringProcessError:
+        logger.warning("Pipeline of session %s discarded: the topography changed while it ran", session_id)
+        raise HTTPException(
+            409,
+            detail={
+                "code": "topo_changed_during_process",
+                "message": "The topography changed while the analysis was running; run it again",
+            },
+        )
 
     return {
         "status": "complete",
@@ -574,37 +804,30 @@ async def run_process(request: Request, body: Optional[schemas.ProcessSettings] 
     Results and extraction cache are persisted to the database.
 
     The bulk of the work (mesh loading, per-section cut/extract/compare,
-    DB persistence) is executed off the event loop via ``run_in_executor``.
+    DB persistence) is executed off the event loop on the bounded pipeline executor
+    (``DEPLOY.process_concurrency`` runs at once; the others queue).
     """
     try:
         session_id = await run_db(db.get_or_create_session, request.state.session_id)
 
-        claimed = await run_db(db.try_begin_process, session_id)
-        if not claimed:
-            logger.warning(
-                "Process rejected: status=409 detail=%s", _MSG_PROCESS_RUNNING
-            )
-            raise HTTPException(409, detail=_MSG_PROCESS_RUNNING)
+        body_overrides: dict = {}
+        if body is not None:
+            body_dict = body.model_dump() if hasattr(body, "model_dump") else body.dict()
+            body_overrides = body_dict
 
-        try:
-            sections_raw = await run_db(db.get_sections, session_id)
-            if not sections_raw:
-                raise HTTPException(400, "Load sections first")
-
-            body_overrides: dict = {}
-            if body is not None:
-                body_dict = body.model_dump() if hasattr(body, "model_dump") else body.dict()
-                body_overrides = body_dict
-
-            return await run_process_limited(
-                _run_pipeline_sync, session_id, sections_raw, body_overrides
-            )
-        except HTTPException:
-            await run_db(db.update_process_status, session_id, "idle")
-            raise
-        except Exception:
-            await run_db(db.update_process_status, session_id, "idle")
-            raise
+        # The claim, the run and the return to ``idle`` on any failure happen in worker threads
+        # (the claim before the run waits for a pipeline slot, so a queued run already shows
+        # ``running`` and a duplicate is refused), never in this coroutine: the reset survives a
+        # cancelled request (R28 F68AC-02).
+        return await run_claimed_pipeline_limited(session_id, body_overrides)
+    except ProcessAlreadyRunning:
+        logger.warning("Process rejected: status=409 code=process_running")
+        raise HTTPException(
+            409, detail={"code": "process_running", "message": _MSG_PROCESS_RUNNING}
+        )
+    except NoSectionsToProcess:
+        logger.warning("Process rejected: status=400 detail=Load sections first")
+        raise HTTPException(400, "Load sections first")
     except HTTPException as exc:
         logger.warning("Process rejected: status=%s detail=%s", exc.status_code, exc.detail)
         raise
@@ -707,18 +930,20 @@ def _build_profile_payload_sync(
     v2), and returns a JSON-ready dict.
     """
     sec = _section_from_dict(sec_dict)
+    resolution = _session_cut_resolution(session_id)
 
     # Load meshes and cut profiles
     try:
         mesh_design = _load_mesh_from_db(session_id, "design")
-        mesh_topo = _load_mesh_from_db(session_id, "topo")
+        topo_source = _load_topo_source(session_id, resolution)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(400, f"Error loading meshes: {exc}")
 
-    design_cut = cut_mesh_with_section_diagnostics(mesh_design, sec)
-    topo_cut = cut_mesh_with_section_diagnostics(mesh_topo, sec)
+    topo_source.require_sections([sec])
+    design_cut = _cut_design(mesh_design, sec, resolution)
+    topo_cut = topo_source.cut(sec)
     pd_prof = design_cut.profile
     pt_prof = topo_cut.profile
 
@@ -883,6 +1108,23 @@ def _update_reconciled_sync(
     if not topo_extraction:
         raise HTTPException(404, f"No extraction data for section {sec_name}")
 
+    # Resolve the topography source and require its profile BEFORE any write:
+    # a 409 here must leave ``extraction_cache`` and ``results`` untouched. Runs
+    # after the 404 so a session without extraction never reads the mesh. Any
+    # other failure keeps the legacy degraded behaviour (no as-built profile).
+    topo_source: Optional[TopoSource] = None
+    sec: Optional[SectionLine] = None
+    resolution = _session_cut_resolution(session_id)  # an invalid saved value stays a 422
+    try:
+        sec = _section_from_dict(sections_raw[section_id])
+        topo_source = _load_topo_source(session_id, resolution)
+        topo_source.require_sections([sec])
+    except TopoProfilesMissing:
+        raise
+    except Exception as exc:
+        topo_source = None
+        logger.warning("As-built profile unavailable for %s: %s", sec_name, exc)
+
     # Reconstruct benches from cache and apply updates
     benches = [_dict_to_bench(b) for b in topo_extraction.get("benches", [])]
 
@@ -926,7 +1168,7 @@ def _update_reconciled_sync(
 
     # Re-run comparison for this section
     settings = db.get_settings(session_id) or {}
-    tolerances = settings.get("tolerances", {})
+    tolerances = _tolerances_of(settings)
     if not tolerances:
         tolerances = {
             "bench_height": DEFAULT_TOLERANCES.bench_height,
@@ -938,11 +1180,12 @@ def _update_reconciled_sync(
 
     asbuilt_profile = None
     try:
-        sec = _section_from_dict(sections_raw[section_id])
-        mesh_topo = _load_mesh_from_db(session_id, "topo")
-        topo_cut = cut_mesh_with_section_diagnostics(mesh_topo, sec)
-        if topo_cut.profile is not None:
-            asbuilt_profile = (topo_cut.profile.distances, topo_cut.profile.elevations)
+        if topo_source is not None and sec is not None:
+            topo_cut = topo_source.cut(sec)
+            if topo_cut.profile is not None:
+                asbuilt_profile = (topo_cut.profile.distances, topo_cut.profile.elevations)
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.warning("As-built profile unavailable for %s: %s", sec_name, exc)
 
@@ -1401,7 +1644,7 @@ def _resolve_blast_correlation_rows(
         return [], sections_raw, resolved_tolerance, temporal_filter, _blast_histogram_values(df_holes)
 
     settings = db.get_settings(session_id) or {}
-    blast = settings.get("blast") or {}
+    blast = settings.get("blast") if isinstance(settings.get("blast"), dict) else {}
     rock_density_tm3 = blast.get("rock_density_tm3")
     height_fallback_m = blast.get("height_fallback_m")
     sector_density = blast.get("sector_density")
@@ -1882,7 +2125,7 @@ def _build_design_achievement_sync(
     rows = _filter_comparisons(unfiltered, sectors, sections, levels, benches)
 
     settings = db.get_settings(session_id) or {}
-    session_tol = (settings.get("tolerances") or {}).get("crest_toe_deviation")
+    session_tol = _tolerances_of(settings).get("crest_toe_deviation")
 
     warnings: List[str] = []
     tolerances_source = "core_default"

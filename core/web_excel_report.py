@@ -26,6 +26,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from core.blast_correlation import PF_DEFINITIONS
 from core.report_charts import STATUS_COLORS, STATUS_LABELS_ES
 from core.report_data import ReportData
+from core.report_text import clean_text, formula_like
 from core.report_texts import kpi_definitions, scope_lines
 
 SHEET_README = "Léeme"
@@ -114,6 +115,7 @@ class _Column:
     number_format: Optional[str] = None
     status: bool = False
     required: bool = False
+    user: bool = False  # free text of user origin: written as inert text
 
 
 def _hex(status: str) -> str:
@@ -140,6 +142,19 @@ def _number_or_text(value: Any) -> Any:
     if number is None:
         return text
     return int(number) if number == int(number) else number
+
+
+def _put_text(cell: Any, value: Any, user: bool = False) -> Any:
+    """Set a text cell. User-origin text never becomes a formula and keeps its look."""
+    if user and isinstance(value, str):
+        value = clean_text(value)
+        cell.value = value
+        cell.data_type = "s"
+        if formula_like(value):
+            cell.quotePrefix = True
+    else:
+        cell.value = clean_text(value)
+    return cell
 
 
 def _is_empty(value: Any) -> bool:
@@ -234,7 +249,8 @@ def _write_table(
                 if missing_text is None:
                     continue
                 value = missing_text
-            cell = ws.cell(row=start_row + offset, column=index, value=value)
+            value = clean_text(value)
+            cell = _put_text(ws.cell(row=start_row + offset, column=index), value, column.user)
             if column.number_format and not isinstance(value, str):
                 cell.number_format = column.number_format
             widths[index] = max(widths[index], _display_length(value, column.number_format) + 2)
@@ -395,10 +411,10 @@ def _write_readme(
     ws.cell(row=2, column=1, value="Libro analítico de la exportación web")
     row = 4
 
-    def line(label: str, text: Any) -> None:
+    def line(label: str, text: Any, user: bool = False) -> None:
         nonlocal row
-        ws.cell(row=row, column=1, value=label).alignment = _WRAP_TOP
-        ws.cell(row=row, column=2, value=text).alignment = _WRAP_TOP
+        _put_text(ws.cell(row=row, column=1), label).alignment = _WRAP_TOP
+        _put_text(ws.cell(row=row, column=2), text, user).alignment = _WRAP_TOP
         row += 1
 
     def section(title: str) -> None:
@@ -410,7 +426,7 @@ def _write_readme(
     for key, label in _META_LABELS:
         value = meta.get(key)
         if not _is_empty(value):
-            line(label, str(value))
+            line(label, str(value), user=True)
     generated = meta.get("generated_at")
     if _is_empty(generated):
         generated = datetime.now(report_tz()).isoformat(timespec="seconds")
@@ -705,8 +721,8 @@ def _write_summary(ws: Worksheet, data: ReportData) -> None:
         )
         for summary in data.sector_summaries:
             sector_counts = summary.get("profile_counts") or {}
-            ws.cell(row=row, column=1, value=_sector_label(summary.get("sector")))
-            ws.cell(row=row, column=2, value=", ".join(summary.get("levels") or ()) or "Todas")
+            _put_text(ws.cell(row=row, column=1), _sector_label(summary.get("sector")), True)
+            _put_text(ws.cell(row=row, column=2), ", ".join(summary.get("levels") or ()) or "Todas", True)
             ws.cell(row=row, column=3, value=sector_counts.get("CUMPLE"))
             ws.cell(row=row, column=4, value=sector_counts.get("FUERA"))
             ws.cell(row=row, column=5, value=sector_counts.get("NO_CUMPLE"))
@@ -764,10 +780,10 @@ def _deviation(bench: Any, parameter: str) -> Optional[float]:
 
 
 _BENCH_COLUMNS = (
-    _Column("sector", "Sector"),
-    _Column("section", "Sección"),
-    _Column("level_nominal", "Cota nominal"),
-    _Column("level", "Cota (m)"),
+    _Column("sector", "Sector", user=True),
+    _Column("section", "Sección", user=True),
+    _Column("level_nominal", "Cota nominal", user=True),
+    _Column("level", "Cota (m)", user=True),
     _Column("bench_num", "Banco", FMT_INT),
     _Column("type", "Tipo"),
     _Column("status", "Estado banco", status=True),
@@ -839,8 +855,8 @@ def _bench_records(data: ReportData) -> list[dict]:
 
 
 _SECTION_COLUMNS = (
-    _Column("sector", "Sector"),
-    _Column("section", "Sección"),
+    _Column("sector", "Sector", user=True),
+    _Column("section", "Sección", user=True),
     _Column("status", "Estado", status=True),
     _Column("score", "Puntaje ponderado (0-100)", FMT_SCORE),
     _Column("n_benches", "N° bancos", FMT_INT),
@@ -918,8 +934,8 @@ def _section_records(data: ReportData) -> list[dict]:
 
 def _sector_level_columns() -> tuple[_Column, ...]:
     columns = [
-        _Column("sector", "Sector"),
-        _Column("level_nominal", "Cota nominal"),
+        _Column("sector", "Sector", user=True),
+        _Column("level_nominal", "Cota nominal", user=True),
         _Column("n_sections", "N° secciones", FMT_INT),
         _Column("n_benches", "N° bancos", FMT_INT),
         _Column("n_match", "Comparados", FMT_INT),
@@ -992,10 +1008,10 @@ def _sector_level_records(data: ReportData) -> list[dict]:
 
 
 _BLAST_COLUMNS = (
-    _Column("date", "Fecha"),
-    _Column("mesh", "Malla"),
-    _Column("blast", "Tronadura"),
-    _Column("phase", "Fase"),
+    _Column("date", "Fecha", user=True),
+    _Column("mesh", "Malla", user=True),
+    _Column("blast", "Tronadura", user=True),
+    _Column("phase", "Fase", user=True),
     _Column("n_holes", "N° pozos", FMT_INT),
     _Column("kg_total", "Explosivo total (kg)", FMT_VOLUME),
     _Column("length_mean", "Largo medio de pozo (m)", FMT_M),
@@ -1005,7 +1021,7 @@ _BLAST_COLUMNS = (
     _Column("pf_gt_net", "FC neto medio (g/t)", FMT_PF),
     _Column("pf_vol", "FC volumétrico medio (kg/m³)", FMT_PF_VOL),
     _Column("n_pf", "Pozos con FC", FMT_INT),
-    _Column("explosive", "Explosivo"),
+    _Column("explosive", "Explosivo", user=True),
     _Column("n_assumed", "Pozos con explosivo de referencia no validada", FMT_INT),
 )
 _BLAST_GROUP_KEYS = ("fecha_tronadura", "Nombre_Malla_Original", "Blast", "Nombre_Fase")
@@ -1142,12 +1158,12 @@ _HOLE_NUMBER_FIELDS = (
 ) + tuple((name, name) for name in PF_DEFINITIONS)
 _PF_UNIT_FORMATS = {"g/t": FMT_PF, "kg/m3": FMT_PF_VOL, "kg/m2": FMT_M}
 _HOLE_COLUMNS = (
-    _Column("id", "Pozo", required=True),
-    _Column("label", "Etiqueta"),
-    _Column("mesh", "Malla"),
-    _Column("blast", "Tronadura"),
-    _Column("phase", "Fase"),
-    _Column("date", "Fecha"),
+    _Column("id", "Pozo", required=True, user=True),
+    _Column("label", "Etiqueta", user=True),
+    _Column("mesh", "Malla", user=True),
+    _Column("blast", "Tronadura", user=True),
+    _Column("phase", "Fase", user=True),
+    _Column("date", "Fecha", user=True),
     _Column("x", "Collar X (m)", FMT_M, required=True),
     _Column("y", "Collar Y (m)", FMT_M, required=True),
     _Column("z_collar", "Collar Z (m)", FMT_M, required=True),
@@ -1159,7 +1175,7 @@ _HOLE_COLUMNS = (
     _Column("azimuth", "Azimut (°)", FMT_DEG),
     _Column("stemming", "Taco (m)", FMT_M),
     _Column("kg", "Explosivo cargado (kg)", FMT_AREA, required=True),
-    _Column("explosive", "Explosivo", required=True),
+    _Column("explosive", "Explosivo", required=True, user=True),
     _Column("explosive_status", "Estado explosivo"),
     _Column("explosive_source", "Fuente explosivo"),
     _Column("bench_height", "Altura de banco (m)", FMT_M),

@@ -1,44 +1,44 @@
-import { lazy } from 'react';
+import { retryableLazy } from './retryableLazy';
 
 // Lazy load heavy components to reduce initial bundle
 
-export const LazyContourChart = lazy(() =>
+export const LazyContourChart = retryableLazy(() =>
   import('./mesh/ContourChart').then(m => ({ default: m.ContourChart }))
 );
 
-export const LazyMesh3DViewer = lazy(() =>
+export const LazyMesh3DViewer = retryableLazy(() =>
   import('./mesh/Mesh3DViewer').then(m => ({ default: m.Mesh3DViewer }))
 );
 
 
-export const LazyProfileView = lazy(() =>
+export const LazyProfileView = retryableLazy(() =>
   import('./results/ProfileView').then(m => ({ default: m.ProfileView }))
 );
 
-export const LazyProfilesGrid = lazy(() =>
+export const LazyProfilesGrid = retryableLazy(() =>
   import('./results/ProfileView').then(m => ({ default: m.ProfilesGrid }))
 );
 
-export const LazyResultsTable = lazy(() =>
+export const LazyResultsTable = retryableLazy(() =>
   import('./results/ResultsTable').then(m => ({ default: m.ResultsTable }))
 );
 
-export const LazyDashboard = lazy(() =>
+export const LazyDashboard = retryableLazy(() =>
   import('./results/Dashboard').then(m => ({ default: m.Dashboard }))
 );
 
-export const LazyBlastCorrelation = lazy(() =>
+export const LazyBlastCorrelation = retryableLazy(() =>
   import('./results/BlastCorrelation').then(m => ({ default: m.BlastCorrelation }))
 );
 
-export const LazyBlastWorkspace = lazy(() =>
+export const LazyBlastWorkspace = retryableLazy(() =>
   import('./results/BlastWorkspace').then(m => ({ default: m.BlastWorkspace }))
 );
 
-export const LazyBenchEditor = lazy(() =>
+export const LazyBenchEditor = retryableLazy(() =>
   import('./analysis/BenchEditor').then(m => ({ default: m.BenchEditor }))
 );
 
-export const LazyAIReporter = lazy(() =>
+export const LazyAIReporter = retryableLazy(() =>
   import('./export/AIReporter').then(m => ({ default: m.AIReporter }))
 );

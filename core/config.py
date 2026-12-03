@@ -133,6 +133,10 @@ class PipelineDefaults:
     target_faces_visual: int = 30000  # target faces for mesh decimation
     # max file upload size
     max_upload_mb: int = field(default_factory=lambda: _env_max_upload_mb("CONCILIACION_MAX_UPLOAD_MB", 500))
+    # PUT /topo/local/profiles body limit (MiB), read per request (contract C1/C6).
+    max_profile_body_mb: int = field(
+        default_factory=lambda: _env_max_upload_mb("CONCILIACION_MAX_PROFILE_BODY_MB", 32, ceiling=1024)
+    )
     match_threshold: float = 5.0      # meters, bench matching by elevation
     # Drill & Blast / geotech correlation
     blast_correlation_radius_m: float = 15.0   # meters — projection radius

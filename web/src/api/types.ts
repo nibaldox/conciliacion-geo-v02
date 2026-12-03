@@ -300,6 +300,14 @@ export interface HorizontalDeviationMeshResponse {
   assumptions?: string[];
   sector: string;
   bench_num: number | null;
+  /**
+   * Quién apoya el parche sobre la topografía. Su ausencia equivale a `'mesh'` (payload heredado:
+   * `vertices.z` ya viene apoyado en el servidor). Con `'client'` (topografía local) `vertices.z = 0`
+   * es un marcador y el visor lo sustituye por la cota de su malla más `drape_lift_m`.
+   */
+  drape_source?: 'mesh' | 'plan_grid' | 'client';
+  /** Elevación del parche sobre la superficie (m); solo con `drape_source: 'client'`. */
+  drape_lift_m?: number;
 }
 
 export type MatchType = 'MATCH' | 'MISSING' | 'EXTRA';
@@ -389,7 +397,7 @@ export interface ComparisonResult {
 }
 
 export interface ProcessStatus {
-  status: 'idle' | 'processing' | 'complete' | 'error';
+  status: 'idle' | 'running' | 'processing' | 'complete' | 'error';
   current_section: number | null;
   total_sections: number | null;
   completed_sections: number;
@@ -479,10 +487,12 @@ export interface MessageResponse {
 }
 
 export interface VerticesResponse {
-  x: number[];
-  y: number[];
-  z: number[];
+  x: readonly number[] | Float64Array;
+  y: readonly number[] | Float64Array;
+  z: readonly number[] | Float64Array;
   faces?: number[][];
+  /** Caras planas: 3 índices de vértice por triángulo (malla local del visor). Tiene prioridad sobre `faces`. */
+  flatFaces?: Uint32Array;
 }
 
 export interface ContourLine {
@@ -540,7 +550,7 @@ export interface BlastHolesOnProfileResponse extends BlastResponseProvenance {
 // snake_case to match the JSON wire format, consistent with the rest
 // of the types in this file (e.g. BlastHolesOnProfileResponse).
 
-export type BlastDataStatus = 'current' | 'legacy_reimport_required';
+export type BlastDataStatus = 'current' | 'legacy_reimport_required' | 'no_data';
 
 export interface BlastResponseProvenance {
   data_status?: BlastDataStatus;

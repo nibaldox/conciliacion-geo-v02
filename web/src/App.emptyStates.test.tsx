@@ -18,6 +18,7 @@ vi.mock('./components/layout/AppLayout', () => ({
 vi.mock('./components/ErrorBoundary', () => ({ ErrorBoundary: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 vi.mock('./api/hooks', () => ({
   useSections: () => ({ data: apiState.sections }),
+  useResults: () => ({ data: undefined }),
   useProcessStatus: () => ({ data: apiState.status }),
 }));
 vi.mock('./components/demo/TryDemoButton', () => ({ useStartDemo: () => apiState.startDemo }));
@@ -36,6 +37,7 @@ vi.mock('./components/export/ExportPanel', () => ({ ExportPanel: () => <div data
 
 import App from './App';
 import { DEMO_MESH_IDS, useSession, type DemoData } from './stores/session';
+import { useWorkspaceMode } from './stores/workspaceMode';
 
 const testI18n = i18n.createInstance();
 void testI18n.use(initReactI18next).init({ lng: 'es', resources: { es: { translation: es } }, initAsync: false });
@@ -50,6 +52,18 @@ function renderApp() {
 }
 
 describe('App workspace empty states', () => {
+  it('treats all five hotkeys as manual views under AI-first', async () => {
+    vi.stubEnv('VITE_AI_CHAT', 'true');
+    vi.stubEnv('VITE_AI_FIRST', 'true');
+    const user = userEvent.setup();
+    renderApp();
+    for (const key of ['1', '2', '3', '4', '5']) {
+      act(() => useWorkspaceMode.getState().focusConversation());
+      await user.keyboard(key);
+      expect(useWorkspaceMode.getState().lastReason).toBe('manualView');
+    }
+    vi.unstubAllEnvs();
+  });
   beforeEach(() => {
     apiState.sections = [];
     apiState.status = undefined;
@@ -76,7 +90,7 @@ describe('App workspace empty states', () => {
     const user = userEvent.setup();
     useSession.setState({ activeWorkspaceView: 'dashboard' });
     renderApp();
-    await user.click(await screen.findByRole('button', { name: 'Probar con datos demo' }));
+    await user.click(await screen.findByRole('button', { name: 'Probar con datos de ejemplo' }));
     expect(apiState.startDemo).toHaveBeenCalledOnce();
   });
 
@@ -84,7 +98,7 @@ describe('App workspace empty states', () => {
     useSession.setState({ activeWorkspaceView: 'dashboard', demoMode: true });
     renderApp();
     expect(await screen.findByRole('button', { name: 'Cargar superficies' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Probar con datos demo' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Probar con datos de ejemplo' })).not.toBeInTheDocument();
   });
 
   it('opens the sections step and switches to the 3D view when sections are missing', async () => {

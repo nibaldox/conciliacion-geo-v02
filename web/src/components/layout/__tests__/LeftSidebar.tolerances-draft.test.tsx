@@ -162,10 +162,7 @@ describe('LeftSidebar — edición rápida de tolerancias (draft + debounce)', (
       (p as { tolerances?: unknown }).tolerances !== undefined,
     );
     expect(tolerancesCalls.length).toBeGreaterThan(0);
-    const last = tolerancesCalls[tolerancesCalls.length - 1] as {
-      tolerances: Tolerances;
-      process: { resolution: number };
-    };
+    const last = tolerancesCalls[tolerancesCalls.length - 1] as { tolerances: Tolerances };
     expect(last.tolerances).toEqual({
       bench_height: { neg: 2.5, pos: 3 },
       face_angle: { neg: 5, pos: 5 },
@@ -174,7 +171,52 @@ describe('LeftSidebar — edición rápida de tolerancias (draft + debounce)', (
       overall_angle: { neg: 2, pos: 2 },
       crest_toe_deviation: { neg: 1, pos: 1 },
     });
-    expect(last.process.resolution).toBe(0.1);
+    expect(getMutateCalls().every((p) => !('process' in p))).toBe(true);
+  });
+
+  it('editar una tolerancia envía solo el bloque tolerances, sin process (O12C-04)', async () => {
+    const user = userEvent.setup();
+    renderSidebar();
+    const { neg } = await openTolerances(user);
+    await user.clear(neg);
+    await user.type(neg, '2.5');
+    await waitForDebounce();
+    const calls = getMutateCalls();
+    expect(calls.length).toBeGreaterThan(0);
+    for (const payload of calls) {
+      expect(Object.keys(payload)).toEqual(['tolerances']);
+    }
+    expect(calls.at(-1)?.tolerances?.bench_height).toEqual({ neg: 2.5, pos: 1.5 });
+  });
+
+  it('guardar parámetros envía solo process y no pisa el borrador de tolerancias', async () => {
+    const user = userEvent.setup();
+    renderSidebar();
+    await openTolerances(user);
+    const neg = screen.getByLabelText(BENCH_NEG) as HTMLInputElement;
+    await user.clear(neg);
+    await user.type(neg, '2.5');
+    await user.click(screen.getByRole('button', { name: /Guardar|guardar/i }));
+    expect(Object.keys(getMutateCalls().at(-1) ?? {})).toEqual(['process']);
+    expect(neg.value).toBe('2.5');
+    await waitForDebounce();
+    const toleranceCall = getMutateCalls().find((p) => p.tolerances !== undefined);
+    expect(toleranceCall).toBeDefined();
+    expect(Object.keys(toleranceCall ?? {})).toEqual(['tolerances']);
+    expect(toleranceCall?.tolerances?.bench_height).toEqual({ neg: 2.5, pos: 1.5 });
+  });
+
+  it('confirmar con un borrador de tolerancias pendiente envía solo tolerances', async () => {
+    const user = userEvent.setup();
+    renderSidebar();
+    const { neg } = await openTolerances(user);
+    await user.clear(neg);
+    await user.type(neg, '2.5');
+    await user.click(screen.getByRole('button', { name: 'Usar estos parámetros' }));
+    const calls = getMutateCalls();
+    expect(calls).toHaveLength(1);
+    expect(Object.keys(calls[0])).toEqual(['tolerances']);
+    expect(calls[0].tolerances?.bench_height).toEqual({ neg: 2.5, pos: 1.5 });
   });
 
   it('la UI muestra el draft al instante (no revierte al valor del GET congelado)', async () => {
@@ -185,20 +227,6 @@ describe('LeftSidebar — edición rápida de tolerancias (draft + debounce)', (
     await user.type(neg, '4');
     expect(neg.value).toBe('4');
     expect((screen.getByLabelText(BENCH_POS) as HTMLInputElement).value).toBe('1.5');
-  });
-
-  it('el botón guardar no pisa el borrador de tolerancias', async () => {
-    const user = userEvent.setup();
-    renderSidebar();
-    await openTolerances(user);
-    const neg = screen.getByLabelText(BENCH_NEG) as HTMLInputElement;
-    await user.clear(neg);
-    await user.type(neg, '2.5');
-    await user.click(screen.getByRole('button', { name: /Guardar|guardar/i }));
-    const saved = getMutateCalls().find((p) =>
-      (p as { tolerances?: Tolerances }).tolerances?.bench_height?.neg === 2.5,
-    );
-    expect(saved).toBeDefined();
   });
 
   it('un re-render desde el GET viejo no deshace la edición pendiente', async () => {

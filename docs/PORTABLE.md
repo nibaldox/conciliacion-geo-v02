@@ -78,3 +78,12 @@ lugar para mirar.
   advertencia la primera vez.
 - **Sin AppImage firmado en Linux**: algunos sistemas pueden mostrar
   advertencias de seguridad.
+
+## Topografía y sidecar en la app de escritorio
+
+Esta sección es para quien mantiene el empaquetado.
+
+- **Procesamiento:** la app de escritorio sigue procesando la topografía con su sidecar Python local (`conciliacion-api`, en `127.0.0.1:57890`). `electron/main.js` lo inicia mediante `electron/lib/spawn-sidecar.js`. No usa el motor del navegador: `electron/preload.js` expone `window.conciliacion`, y `getTopoMode()` (`web/src/localTopo/mode.ts`) devuelve `'server'` si ese puente existe, antes de comprobar `Worker` o `WebAssembly`.
+- **Empaquetado:** `conciliacion-api.spec` construye el sidecar con PyInstaller (`build.yml`, `build-portable.yml` y `release.yml` ejecutan `pyinstaller --clean --noconfirm conciliacion-api.spec`). PyInstaller sigue los imports desde `entry_api.py` y `api/main.py`. `hiddenimports` no es exhaustiva: `api.routers.session`, `simulations` y `mapping` no figuran en ella y se empaquetan porque `api/main.py:23` los importa de forma estática.
+- `api/routers/topo_local.py` viaja por ese mismo import (`api/main.py:23`). `api/topo_local_contract.py` viaja porque `api/database.py:19` lo importa a nivel de módulo.
+- `api/topo_source.py` **no** entra por el análisis de imports: hoy solo lo importa `tests/test_topo_source.py`. Antes de publicar un build, hay que importarlo desde un router o añadir `api.topo_source` a `hiddenimports` de `conciliacion-api.spec`.

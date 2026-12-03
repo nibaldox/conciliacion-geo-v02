@@ -5,6 +5,17 @@ import client, { getSessionId } from './client';
 import { invalidateInstabilityInputs, maskInstabilityCrossing } from './instabilities';
 import { GEOMETRY_CONFIGURATION_VERSION } from './types';
 import { useSession, DEMO_MESH_IDS, type DemoData } from '../stores/session';
+import { PROCESS_MUTATION_KEY } from './queryKeys';
+import { isLocalMeshId } from '../localTopo/contract';
+import { getLocalTopoController } from '../localTopo/controller';
+import {
+  useLocalMeshContours,
+  useLocalMeshInfo,
+  useLocalMeshVertices,
+  useLocalMeshVerticesRoi,
+} from '../localTopo/hooks';
+import { withHeatmapStations } from '../localTopo/heatmapStations';
+import { ensurePlanGrid, ensureProfiles } from '../localTopo/sync';
 import type {
   MeshInfo,
   UploadResponse,
@@ -66,9 +77,22 @@ function isDemoMeshId(meshId: string | null | undefined): boolean {
   return meshId === DEMO_MESH_IDS.design || meshId === DEMO_MESH_IDS.topo;
 }
 
-export function invalidateSectionDependents(qc: QueryClient): void {
+export interface InvalidateSectionDependentsOptions {
+  /**
+   * Invalida `['process-status']` aunque el store siga con ids de demo.
+   * Usarlo solo tras una mutación de malla confirmada por el servidor: el
+   * `onSuccess` del hook corre antes que el del llamador, que es quien
+   * actualiza `designMeshId`/`topoMeshId`.
+   */
+  force?: boolean;
+}
+
+export function invalidateSectionDependents(
+  qc: QueryClient,
+  { force = false }: InvalidateSectionDependentsOptions = {},
+): void {
   const { demoMode, demoData, designMeshId } = useSession.getState();
-  const demoActive = Boolean(demoMode && demoData && isDemoMeshId(designMeshId));
+  const demoActive = !force && Boolean(demoMode && demoData && isDemoMeshId(designMeshId));
   for (const queryKey of SECTION_DEPENDENT_QUERY_KEYS) {
     qc.invalidateQueries({ queryKey: [...queryKey] });
   }
@@ -109,7 +133,10 @@ function safeMax(xs: number[]): number {
 
 export function useMeshInfo(meshId: string | null) {
   const { demoMode, demoData } = useSession();
-  return useQuery({
+  // F4.7: ambos hooks se llaman siempre (reglas de React); solo uno queda habilitado.
+  const isLocal = isLocalMeshId(meshId);
+  const local = useLocalMeshInfo({ enabled: isLocal, meshId });
+  const network = useQuery({
     queryKey: ['mesh', meshId, demoMode],
     queryFn: async () => {
       if (demoMode && demoData && isDemoMeshId(meshId)) {
@@ -133,8 +160,9 @@ export function useMeshInfo(meshId: string | null) {
       }
       return client.get<MeshInfo>(`/meshes/${meshId}/info`).then(r => r.data);
     },
-    enabled: !!meshId,
+    enabled: !!meshId && !isLocal,
   });
+  return isLocal ? local : network;
 }
 
 export function useUploadMesh() {
@@ -150,9 +178,13 @@ export function useUploadMesh() {
         timeout: uploadTimeoutMs(file.size),
       }).then(r => r.data);
     },
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: ['meshes'] });
+      // Una topografía subida reemplaza a la local: la barra lateral debe dejar de
+      // mostrar el nombre local y «En este navegador».
+      if (variables.type === 'topo') qc.invalidateQueries({ queryKey: ['recent-sessions'] });
       invalidateInstabilityInputs(qc);
+      invalidateSectionDependents(qc, { force: true });
     },
   });
 }
@@ -179,7 +211,11 @@ export function useConfirmDxf() {
       client.post(`/meshes/dxf/confirm`, { upload_id: uploadId, layers, units }).then((response) => response.data),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['meshes'] });
+      // La confirmación no trae el tipo de malla: puede ser la topografía que reemplaza
+      // a la local, así que se invalida siempre (consulta liviana).
+      qc.invalidateQueries({ queryKey: ['recent-sessions'] });
       invalidateInstabilityInputs(qc);
+      invalidateSectionDependents(qc, { force: true });
     },
   });
 }
@@ -190,21 +226,32 @@ export function useCancelDxf() {
   });
 }
 
-export function useMeshVertices(meshId: string | null, _step = 150000) {
+/**
+ * Malla de vértices. `step` es el presupuesto de caras: en el servidor se envía
+ * tal cual (150 000 por defecto). En el camino local, sin `step` se usa el
+ * presupuesto del visor 3D (`LOCAL_VIEWER_MAX_FACES`, independiente del del
+ * servidor); con `step` explícito se usa ese valor (la vista en planta pide
+ * `PLAN_VIEW_MAX_FACES`) y la consulta tiene su propia clave de caché.
+ */
+export function useMeshVertices(meshId: string | null, step?: number) {
   const { demoMode, demoData } = useSession();
-  return useQuery({
-    queryKey: ['mesh-vertices', meshId, demoMode, _step],
+  const serverStep = step ?? 150000;
+  const isLocal = isLocalMeshId(meshId);
+  const local = useLocalMeshVertices({ enabled: isLocal, meshId, maxFaces: step });
+  const network = useQuery({
+    queryKey: ['mesh-vertices', meshId, demoMode, serverStep],
     queryFn: async () => {
       if (demoMode && demoData && isDemoMeshId(meshId)) {
         const kind = meshId === DEMO_MESH_IDS.design ? 'design' : 'topo';
         return demoData.vertices[kind] satisfies VerticesResponse;
       }
       return client
-        .get<VerticesResponse>(`/meshes/${meshId}/vertices`, { params: { step: _step } })
+        .get<VerticesResponse>(`/meshes/${meshId}/vertices`, { params: { step: serverStep } })
         .then(r => r.data);
     },
-    enabled: !!meshId,
+    enabled: !!meshId && !isLocal,
   });
+  return isLocal ? local : network;
 }
 
 export function useMeshVerticesRoi(meshId: string | null, bounds: readonly [number, number, number, number] | null, step = 60000) {
@@ -215,7 +262,9 @@ export function useMeshVerticesRoi(meshId: string | null, bounds: readonly [numb
     Math.round(bounds[2] * 100) / 100,
     Math.round(bounds[3] * 100) / 100,
   ] : undefined;
-  return useQuery({
+  const isLocal = isLocalMeshId(meshId);
+  const local = useLocalMeshVerticesRoi(bounds, step, { enabled: isLocal, meshId });
+  const network = useQuery({
     queryKey: ['mesh-vertices-roi', meshId, demoMode, roi, step],
     queryFn: async () => {
       if (demoMode && demoData && isDemoMeshId(meshId)) {
@@ -226,8 +275,9 @@ export function useMeshVerticesRoi(meshId: string | null, bounds: readonly [numb
         .get<VerticesResponse>(`/meshes/${meshId}/vertices/roi`, { params: { xmin, ymin, xmax, ymax, step } })
         .then((response) => response.data);
     },
-    enabled: !!meshId && !!roi && roi.every(Number.isFinite) && roi[0] < roi[2] && roi[1] < roi[3],
+    enabled: !!meshId && !isLocal && !!roi && roi.every(Number.isFinite) && roi[0] < roi[2] && roi[1] < roi[3],
   });
+  return isLocal ? local : network;
 }
 
 export interface HorizontalDeviationMeshRequest {
@@ -245,19 +295,35 @@ export function useHorizontalDeviationMesh(
 ) {
   return useQuery({
     queryKey: ['horizontal-deviation-mesh', topoMeshId, designMeshId, request],
-    queryFn: () => client
-      .get<HorizontalDeviationMeshResponse>(`/meshes/${topoMeshId}/horizontal-deviation`, {
-        params: {
-          design_mesh_id: designMeshId,
-          sector: request.sector,
-          bench_num: request.bench_num ?? undefined,
-          longitudinal_step: request.longitudinal_step,
-          vertical_step: request.vertical_step,
-        },
-      })
-      .then((response) => response.data),
+    queryFn: ({ signal }) => {
+      const fetchMap = (config?: { signal?: AbortSignal }) => client
+        .get<HorizontalDeviationMeshResponse>(`/meshes/${topoMeshId}/horizontal-deviation`, {
+          params: {
+            design_mesh_id: designMeshId,
+            sector: request.sector,
+            bench_num: request.bench_num ?? undefined,
+            longitudinal_step: request.longitudinal_step,
+            vertical_step: request.vertical_step,
+          },
+          ...config,
+        })
+        .then((response) => response.data);
+      // Topo local: las estaciones intermedias se cortan en el navegador y se suben antes de
+      // pedir el mapa (un reintento ante 409 `topo_profiles_missing`, F4.11).
+      if (isLocalMeshId(topoMeshId)) {
+        return withHeatmapStations(
+          { sector: request.sector, longitudinalStep: request.longitudinal_step, signal },
+          () => fetchMap({ signal }),
+        );
+      }
+      return fetchMap();
+    },
     enabled: enabled && !!topoMeshId && !!designMeshId && !isDemoMeshId(topoMeshId) && !isDemoMeshId(designMeshId) && request.sector !== null,
     staleTime: 60 * 1000,
+    // Topo local: `withHeatmapStations` ya hace su único reintento; el `retry` del QueryClient
+    // repetiría el ciclo completo de estaciones (W10-01). Se omite la clave para servidor y demo
+    // (un `retry: undefined` explícito pisaría el valor por defecto del QueryClient).
+    ...(isLocalMeshId(topoMeshId) ? { retry: false as const } : {}),
   });
 }
 
@@ -265,16 +331,38 @@ export function useDeleteMesh() {
   const qc = useQueryClient();
   return useMutation({
     ...instabilityInputLifecycle(qc),
-    mutationFn: (meshId: string) => client.delete(`/meshes/${meshId}`).then(r => r.data),
-    onSuccess: () => {
+    mutationFn: async (meshId: string) => {
+      if (!isLocalMeshId(meshId)) {
+        return client.delete(`/meshes/${meshId}`).then(r => r.data);
+      }
+      // Topografía local: primero el registro del servidor (si falla se puede
+      // reintentar con el motor intacto); un 404 = sin registro, ya está limpio.
+      let data: unknown = null;
+      try {
+        data = await client.delete('/topo/local').then(r => r.data);
+      } catch (error) {
+        if ((error as { response?: { status?: number } } | null)?.response?.status !== 404) throw error;
+      }
+      await getLocalTopoController().clear();
+      return data;
+    },
+    onSuccess: (_data, meshId) => {
       qc.invalidateQueries({ queryKey: ['meshes'] });
       invalidateInstabilityInputs(qc);
+      invalidateSectionDependents(qc, { force: true });
+      if (isLocalMeshId(meshId)) {
+        // `horizontal-deviation-mesh` ya lo cubre `invalidateSectionDependents`; las
+        // sesiones recientes cambian porque `topo_sha256` desaparece del registro.
+        qc.invalidateQueries({ queryKey: ['recent-sessions'] });
+      }
     },
   });
 }
 
 export function useMeshContours(meshId: string | null, interval = 15.0, resolution = 1) {
-  return useQuery({
+  const isLocal = isLocalMeshId(meshId);
+  const local = useLocalMeshContours(interval, resolution, { enabled: isLocal, meshId });
+  const network = useQuery({
     queryKey: ['mesh-contours', meshId, interval, resolution],
     queryFn: async () => {
       const data = await client
@@ -291,8 +379,9 @@ export function useMeshContours(meshId: string | null, interval = 15.0, resoluti
         })),
       };
     },
-    enabled: !!meshId,
+    enabled: !!meshId && !isLocal,
   });
+  return isLocal ? local : network;
 }
 
 /**
@@ -315,7 +404,7 @@ export function useMeshBreaklines(meshId: string | null) {
   return useQuery({
     queryKey: ['mesh-breaklines', meshId],
     queryFn: () => client.get<ContourData>(`/meshes/${meshId}/breaklines`).then(r => r.data),
-    enabled: !!meshId,
+    enabled: !!meshId && !isLocalMeshId(meshId),
   });
 }
 
@@ -423,16 +512,31 @@ export function useClearSections() {
 
 // ─── Process ───────────────────────────────────────────────
 
+// Definida en un módulo hoja (`queryKeys.ts`) para que `localTopo/sync.ts` no importe este archivo.
+export { PROCESS_MUTATION_KEY };
+
 export function useProcess() {
   const qc = useQueryClient();
   return useMutation({
     ...instabilityInputLifecycle(qc),
-    mutationFn: (settings: ProcessSettings & { tolerances?: Tolerances }) =>
-      client.post('/process', settings).then(r => r.data),
+    mutationKey: PROCESS_MUTATION_KEY,
+    mutationFn: async (settings: ProcessSettings & { tolerances?: Tolerances }) => {
+      // Topo local: los perfiles se calculan en el navegador; se suben antes de
+      // procesar. `fromProcess`: esta misma mutación ya está pendiente. Un
+      // `error` de la sincronización corta aquí (ProcessButton muestra su código);
+      // `skipped` sigue: el servidor decide y responde 409 `topo_profiles_missing`.
+      if (isLocalMeshId(useSession.getState().topoMeshId)) {
+        const sync = await ensureProfiles(qc, { fromProcess: true });
+        if (sync.state === 'error' && sync.error) throw syncFailure(sync.error);
+      }
+      return client.post('/process', settings).then(r => r.data);
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['process-status'] });
       qc.invalidateQueries({ queryKey: ['results'] });
       qc.invalidateQueries({ queryKey: ['profile'] });
+      // El mapa de calor depende de la resolución y los umbrales con que se reprocesó.
+      qc.invalidateQueries({ queryKey: ['horizontal-deviation-mesh'] });
       qc.invalidateQueries({ queryKey: ['export-levels'] });
       invalidateInstabilityInputs(qc);
     },
@@ -445,7 +549,8 @@ export function useProcessStatus() {
     queryFn: () => client.get<ProcessStatus>('/process/status').then(r => r.data),
     refetchInterval: (query) => {
       const data = query.state.data;
-      return data?.status === 'processing' ? 1000 : false;
+      const status = data?.status;
+      return status === 'processing' || status === 'running' ? 1000 : false;
     },
   });
 }
@@ -956,19 +1061,67 @@ function downloadBlob(blob: Blob, filename: string): void {
   URL.revokeObjectURL(url);
 }
 
+function readBlobText(blob: Blob): Promise<string> {
+  if (typeof blob.text === 'function') return blob.text();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsText(blob);
+  });
+}
+
+/**
+ * Con `responseType: 'blob'` el cuerpo de un 4xx llega como `Blob`. Si es JSON,
+ * lo sustituye por el objeto decodificado (`response.data.detail.code` queda
+ * accesible para quien muestre el error); si no, deja el error intacto.
+ */
+async function decodeBlobError(error: unknown): Promise<void> {
+  const response = (error as { response?: { data?: unknown } } | null)?.response;
+  if (!response || typeof Blob === 'undefined' || !(response.data instanceof Blob)) return;
+  try {
+    const parsed: unknown = JSON.parse(await readBlobText(response.data));
+    if (parsed && typeof parsed === 'object') response.data = parsed;
+  } catch {
+    // Cuerpo que no es JSON: se conserva el Blob original.
+  }
+}
+
+/** Error con la forma de axios (`response.data.detail`) para fallos de sincronización local. */
+function syncFailure(detail: { code: string; message: string }): Error {
+  return Object.assign(new Error(detail.message), { response: { data: { detail } } });
+}
+
 function useExportMutation(endpoint: string, defaultFilename: string, withParams = true) {
+  const qc = useQueryClient();
   return useMutation<ExportResult, Error, ExportProjectInfo | void>({
-    mutationFn: (params?: ExportProjectInfo | void) => {
+    mutationFn: async (params?: ExportProjectInfo | void) => {
+      // Topo local: perfiles y grilla de planta se suben antes de pedir el
+      // archivo. Si algo queda sin subir, el servidor responde 409
+      // `topo_profiles_missing` (se decodifica abajo) en vez de exportar a medias.
+      if (isLocalMeshId(useSession.getState().topoMeshId)) {
+        const sync = await ensureProfiles(qc);
+        if (sync.state === 'error' && sync.error) throw syncFailure(sync.error);
+        // Solo la huella distinta aborta; otros fallos de grilla degradan sin relieve (C8).
+        const grid = await ensurePlanGrid(qc);
+        if (grid.state === 'error' && grid.error?.code === 'topo_fingerprint_mismatch') {
+          throw syncFailure(grid.error);
+        }
+      }
       const config = withParams
         ? { params: buildExportQuery(params as ExportProjectInfo | undefined), responseType: 'blob' as const, timeout: 600000 }
         : { responseType: 'blob' as const, timeout: 600000 };
-      return client.get(endpoint, config).then(r => {
+      try {
+        const r = await client.get(endpoint, config);
         const disposition = readHeader(r.headers, 'content-disposition');
         const filename = filenameFromDisposition(disposition, defaultFilename);
         downloadBlob(r.data, filename);
         const appliedFilters = readHeader(r.headers, 'x-export-filters-applied') ?? null;
         return { filename, appliedFilters };
-      });
+      } catch (error) {
+        await decodeBlobError(error);
+        throw error;
+      }
     },
   });
 }
@@ -1018,9 +1171,16 @@ export function useUpdateSettings() {
     // the others — the router merges only the blocks actually present.
     mutationFn: (settings: SettingsUpdate) =>
       client.put('/settings', settings).then(r => r.data),
-    onSuccess: () => {
+    onSuccess: (_data, settings) => {
       qc.invalidateQueries({ queryKey: ['settings'] });
       invalidateInstabilityInputs(qc);
+      // Resolución y umbrales cambian perfiles y mapa de calor: sin esto siguen sirviendo la
+      // resolución anterior (staleTime del mapa). Con topo local, el refetch del mapa pasa una
+      // vez por `withHeatmapStations`; invalidar no añade reintentos ni bucles.
+      if (settings.process) {
+        qc.invalidateQueries({ queryKey: ['horizontal-deviation-mesh'] });
+        qc.invalidateQueries({ queryKey: ['profile'] });
+      }
     },
   });
 }

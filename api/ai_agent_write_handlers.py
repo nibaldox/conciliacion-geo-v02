@@ -29,10 +29,12 @@ Section semantics mirror the REST router (``api.routers.sections``):
   (``db.invalidate_analysis``). Mutations are rejected with
   ``process_running`` while the session is ``running`` or ``processing``.
 - ``run_reconciliation`` reuses ``_run_pipeline_sync`` off the event
-  loop, claims the session atomically via ``db.try_begin_process``
-  (losing callers get a clean ``process_running`` observation), and
-  resets the status to ``idle`` whenever the pipeline does not complete
-  so the session can never stay stuck at ``running``.
+  loop through ``run_claimed_pipeline_limited``, which claims the session
+  atomically (losing callers get a clean ``process_running`` observation),
+  queues on the bounded pipeline executor shared with ``POST /process`` and
+  resets the status to ``idle`` in a worker thread whenever the pipeline does
+  not complete, so the session can never stay stuck at ``running`` (not even
+  if the awaiting coroutine is cancelled).
 - ``export_report`` returns download METADATA only — never binary. Its
   ``sector``/``levels_by_sector`` filters are checked against the session's
   real sectors and nominal levels before they reach the router.
@@ -54,7 +56,7 @@ from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Sequence
 
 import api.database as db
 import numpy as np
-from api._async_db import run_db, run_process_limited
+from api._async_db import run_db
 from api.ai_agent_handlers import READ_HANDLERS
 from api.schemas import ExportFilters
 from fastapi import HTTPException
@@ -107,6 +109,11 @@ _MSG_SECTIONS_BUSY = (
 )
 _MSG_NO_SECTIONS = (
     "No hay secciones definidas: genera secciones antes de procesar."
+)
+_MSG_TOPO_PROFILES_MISSING = (
+    "Faltan los perfiles de la topografía local para las secciones: "
+    "{sections}. Carga la topografía en el navegador para calcularlos y "
+    "vuelve a ejecutar la conciliación."
 )
 _MSG_NO_RESULTS = (
     "No hay resultados de conciliación: ejecuta el procesamiento "
@@ -487,48 +494,45 @@ async def delete_section(session_id: str, args: SectionDeleteArgs) -> Dict[str, 
     }
 
 
+#: Structured 409 codes of the pipeline that the agent reports by code instead of ``pipeline_rejected``.
+_STRUCTURED_409_CODES = frozenset({"process_superseded", "topo_changed_during_process", "process_running"})
+
+
 async def run_reconciliation(
     session_id: str, args: RunReconciliationArgs
 ) -> Dict[str, Any]:
     """Run the full pipeline via the router's own sync helper.
 
-    Guarded against concurrent runs with an atomic claim
-    (``db.try_begin_process``): the conditional UPDATE lets exactly one
-    caller transition the session to ``running``, so the expensive
-    pipeline is never launched twice. Whenever the pipeline does not
-    complete (rejection or unexpected failure) the status is reset to
-    ``idle`` so the session is never left stuck at ``running``.
+    Guarded against concurrent runs with an atomic claim: the conditional UPDATE lets
+    exactly one caller transition the session to ``running``, so the expensive pipeline
+    is never launched twice. The claim, the run (on the bounded pipeline executor) and the
+    return to ``idle`` on any failure (rejection, error or a cancelled coroutine) all happen in
+    worker threads (``run_claimed_pipeline_limited``), so the session is never left stuck at
+    ``running``.
     """
-    claimed = await run_db(db.try_begin_process, session_id)
-    if not claimed:
+    overrides = args.model_dump(exclude_none=True)
+    to_save = ProcessOverridesToSave(overrides)
+    try:
+        result = await run_claimed_pipeline_limited(
+            session_id,
+            {"process": overrides},
+            _run_pipeline_sync,
+            to_save,
+        )
+    except ProcessAlreadyRunning:
         return {
             "ok": False,
             "error": "process_running",
             "message": _MSG_PROCESS_RUNNING,
         }
-    sections_raw = await run_db(db.get_sections, session_id)
-    if not sections_raw:
-        await run_db(db.update_process_status, session_id, "idle")
+    except NoSectionsToProcess:
         return {
             "ok": False,
             "error": "no_sections",
             "message": _MSG_NO_SECTIONS,
         }
-    body_overrides = {"process": args.model_dump(exclude_none=True)}
-    try:
-        result = await run_process_limited(
-            _run_pipeline_sync, session_id, sections_raw, body_overrides
-        )
     except HTTPException as exc:
-        await run_db(db.update_process_status, session_id, "idle")
-        return {
-            "ok": False,
-            "error": "pipeline_rejected",
-            "message": str(exc.detail)[:200],
-        }
-    except Exception:
-        await run_db(db.update_process_status, session_id, "idle")
-        raise
+        return _with_saved_settings(_rejected_by_pipeline(exc), to_save)
     warnings = result.get("profile_warnings") or {}
     n_sections_with_warnings = sum(
         1
@@ -541,7 +545,45 @@ async def run_reconciliation(
         "total_sections": result.get("total_sections"),
         "total_results": result.get("total_results"),
         "n_sections_with_warnings": n_sections_with_warnings,
+        "saved_settings": dict(to_save.saved),
     }
+
+
+def _rejected_by_pipeline(exc: HTTPException) -> Dict[str, Any]:
+    """Observation for an ``HTTPException`` raised by the pipeline of ``run_reconciliation``."""
+    detail = exc.detail
+    if isinstance(detail, dict) and detail.get("code") == "topo_profiles_missing":
+        missing = [str(name) for name in detail.get("missing") or []]
+        return {
+            "ok": False,
+            "error": "topo_profiles_missing",
+            "missing": missing,
+            "message": _MSG_TOPO_PROFILES_MISSING.format(sections=_listing(missing, 10)),
+        }
+    if isinstance(detail, dict) and detail.get("code") in _STRUCTURED_409_CODES:
+        return {
+            "ok": False,
+            "error": str(detail["code"]),
+            "message": str(detail.get("message") or detail["code"])[:200],
+        }
+    return {
+        "ok": False,
+        "error": "pipeline_rejected",
+        "message": str(exc.detail)[:200],
+    }
+
+
+def _with_saved_settings(observation: Dict[str, Any], to_save: Any) -> Dict[str, Any]:
+    """Add ``saved_settings`` to a failed run only when its overrides really were saved.
+
+    The overrides are written in the same transaction as the results, so a failed run never has
+    any (``to_save.saved`` is empty); the check stays so the observation can never claim a save
+    that did not happen.
+    """
+
+    if to_save.saved:
+        observation["saved_settings"] = dict(to_save.saved)
+    return observation
 
 
 def _error(code: str, message: str) -> Dict[str, Any]:
@@ -779,7 +821,13 @@ __all__ = [
 ]
 
 
-from api.routers.process import _run_pipeline_sync
+from api.routers.process import (
+    NoSectionsToProcess,
+    ProcessAlreadyRunning,
+    ProcessOverridesToSave,
+    _run_pipeline_sync,
+    run_claimed_pipeline_limited,
+)
 from api.routers.sections import (
     SectionNameTakenError,
     _append_sections,

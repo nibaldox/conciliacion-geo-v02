@@ -53,6 +53,7 @@ from core.compliance_status import (
     STATUS_NO_CUMPLE,
     STATUS_RAMPA_OK,
 )
+from core.config import TOLERANCES
 from core.report_data import compute_dashboard_weighted_score
 from core.report_levels import BENCH_TYPES, assign_nominal_levels
 
@@ -66,6 +67,20 @@ _MAX_PAYLOAD_BYTES = 4096
 _NO_SCOREABLE_BENCHES_WARNING = "no hay bancos MATCH puntuables con los filtros aplicados"
 
 _UNMEASURED_KEY = "sin_medir"
+
+_SECTIONS_ORDER = "score_asc"
+_COMPARED_TYPE = "MATCH"
+_COUNTS_MEANING_RESULTS = (
+    "n_results = filas de resultado (todas las clasificaciones: comparados, "
+    "no construidos, extra…); n_compared_benches = bancos comparados (MATCH)"
+)
+_COUNTS_MEANING_QUERY = (
+    "n_matched_rows = filas del filtro (comparados, no construidos, extra); "
+    "n_compared_benches = bancos comparados (MATCH); n_truncated_berm_design = "
+    "bancos comparados con berma de diseño cortada por la sección (no implica "
+    "defecto constructivo); n_sections = secciones distintas del filtro "
+    "(sections viene recortada: no la cuentes)."
+)
 
 _STATUS_FIELDS: Tuple[str, ...] = (
     "section_status",
@@ -136,7 +151,12 @@ def _level_sort_key(level: str) -> Tuple[int, float, str]:
 
 
 def _pct_entry(counter: Counter) -> Dict[str, Any]:
-    """Precomputed percentages over evaluable rows (not ``-``/empty/None)."""
+    """Percentages over the compared benches (MATCH rows) only.
+
+    The denominator is the count of compared rows whose status is evaluable
+    (not ``-``/empty/None). MISSING and EXTRA rows must be excluded by the
+    caller: their status is not a measurement of the bench.
+    """
     counts = {
         key: n
         for key, n in counter.items()
@@ -193,7 +213,7 @@ async def _run_off_loop(func: Callable[..., ResultT], *args: Any) -> ResultT:
 
 
 def _mesh_summary(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Compact JSON-safe projection of one persisted mesh row."""
+    """Compact JSON-safe projection of one mesh row (persisted or the local topo row)."""
     return {
         "id": row["id"],
         "type": row["type"],
@@ -335,6 +355,38 @@ def _aggregate_results(
     return _results_from_rows(session_id, section=section)
 
 
+def _section_rank_key(item: Tuple[str, Dict[str, Any]]) -> Tuple[int, float, int, str]:
+    """Worst score first (None last), then worst status, then name."""
+    name, entry = item
+    score = entry.get("score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+        return (1, 0.0, -entry["worst_rank"], name)
+    return (0, float(score), -entry["worst_rank"], name)
+
+
+def _compared_count_sql(session_id: str) -> int:
+    """Number of MATCH result rows (compared benches) of the session."""
+    conn = db.get_connection()
+    try:
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM results WHERE session_id = ? "
+                "AND json_extract(data, '$.type') = ?",
+                (session_id, _COMPARED_TYPE),
+            ).fetchone()
+            return int(row["n"])
+        except sqlite3.OperationalError:
+            count = 0
+            for raw in conn.execute(
+                "SELECT data FROM results WHERE session_id = ?", (session_id,)
+            ):
+                if json.loads(raw["data"]).get("type") == _COMPARED_TYPE:
+                    count += 1
+            return count
+    finally:
+        conn.close()
+
+
 def _section_compliance(
     session_id: str,
     section_name: str,
@@ -360,13 +412,16 @@ async def get_workflow_state(session_id: str, args: NoArgs) -> Dict[str, Any]:
     """Aggregate session state from SQL counts and small JSON columns."""
     status = db.get_process_status(session_id)
     n_results = db.get_results_count(session_id)
+    n_compared = _compared_count_sql(session_id) if n_results else 0
     sections = db.get_sections(session_id)
-    meshes = db.get_all_meshes(session_id)
+    meshes = db.get_all_meshes_with_local(session_id)
     design = next((m for m in meshes if m["type"] == "design"), None)
     topo = next((m for m in meshes if m["type"] == "topo"), None)
     return {
         "n_sections": len(sections),
         "n_results": n_results,
+        "n_compared_benches": n_compared,
+        "counts_meaning": _COUNTS_MEANING_RESULTS,
         "process_status": status["status"],
         "has_design_mesh": design is not None,
         "has_topo_mesh": topo is not None,
@@ -383,7 +438,7 @@ async def get_workflow_state(session_id: str, args: NoArgs) -> Dict[str, Any]:
 
 async def list_meshes(session_id: str, args: NoArgs) -> Dict[str, Any]:
     """List the session's persisted mesh rows without BLOB data."""
-    meshes = db.get_all_meshes(session_id)
+    meshes = db.get_all_meshes_with_local(session_id)
     return {
         "n_meshes": len(meshes),
         "meshes": [_mesh_summary(row) for row in meshes],
@@ -392,7 +447,7 @@ async def list_meshes(session_id: str, args: NoArgs) -> Dict[str, Any]:
 
 async def get_mesh_info(session_id: str, args: MeshIdArgs) -> Dict[str, Any]:
     """Compact info for one mesh; scoped to the session for isolation."""
-    meshes = db.get_all_meshes(session_id)
+    meshes = db.get_all_meshes_with_local(session_id)
     row = next((m for m in meshes if m["id"] == args.mesh_id), None)
     if row is None:
         return {"found": False, "mesh_id": args.mesh_id}
@@ -428,12 +483,16 @@ async def list_sections(session_id: str, args: NoArgs) -> Dict[str, Any]:
 
 
 async def get_results_summary(session_id: str, args: NoArgs) -> Dict[str, Any]:
-    """Aggregate comparison results: counts per status, sector and section."""
+    """Aggregate comparison results: counts per status, sector and section.
+
+    ``pct_by_parameter`` and ``n_truncated_berm_design`` use the same helpers
+    and inputs as ``query_results`` without filters (F07).
+    """
+    from api.routers.process import _filter_comparisons
+    from api.routers.settings import _merged_settings_sync
+
     counters, sections = _aggregate_results(session_id)
-    ranked = sorted(
-        sections.items(),
-        key=lambda item: (-item[1]["worst_rank"], item[0]),
-    )
+    ranked = sorted(sections.items(), key=_section_rank_key)
     shown = ranked[:_MAX_SECTION_ENTRIES]
     scores = [
         entry["score"]
@@ -447,9 +506,18 @@ async def get_results_summary(session_id: str, args: NoArgs) -> Dict[str, Any]:
             "min": round(min(scores), 1),
             "max": round(max(scores), 1),
         }
+    rows = await _run_off_loop(db.get_results, session_id)
+    unfiltered = _filter_comparisons(rows, None, None, None, None)
+    merged = await _run_off_loop(_merged_settings_sync, session_id)
     section_status = counters["section_status"]
     return {
         "n_results": sum(section_status.values()),
+        "n_compared_benches": counters["type"].get(_COMPARED_TYPE, 0),
+        "n_truncated_berm_design": _count_truncated_berm_design(
+            unfiltered, _session_berm_min(merged)
+        ),
+        "pct_by_parameter": _pct_by_parameter(unfiltered),
+        "counts_meaning": _COUNTS_MEANING_RESULTS,
         "by_section_status": {_json_key(k): v for k, v in section_status.items()},
         "by_type": {_json_key(k): v for k, v in counters["type"].items()},
         "by_sector": {_json_key(k): v for k, v in counters["sector"].items()},
@@ -461,6 +529,7 @@ async def get_results_summary(session_id: str, args: NoArgs) -> Dict[str, Any]:
         "n_sections": len(sections),
         "sections_shown": len(shown),
         "sections_truncated": len(shown) < len(ranked),
+        "sections_order": _SECTIONS_ORDER,
         "sections": [
             {
                 "name": name,
@@ -491,7 +560,9 @@ def _settings_view(merged: Dict[str, Any]) -> Dict[str, Any]:
         "tolerances": tolerances,
         "classification_rules": dict(_CLASSIFICATION_RULES),
     }
-    raw_process = merged.get("process") or {}
+    raw_process = merged.get("process")
+    if not isinstance(raw_process, dict):  # None or a corrupt saved block: nothing to project
+        raw_process = {}
     process = {key: raw_process[key] for key in _PROCESS_SETTING_KEYS if key in raw_process}
     if process:
         payload["process"] = process
@@ -642,6 +713,14 @@ async def get_profile(session_id: str, args: SectionIdArgs) -> Dict[str, Any]:
     try:
         payload = await _run_off_loop(_build_profile_payload_sync, session_id, sections[index])
     except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict) and detail.get("code") == "topo_profiles_missing":
+            return {
+                "found": False,
+                "section_id": args.section_id,
+                "error": "topo_profiles_missing",
+                "missing": [str(name) for name in detail.get("missing") or []],
+            }
         return {
             "found": False,
             "section_id": args.section_id,
@@ -1337,6 +1416,55 @@ def _fit_query_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
+def _session_berm_min(merged: Dict[str, Any]) -> float:
+    """Session minimum berm: the stored tolerance, else the core default."""
+    tolerances = merged.get("tolerances") or {}
+    berm = tolerances.get("berm_width") or {}
+    stored = _finite_number(berm.get("min"))
+    return float(stored if stored is not None else TOLERANCES.berm_width["min"])
+
+
+def _count_truncated_berm_design(rows: List[Dict[str, Any]], session_min: float) -> int:
+    """Compared rows whose design berm is below their minimum (Dashboard rule).
+
+    Mirrors ``isTruncatedBermDesign`` (web coverageSelectors.ts): a MATCH row
+    counts when its ``berm_design`` is a finite number below the row's own
+    finite ``berm_min``, or below ``session_min`` when the row has none.
+    """
+    count = 0
+    for row in rows:
+        if row.get("type") != _COMPARED_TYPE:
+            continue
+        design = _finite_number(row.get("berm_design"))
+        if design is None:
+            continue
+        threshold = _finite_number(row.get("berm_min"))
+        if threshold is None:
+            threshold = session_min
+        if design < threshold:
+            count += 1
+    return count
+
+
+def _pct_by_parameter(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Per-parameter percentages over the compared (MATCH) rows of ``rows``.
+
+    Shared by ``query_results`` and ``get_results_summary`` so both report the
+    same denominator; MISSING and EXTRA rows never enter it.
+    """
+    compared_counters: Dict[str, Counter] = {
+        status_field: Counter() for status_field in _PARAMETER_STATUS_FIELDS.values()
+    }
+    for row in rows:
+        if row.get("type") == _COMPARED_TYPE:
+            for status_field, compared in compared_counters.items():
+                compared[row.get(status_field)] += 1
+    return {
+        param: _pct_entry(compared_counters[status_field])
+        for param, status_field in _PARAMETER_STATUS_FIELDS.items()
+    }
+
+
 async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any]:
     """Filtered READ over the session's comparison rows (UI table filters).
 
@@ -1348,10 +1476,12 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
     dashboard's global weighted score (the UI figure) computed over the
     filtered rows so the model never has to compute it itself.
     ``pct_by_parameter`` returns
-    precomputed percentages over evaluable rows (statuses other than
-    ``-``, empty or None) so the model never has to compute them itself.
+    precomputed percentages over the evaluable compared benches (MATCH rows
+    whose status is not ``-``, empty or None) so the model never has to
+    compute them itself; MISSING and EXTRA rows never enter that denominator.
     """
     from api.routers.process import _filter_comparisons
+    from api.routers.settings import _merged_settings_sync
 
     rows = await _run_off_loop(db.get_results, session_id)
     unfiltered_count = len(rows)
@@ -1367,6 +1497,8 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         filtered = [
             row for row in filtered if _json_key(row.get(status_field)) == args.status
         ]
+    merged = await _run_off_loop(_merged_settings_sync, session_id)
+    n_truncated_berm = _count_truncated_berm_design(filtered, _session_berm_min(merged))
 
     counters: Dict[str, Counter] = {field: Counter() for field in _ALL_FIELDS}
     sections: Dict[str, Dict[str, Any]] = {}
@@ -1375,10 +1507,7 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         fields["section"] = row.get("section")
         fields["section_score"] = row.get("section_score")
         _absorb_row(fields, counters, sections)
-    ranked = sorted(
-        sections.items(),
-        key=lambda item: (-item[1]["worst_rank"], item[0]),
-    )
+    ranked = sorted(sections.items(), key=_section_rank_key)
     shown = ranked[:_MAX_SECTION_ENTRIES]
 
     level_counter: Counter = Counter()
@@ -1445,10 +1574,12 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         "weighted_score": weighted_score,
         "n_total_rows": unfiltered_count,
         "n_matched_rows": len(filtered),
-        "pct_by_parameter": {
-            param: _pct_entry(counters[status_field])
-            for param, status_field in _PARAMETER_STATUS_FIELDS.items()
-        },
+        "n_compared_benches": counters["type"].get(_COMPARED_TYPE, 0),
+        "n_truncated_berm_design": n_truncated_berm,
+        "n_sections": len(ranked),
+        "counts_meaning": _COUNTS_MEANING_QUERY,
+        "sections_order": _SECTIONS_ORDER,
+        "pct_by_parameter": _pct_by_parameter(filtered),
         "status_by_parameter": {
             "height": {
                 _json_key(key): value

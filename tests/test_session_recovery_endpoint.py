@@ -31,6 +31,7 @@ def test_recovery_returns_only_mesh_ids_for_header_session(api_test_client):
         "session_id": session_id,
         "design_mesh_id": design_id,
         "topo_mesh_id": topo_id,
+        "topo_local": None,
     }
     assert response.headers["x-session-id"] == session_id
 
@@ -50,6 +51,7 @@ def test_recovery_does_not_expose_meshes_from_another_session(api_test_client):
         "session_id": active_session_id,
         "design_mesh_id": None,
         "topo_mesh_id": None,
+        "topo_local": None,
     }
 
 

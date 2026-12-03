@@ -3,6 +3,10 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { DEMO_MESH_IDS, useSession, type WorkflowStepKey } from '../../stores/session';
+import { useWorkspaceMode } from '../../stores/workspaceMode';
+import { useLocalTopo } from '../../stores/localTopo';
+import { LOCAL_MESH_PREFIX, isLocalMeshId, shortFingerprint } from '../../localTopo/contract';
+import { isChatUiEnabled } from '../ai-chat/FloatingChatButton';
 import { DropZone } from '../mesh/MeshUpload';
 import { TryDemoButton } from '../demo/TryDemoButton';
 import { SectionCurveForm } from '../sections/SectionCurveForm';
@@ -11,7 +15,7 @@ import { SectionList } from '../sections/SectionList';
 import { ProcessButton } from '../analysis/ProcessButton';
 import { ProcessProgress } from '../analysis/ProcessProgress';
 import { useSettings, useUpdateSettings } from '../../api/hooks';
-import type { ProcessSettings, Tolerances } from '../../api/types';
+import type { ProcessSettings, SettingsUpdate, Tolerances } from '../../api/types';
 import { DEFAULT_SETTINGS } from '../../utils/constants';
 import { Button } from '../ui/Button';
 import { ProjectField, PROJECT_INPUT_CLASS } from '../ui/ProjectControls';
@@ -22,11 +26,12 @@ import { useSidebarResize } from './useSidebarResize';
 import { TolerancesForm, mergeTolerance } from './TolerancesForm';
 import { LanguageToggle } from './LanguageToggle';
 import { InstabilityUploader } from '../instability/InstabilityUploader';
+import { RecentSessionsList } from '../session/RecentSessionsList';
 
 type SectionTab = 'curves' | 'file';
 
 const PROCESS_FIELDS = [
-  { key: 'resolution',     labelKey: 'sidebar.resolution',     step: 0.1, min: 0.1, max: undefined, fallback: DEFAULT_SETTINGS.resolution },
+  { key: 'resolution',     labelKey: 'sidebar.resolution',     step: 0.05, min: 0.05, max: 10,       fallback: DEFAULT_SETTINGS.resolution },
   { key: 'face_threshold', labelKey: 'sidebar.face_threshold', step: 1,   min: 1,   max: 90,        fallback: DEFAULT_SETTINGS.face_threshold },
   { key: 'berm_threshold', labelKey: 'sidebar.berm_threshold', step: 1,   min: 1,   max: 90,        fallback: DEFAULT_SETTINGS.berm_threshold },
 ] as const;
@@ -51,6 +56,16 @@ function workflowStepDomId(key: WorkflowStepKey): string {
   return `workflow-step-${key}`;
 }
 
+/** Igualdad estructural de un bloque de ajustes (números anidados), sin depender del orden de claves. */
+function sameSettingsBlock(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+  return Array.from(keys).every((k) => sameSettingsBlock(left[k], right[k]));
+}
+
 function stepSummary(key: WorkflowStepKey, workflow: WorkflowStatus, t: TFunction): string {
   switch (key) {
     case 'surfaces':
@@ -71,8 +86,35 @@ function stepSummary(key: WorkflowStepKey, workflow: WorkflowStatus, t: TFunctio
   }
 }
 
+/**
+ * Chip de la topografía local en el paso 1. `topoMeshId` refleja el registro del
+ * servidor (`local:<sha>`): cuenta como cargada aunque el archivo falte en este
+ * navegador (`needs_reload`). No pinta nada con una malla del servidor.
+ */
+function LocalTopoChip({ topoMeshId }: { topoMeshId: string | null }) {
+  const { t } = useTranslation();
+  const loadedSha = useLocalTopo((s) => (s.status === 'ready' ? s.sha256 : null));
+  if (!isLocalMeshId(topoMeshId)) return null;
+  const sha = topoMeshId.slice(LOCAL_MESH_PREFIX.length);
+  const state = loadedSha === sha ? 'local' : 'needs_reload';
+  return (
+    <p
+      data-slot="topo-local-chip"
+      data-state={state}
+      data-tone={state === 'local' ? 'ok' : 'warn'}
+      title={state === 'local' ? t('localTopo.badge.local_hint') : undefined}
+      className="ui-chip flex-wrap gap-x-2"
+    >
+      <span>{t(state === 'local' ? 'localTopo.badge.local' : 'localTopo.badge.needs_reload')}</span>
+      {sha && <span className="text-text-muted">{t('localTopo.badge.fingerprint', { short: shortFingerprint(sha) })}</span>}
+    </p>
+  );
+}
+
 export function LeftSidebar() {
   const { t } = useTranslation();
+  const mode = useWorkspaceMode((s) => s.mode);
+  const showAgentRail = isChatUiEnabled(import.meta.env.VITE_AI_CHAT) && import.meta.env.VITE_AI_FIRST === 'true' && mode === 'protagonist';
   const sidebarCollapsed = useSession((s) => s.sidebarCollapsed);
   const setSidebarCollapsed = useSession((s) => s.setSidebarCollapsed);
   const setActiveWorkspaceView = useSession((s) => s.setActiveWorkspaceView);
@@ -111,29 +153,36 @@ export function LeftSidebar() {
     berm_threshold: DEFAULT_SETTINGS.berm_threshold,
   });
 
+  // Último bloque `process` sincronizado desde el servidor. Un refetch que devuelve un objeto
+  // `settings` nuevo pero el mismo `process` (p. ej. tras autoguardar tolerancias) no debe
+  // pisar un borrador local de resolución/umbrales; un cambio real del servidor sí se refleja.
+  const serverProcessRef = useRef<ProcessSettings | null>(null);
   useEffect(() => {
-    if (settings?.process) {
-      setProcessSettings(settings.process);
-    }
+    const serverProcess = settings?.process;
+    if (!serverProcess) return;
+    if (serverProcessRef.current && sameSettingsBlock(serverProcessRef.current, serverProcess)) return;
+    serverProcessRef.current = serverProcess;
+    setProcessSettings(serverProcess);
   }, [settings]);
 
   const handleProcessChange = <K extends keyof ProcessSettings>(key: K, value: number) => {
     setProcessSettings((prev) => ({ ...prev, [key]: value }));
   };
 
+  // Guardar parámetros: solo el bloque de proceso. Las tolerancias tienen su propio autoguardado.
   const handleSaveSettings = () => {
     if (!settings) return;
-    updateSettings.mutate({
-      process: processSettings,
-      tolerances: tolerancesDraftRef.current ?? settings.tolerances,
-    });
+    updateSettings.mutate({ process: processSettings });
   };
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveSettings = (payload: Parameters<typeof updateSettings.mutate>[0]) => {
+  // Autoguardado de tolerancias (debounce): solo `tolerances`. Enviar `process` aquí
+  // invalidaría mapa de calor y perfiles, y con topo local repetiría la ronda de estaciones.
+  const saveTolerances = (tolerances: Tolerances) => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
-      updateSettings.mutate(payload);
+      saveTimerRef.current = null;
+      updateSettings.mutate({ tolerances });
     }, 400);
   };
 
@@ -143,17 +192,27 @@ export function LeftSidebar() {
     };
   }, []);
 
+  const aiFirst = isChatUiEnabled(import.meta.env.VITE_AI_CHAT) && import.meta.env.VITE_AI_FIRST === 'true';
+
   useEffect(() => {
-    if (openWorkflowStep === 'sections' && sectionTab === 'curves') {
+    if (!aiFirst && openWorkflowStep === 'sections' && sectionTab === 'curves') {
       setActiveWorkspaceView('3d');
     }
-  }, [openWorkflowStep, sectionTab, setActiveWorkspaceView]);
+  }, [aiFirst, openWorkflowStep, sectionTab, setActiveWorkspaceView]);
+
+  const openCurvesView = () => {
+    if (!aiFirst) return;
+    useWorkspaceMode.getState().enterCopilot('manualView');
+    setActiveWorkspaceView('3d');
+  };
 
   const didAutoSwitchTo3D = useRef(false);
   useEffect(() => {
-    if (!didAutoSwitchTo3D.current && designMeshId && topoMeshId) {
-      didAutoSwitchTo3D.current = true;
-      if (!isVirtualDemo) setActiveWorkspaceView('3d');
+    if (!isChatUiEnabled(import.meta.env.VITE_AI_CHAT) || import.meta.env.VITE_AI_FIRST !== 'true') {
+      if (!didAutoSwitchTo3D.current && designMeshId && topoMeshId) {
+        didAutoSwitchTo3D.current = true;
+        if (!isVirtualDemo) setActiveWorkspaceView('3d');
+      }
     }
   }, [designMeshId, topoMeshId, isVirtualDemo, setActiveWorkspaceView]);
 
@@ -167,7 +226,9 @@ export function LeftSidebar() {
   }, [steps, nextStep, isVirtualDemo, setOpenWorkflowStep]);
 
   const toggleStep = (key: WorkflowStepKey) => {
-    setOpenWorkflowStep(openWorkflowStep === key ? null : key);
+    const opening = openWorkflowStep !== key;
+    setOpenWorkflowStep(opening ? key : null);
+    if (opening && key === 'sections' && sectionTab === 'curves') openCurvesView();
   };
 
   const handleToleranceChange = <K extends keyof Tolerances>(
@@ -179,10 +240,7 @@ export function LeftSidebar() {
     const merged = mergeTolerance(base, key, partial);
     tolerancesDraftRef.current = merged;
     setTolerancesDraft(merged);
-    saveSettings({
-      process: processSettings,
-      tolerances: merged,
-    });
+    saveTolerances(merged);
   };
 
   useEffect(() => {
@@ -225,7 +283,10 @@ export function LeftSidebar() {
                   title={status === 'locked' ? `${title} — ${t('ux.locked_hint')}` : title}
                   onClick={() => {
                     setSidebarCollapsed(false);
-                    if (status !== 'locked') setOpenWorkflowStep(key);
+                    if (status !== 'locked') {
+                      setOpenWorkflowStep(key);
+                      if (key === 'sections' && sectionTab === 'curves') openCurvesView();
+                    }
                   }}
                   className={`flex h-8 w-8 items-center justify-center rounded-full text-xs font-semibold transition-opacity hover:opacity-80 cursor-pointer ${COLLAPSED_CIRCLE_CLASSES[status]}`}
                 >
@@ -251,6 +312,7 @@ export function LeftSidebar() {
           <DropZone compact type="design" meshId={designMeshId} onSetMeshId={setDesignMeshId} />
           <DropZone compact type="topo" meshId={topoMeshId} onSetMeshId={setTopoMeshId} />
         </div>
+        <LocalTopoChip topoMeshId={topoMeshId} />
         <p className="px-1 text-xs text-text-muted">{t('step1.file_types')}</p>
         {!bothUploaded && (
           <div>
@@ -274,7 +336,10 @@ export function LeftSidebar() {
                 <button
                   key={tab}
                   type="button"
-                  onClick={() => setSectionTab(tab)}
+                  onClick={() => {
+                    setSectionTab(tab);
+                    if (tab === 'curves' && openWorkflowStep === 'sections') openCurvesView();
+                  }}
                   className="h-8 text-xs font-medium rounded-md transition-colors"
                   aria-pressed={sectionTab === tab}
                   style={{
@@ -333,6 +398,19 @@ export function LeftSidebar() {
             >
               {updateSettings.isPending ? t('common.loading') : t('step3.save')}
             </Button>
+            {updateSettings.isError && (
+              <p
+                role="alert"
+                className="col-span-3 text-xs"
+                style={{ color: 'var(--status-nok-text)' }}
+              >
+                {t(
+                  (updateSettings.error as { response?: { status?: number } } | null)?.response?.status === 422
+                    ? 'sidebar.settings_save_invalid'
+                    : 'sidebar.settings_save_error',
+                )}
+              </p>
+            )}
           </div>
         </section>
 
@@ -348,11 +426,18 @@ export function LeftSidebar() {
           fullWidth
           onClick={() => {
             if (!settings) return;
+            const hadPendingToleranceTimer = saveTimerRef.current !== null;
             if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-            updateSettings.mutate({
-              process: processSettings,
-              tolerances: tolerancesDraftRef.current ?? settings.tolerances,
-            }, {
+            saveTimerRef.current = null;
+            // Confirmar envía solo los bloques que difieren de lo guardado. El timer de
+            // tolerancias se cancela arriba, así que un borrador pendiente va en este mismo PUT.
+            const pending: SettingsUpdate = {};
+            if (!sameSettingsBlock(processSettings, settings.process)) pending.process = processSettings;
+            const tolerances = tolerancesDraftRef.current ?? settings.tolerances;
+            if (hadPendingToleranceTimer || !sameSettingsBlock(tolerances, settings.tolerances)) {
+              pending.tolerances = tolerances;
+            }
+            updateSettings.mutate(pending, {
               onSuccess: () => {
                 setParametersConfirmed(true);
                 setOpenWorkflowStep('process');
@@ -407,6 +492,7 @@ export function LeftSidebar() {
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-3" data-slot="project-controls">
+        {showAgentRail && <RecentSessionsList />}
         {STEP_ORDER.map((key, i) => {
           const status = steps[key];
           return (
@@ -438,6 +524,18 @@ export function LeftSidebar() {
             <InstabilityUploader />
           </div>
         </details>
+        {showAgentRail && <section className="mt-3 border-t border-border pt-3">
+          <h3 className="ui-section-title">{t('workspace.analysis')}</h3>
+          <div className="mt-2 flex flex-col">
+            {([
+              ['dashboard', 'workspace.summary'],
+              ['profiles', 'workspace.profiles'],
+              ['3d', 'workspace.view3d'],
+              ['blast', 'workspace.blast'],
+              ['export-ai', 'workspace.export'],
+            ] as const).map(([view, label]) => <button key={view} type="button" className="px-3 py-2 text-left text-sm text-text-secondary hover:bg-surface-muted" onClick={() => { setActiveWorkspaceView(view); useWorkspaceMode.getState().enterCopilot('manualView'); }}>{t(label)}</button>)}
+          </div>
+        </section>}
       </div>
 
       <div

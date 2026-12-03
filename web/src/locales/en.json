@@ -1,9 +1,22 @@
 {
+  "agentWorkspace": {
+    "heading": "What would you like to reconcile?",
+    "open": "Open workspace",
+    "expandChat": "Expand chat",
+    "chat": "Chat",
+    "workspace": "Workspace",
+    "navigation": "Workspace navigation",
+    "focus": "Focus conversation",
+    "resize": "Agent panel width",
+    "collapse_copilot": "Collapse copilot",
+    "expand_copilot": "Expand copilot"
+  },
   "recentSessions": {
     "button": "Sessions",
     "title": "Recent sessions",
     "current": "Current",
     "open": "Open",
+    "view_all": "View all",
     "sections_one": "{{count}} section",
     "sections_other": "{{count}} sections",
     "results_one": "{{count}} result",
@@ -90,6 +103,7 @@
     "removing": "Removing…",
     "unsupported_format": "Unsupported format. Use: {{formats}}",
     "upload_failed": "Upload failed. Please try again.",
+    "remove_failed": "The surface could not be removed. Please try again.",
     "too_large_for_demo": "The surface exceeds the public demo's limit ({{limit}} MB). To work with the full topography, use the local application or your own server.",
     "too_large_for_demo_generic": "The surface exceeds the public demo's upload limit. To work with the full topography, use the local application or your own server.",
     "plan_view_title_2d": "Plan view with Plotly",
@@ -249,7 +263,8 @@
     "section_select_default": "— Select section —",
     "section_option": "{{name}} (Az: {{azimuth}}° — {{sector}})",
     "select_section_label": "Section:",
-    "footer_status": "Awaiting operator action"
+    "footer_status": "Awaiting operator action",
+    "section_option_no_sector": "{{name}} (Az: {{azimuth}}°)"
   },
   "table": {
     "empty": "No results available. Run the process first.",
@@ -286,7 +301,12 @@
     "col_berm_effective": "Effective berm width (m)",
     "order_label": "Order",
     "order_by_section": "By section",
-    "order_by_level": "By level"
+    "order_by_level": "By level",
+    "col_status": "Status",
+    "col_score": "Score",
+    "col_action": "Action",
+    "open_profile": "Open profile",
+    "order_by_severity": "By severity"
   },
   "results": {
     "filters": {
@@ -1015,6 +1035,7 @@
     "formats_title": "Export results",
     "download": "Export",
     "project_info_hint": "Optional. Included in exported reports.",
+    "project_info_below_hint": "To include the details below in exported reports, fill in the “Project” field.",
     "format_excel": "Excel",
     "format_excel_desc": "Read me, Summary, Benches, Sections, Sector-Level, Blasting and Holes",
     "format_word": "Word",
@@ -1022,9 +1043,10 @@
     "format_pdf": "Executive PDF",
     "format_pdf_desc": "Summary report ready to share",
     "format_dxf": "DXF",
-    "format_dxf_desc": "Profiles and sections for CAD software",
+    "format_dxf_desc": "Profiles and sections for CAD software. Filters and project data do not apply.",
     "format_images": "Images",
-    "format_images_desc": "Each section profile as PNG, zipped"
+    "format_images_desc": "Each section profile as PNG, zipped",
+    "format_excel_desc_no_blast": "Read me, Summary, Benches, Sections and Sector-Level"
   },
   "ai": {
     "title": "AI Model Configuration",
@@ -1050,7 +1072,8 @@
     "download_filename": "AI_Reconciliation_Report.md"
   },
   "sessionRecovery": {
-    "failed": "The requested session could not be restored. Check that the ID is correct and that the session is still available."
+    "failed": "The requested session could not be restored. Check that the ID is correct and that the session is still available.",
+    "dismiss": "Dismiss notice"
   },
   "sidebar": {
     "expand": "Expand sidebar",
@@ -1065,6 +1088,8 @@
     "close": "Close",
     "loading": "Connecting to API...",
     "error": "Could not connect to the API.",
+    "settings_save_invalid": "Values out of range: resolution must be between 0.05 and 10 m and thresholds between 0 and 90°.",
+    "settings_save_error": "Could not save the parameters. Please try again.",
     "process_title": "Process Parameters",
     "tolerances_title": "Acceptability Tolerances",
     "tolerance_neg_pos": "Neg (−) / Pos (+)",
@@ -1236,7 +1261,8 @@
     "close": "Close modal / banner",
     "help": "Show this dialog",
     "language": "Toggle language",
-    "press_esc": "Press Esc to close."
+    "press_esc": "Press Esc to close.",
+    "go_view": "Go to view: 1 Dashboard · 2 Profiles · 3 3D view · 4 Blast · 5 Export"
   },
   "ai_reporter": {
     "title": "AI Reporter",
@@ -1309,7 +1335,7 @@
   "profileView": {
     "empty": {
       "title": "Select a section",
-      "body": "Choose a cross-section from the previous step to view its profile."
+      "body": "Choose a section in the selector above to see its profile."
     },
     "header": {
       "eyebrow": "Section",
@@ -1363,7 +1389,7 @@
       "comparison": "D: design · R: actual · Height and berm in meters; angle in degrees",
       "columns": {
         "benchNumber": "#",
-        "crestElevation": "Elev (m)",
+        "crestElevation": "Actual crest (m)",
         "designHeight": "Height (D)",
         "height": "Height (R)",
         "designAngle": "Angle (D)",
@@ -1371,8 +1397,9 @@
         "designBerm": "Berm (D)",
         "bermWidth": "Berm (R)",
         "status": "Status",
-        "floor": "Floor (m)",
-        "score": "Score"
+        "floor": "Actual floor (m)",
+        "score": "Score",
+        "designLevel": "Design level (m)"
       }
     },
     "surfaces": {
@@ -1519,8 +1546,8 @@
     },
     "kpi": {
       "global_score": "Global weighted score",
-      "global_score_help": "Average across profiles with matched benches. Each profile averages its benches: berm 60, angle 10, and height 30 points.",
-      "profile_classification_help": "A bench passes at score ≥70 and fails below 70; each profile takes its worst bench status. Incomplete data is UNKNOWN. Individual metrics keep their tolerance statuses.",
+      "global_score_help": "Weighted average across profiles with compared benches. Bench weights: berm 60, height 30, angle 10 (all-or-nothing per parameter). Global thresholds: ≥70 green, ≥50 amber, <50 red.",
+      "profile_classification_help": "Each profile passes if the weighted average of its compared (MATCH) benches is ≥70 (<70 Fail; no compared benches: No data). Unbuilt and extra benches are reported under Coverage without failing the profile; compared benches with truncated design berms remain in the official score and are flagged in Coverage.",
       "profiles_ok": "Compliant Profiles",
       "profiles_outside": "Profiles Outside Tolerance",
       "profiles_no": "Non-Compliant Profiles",
@@ -1598,7 +1625,92 @@
     "kpi_global": "Global Compliance",
     "kpi_height": "Bench Height",
     "kpi_angle": "Face Angle",
-    "kpi_berm": "Berm Width"
+    "kpi_berm": "Berm Width",
+    "context": {
+      "design": "Design",
+      "topo": "Topography",
+      "section_length": "Section length",
+      "criteria_label": "Criteria",
+      "height_tol": "Height tol.",
+      "angle_tol": "Angle tol.",
+      "berm_min": "Min berm",
+      "crest_toe_tol": "Crest/toe tol.",
+      "formula_short": "Formula (berm 60, height 30, angle 10)",
+      "active_filters": "Active filters",
+      "clear_filter": "Clear filter",
+      "add_filter": "Add filter"
+    },
+    "coverage": {
+      "title": "Section Coverage & Completeness",
+      "sections_of": "{{evaluated}} of {{total}} sections",
+      "sections_missing_one": "{{count}} section without profile",
+      "sections_missing_other": "{{count}} sections without profile",
+      "sections_missing_list_toggle": "View missing sections detail",
+      "benches_funnel": "{{design}} design → {{compared}} compared → {{evaluable}} fully evaluable",
+      "truncated_count": "Truncated",
+      "truncated_state_count": "Benches truncated by the section",
+      "truncated_berm_count": "Truncated design berms",
+      "not_excavated_count": "Not excavated",
+      "unmeasured_count": "Unmeasured",
+      "extra_count": "Extra",
+      "truncated_berm_warning": "{{count}} compared benches ({{pct}} %) have their design berm truncated by section length (< {{min}} m).",
+      "all_sections_ok": "All sections have a valid profile.",
+      "complete_with_missing": "Complete ({{missing}} without profile)"
+    },
+    "directional": {
+      "title": "Directional Deviations & Trends",
+      "berm_deficit": "mean deficit {{value}} m vs design",
+      "berm_effective": "effective berm (with spill): {{pct}} % ({{ok}}/{{total}})",
+      "crest_loss": "mean loss {{value}} m ({{gt1}} > 1 m, {{gt3}} > 3 m)",
+      "crest_sign_note": "+ = retreat / crest loss",
+      "angle_flatter": "{{count}} of {{total}} flatter (median {{median}}°)",
+      "angle_steeper": "{{count}} steeper",
+      "height_over_under": "{{over}} over · {{under}} under tolerance",
+      "berm_non_truncated_basis": "in {{n}} non-truncated design berms"
+    },
+    "byLevel": {
+      "title": "Performance by Bench / Level",
+      "level": "Elevation",
+      "compared": "Compared",
+      "not_built": "Not built",
+      "score": "Score",
+      "small_sample": "Small sample (n={{n}})",
+      "filter_by_level": "Filter by level",
+      "extra": "Extra",
+      "extra_hint": "Topography benches with no design bench at this level"
+    },
+    "priority": {
+      "title": "Priority Corrective Actions",
+      "empty": "No critical deviations pending.",
+      "section": "Section",
+      "bench": "Bench",
+      "level": "Elevation",
+      "reason": "Reason",
+      "open": "Open",
+      "reason_effective_berm": "Critical effective berm due to spill",
+      "reason_berm_below_min": "Berm width below minimum",
+      "reason_crest_loss": "Severe crest loss (> 3 m)",
+      "reason_low_score": "Low bench score (< 70)",
+      "open_profile_aria": "Open profile for section {{section}}"
+    },
+    "histograms": {
+      "title": "Deviation Distribution",
+      "n_label": "n = {{n}}",
+      "median_label": "Median: {{value}}",
+      "out_of_tol_label": "Out of tol.: {{pct}}%",
+      "band_pass": "PASS",
+      "band_min": "Min {{min}} m",
+      "sign_crest": "+ = crest loss",
+      "sign_toe": "+ = over-excavation / − = toe remnant",
+      "sign_angle": "− = flatter · + = steeper",
+      "sign_height": "+ = higher · − = lower",
+      "berm_zeros_note": "{{count}} benches with actual 0 m berm (truncated)",
+      "berm_title": "Actual berm width (m)"
+    },
+    "complementary": {
+      "title": "Complementary metrics (Design achievement · Proposal)",
+      "summary_hint": "Performance summary and geometric optimization proposal"
+    }
   },
   "status": {
     "cumple": "PASS",
@@ -1631,7 +1743,8 @@
     "profileError": "This profile could not be loaded.",
     "profileRefreshError": "This profile could not be refreshed.",
     "profileEmpty": "This profile has no data to display.",
-    "retryProfile": "Retry profile"
+    "retryProfile": "Retry profile",
+    "axis_descriptions": "Distance (m) · Elevation (m)"
   },
   "workspace": {
     "curve_view_hint": "The 3D view opens automatically. Choose a curve on the surface to define the section.",
@@ -1667,7 +1780,11 @@
     "zoom_out": "Zoom out",
     "zoom_reset": "Reset zoom",
     "color_scale": "Color scale",
-    "full_surface": "Full surface"
+    "full_surface": "Full surface",
+    "scale_berm": "Scale: Berm",
+    "scale_score": "Scale: Score",
+    "scale_height": "Scale: Height",
+    "scale_angle": "Scale: Angle"
   },
   "project_input": {
     "curve_help": "How to define the segment",
@@ -1744,9 +1861,9 @@
     "status_processing": "Processing",
     "status_complete": "Analysis complete",
     "empty_mesh_title": "Start by loading your surfaces",
-    "empty_mesh_desc": "You need the design surface and the as-built topography (STL, OBJ or DXF) to compare.",
+    "empty_mesh_desc": "You need the design surface and the as-built topography (STL, OBJ, PLY or DXF) to compare.",
     "empty_mesh_cta": "Load surfaces",
-    "empty_demo_cta": "Try demo data",
+    "empty_demo_cta": "Try with sample data",
     "empty_sections_title": "Define where to cut",
     "empty_sections_desc": "Create at least one cross-section on the surface to extract benches and berms.",
     "empty_sections_cta": "Define sections",
@@ -1756,7 +1873,9 @@
     "view_locked": "Requires completing the workflow",
     "views_nav": "Analysis views",
     "detail_table": "Detailed comparison table",
-    "shortcut": "Shortcut: {{key}}"
+    "shortcut": "Shortcut: {{key}}",
+    "status_design_only": "Design loaded",
+    "status_topo_only": "Topography loaded"
   },
   "profiles": {
     "mode_grid": "Grid",
@@ -1796,8 +1915,9 @@
       "request_failed": "The server rejected the request: {{detail}}",
       "network_error": "No connection to the server; please try again.",
       "cleared": "Conversation removed from the server. Starting a new conversation.",
-      "download_failed": "The generated file could not be downloaded; please try again."
-      },
+      "download_failed": "The generated file could not be downloaded; please try again.",
+      "empty_response": "The model finished without replying. Try again or rephrase the question."
+    },
     "model": {
       "session_label": "Model loaded in the local AI server (this session only)",
       "selector_label": "Model loaded in the local AI server",
@@ -1805,6 +1925,24 @@
       "manual_label": "Loaded model name (manual, this session only)",
       "no_tools_suffix": "no tools",
       "refresh": "Check again"
+    },
+    "guidance": {
+      "load_design": "Design surface is missing. Load Design first.",
+      "load_topo": "The topography surface is missing.",
+      "review": "Review the analysis and its non-compliances.",
+      "profile": "Review the selected section profile.",
+      "review_cta": "Review non-compliances",
+      "profile_cta": "Ask about this profile",
+      "review_prompt": "Review the completed reconciliation and explain the non-compliances found, citing the relevant results. Do not modify the analysis.",
+      "profile_prompt": "Explain the profile of the currently selected section, including its relevant results. Do not modify the analysis.",
+      "sections": "Define the sections for the reconciliation before continuing.",
+      "parameters": "Review and confirm the reconciliation parameters before continuing.",
+      "ready": "The reconciliation is ready. Review the setup before running it.",
+      "open_loader": "Open surface loader",
+      "cta_design": "Load Design",
+      "cta_topo": "Load topography",
+      "processing": "Reconciliation is in progress. You can inspect the workflow without starting another action.",
+      "prepare": "Prepare the next step: define sections and confirm parameters before running reconciliation."
     },
     "input": {
       "placeholder": "Type your message…",
@@ -1819,15 +1957,80 @@
       "streaming": "The assistant is working…",
       "scroll_latest": "Jump to latest"
     },
+    "activity": {
+      "show_more": "Show {{count}} more steps",
+      "title": "Agent activity",
+      "running": "In progress",
+      "unrecorded": "No status recorded",
+      "model": "Model",
+      "starter": "Guide me through reconciliation",
+      "draft": "I want to compare design and topography. Review this session and tell me only what is missing and the next step, in two sentences. In Surfaces, upload one file at a time. If both are missing, guide only the Design upload; if one is missing, explain how to upload that one. Do not generate sections or run the analysis.",
+      "intro": "Start with guidance or write your question.",
+      "surfaces": "Surfaces",
+      "names": {
+        "get_workflow_state": "Check workflow state",
+        "list_meshes": "List surfaces",
+        "get_mesh_info": "Inspect surface",
+        "list_sections": "List sections",
+        "add_section_click": "Add section",
+        "generate_sections_auto": "Generate sections automatically",
+        "generate_sections_manual": "Generate manual sections",
+        "run_reconciliation": "Run reconciliation",
+        "get_results_summary": "Get results summary",
+        "get_settings": "Get settings",
+        "get_profile": "Get profile",
+        "get_design_achievement": "Get design achievement",
+        "get_proposed_compliance": "Get compliance proposal",
+        "query_results": "Query results",
+        "get_blast_summary": "Get blast summary",
+        "get_blast_correlation": "Get blast correlation",
+        "get_blast_damage_model": "Get damage model",
+        "export_report": "Export report",
+        "update_section": "Update section",
+        "delete_section": "Delete section",
+        "generate_sections_curve": "Generate sections along curve"
+      }
+    },
     "tool": {
-     "running": "running \"{{name}}\"…",
-     "status_ok": "Completed",
-     "status_error": "Error",
-     "denied_note": "Operation cancelled by the user; nothing was changed.",
-     "expand": "Show details",
-     "collapse": "Hide details",
-     "download": "Download file",
-     "downloading": "Downloading…"
+      "duration_ms": "{{ms}} ms",
+      "duration_s": "{{s}} s",
+      "no_duration": "No recorded time",
+      "params": "Parameters",
+      "result": "Result",
+      "running": "running \"{{name}}\"…",
+      "status_ok": "Completed",
+      "status_error": "Error",
+      "denied_note": "Operation cancelled by the user; nothing was changed.",
+      "expand": "Show details",
+      "collapse": "Hide details",
+      "download": "Download file",
+      "downloading": "Downloading…"
+    },
+    "copilot": {
+      "agent": "Agent",
+      "status_ready": "Ready",
+      "status_thinking": "Thinking…",
+      "status_tool": "Using tools…",
+      "status_confirm": "Waiting for your approval",
+      "status_error": "Error",
+      "status_off": "No model"
+    },
+    "welcome": {
+      "title": "Hi, let's get started.",
+      "subtitle": "I'll guide you step by step to reconcile the design with the as-built topography.",
+      "compact": "Agent · New session"
+    },
+    "context": {
+      "viewing": "Viewing: {{context}}",
+      "tooltip": "What you are viewing on the canvas",
+      "grid": "grid",
+      "profile": "Profile {{name}}",
+      "section": "{{view}} · {{name}}",
+      "bench": "Bench {{n}}"
+    },
+    "chips": {
+      "open_section": "Open the profile of {{name}}",
+      "select_bench": "Select bench {{n}} of {{name}}"
     },
     "confirm": {
       "title": "Confirmation required",
@@ -1923,5 +2126,90 @@
     "cancel": "Cancel",
     "confirmRemoveAll": "Remove all instability files?",
     "summaryNotice": "Compliance averages include only evaluable MATCH rows."
+  },
+  "errorBoundary": {
+    "title": "This view could not be displayed",
+    "hint": "The other views are still available in the top bar.",
+    "retry": "Retry"
+  },
+  "localTopo": {
+    "badge": {
+      "local": "Topography processed on this computer",
+      "local_hint": "The STL file was not sent to the server: only section profiles and a plan grid were sent.",
+      "server": "Topography stored on the server",
+      "needs_reload": "Topography not yet loaded on this computer",
+      "fingerprint": "Fingerprint {{short}}"
+    },
+    "drop": {
+      "title": "Topography (processed on this computer)",
+      "hint": "Drag a binary STL or click. The file never leaves this computer."
+    },
+    "progress": {
+      "reading": "Reading file…",
+      "parsing": "Processing the mesh…",
+      "hashing": "Computing the fingerprint…",
+      "cutting": "Cutting sections {{done}} of {{total}}",
+      "uploading_profiles": "Sending profiles to the server…",
+      "plan_grid": "Building the plan grid…"
+    },
+    "ready": "Topography ready: {{faces}} faces",
+    "reload": {
+      "title": "This session uses a topography that is not in this browser",
+      "body": "Load the file “{{name}}” again (fingerprint {{short}}). It will be verified to be the same before continuing.",
+      "action": "Load file",
+      "mismatch": "The file does not match the session topography (fingerprint {{got}} instead of {{expected}}).",
+      "replace": "Use this file and discard the results"
+    },
+    "error": {
+      "unsupported_format": "This format is not processed in the browser. Use a binary STL or upload the file to the server.",
+      "upload_action": "Upload to server",
+      "invalid_stl": "The file is not a valid binary STL.",
+      "out_of_memory": "Not enough memory on this computer. Enable server upload to process this file.",
+      "engine_unavailable": "This browser cannot run the local engine. Enable server upload.",
+      "generic": "The topography could not be processed on this computer.",
+      "topo_changed_during_process": "The topography changed while the analysis was running; run it again."
+    },
+    "storage": {
+      "unavailable": "This browser cannot store the topography: you will need to load it again after reloading the page.",
+      "quota": "There is not enough space to store the topography in this browser.",
+      "clear": "Free up space"
+    },
+    "upload": {
+      "title": "Upload the topography to the server (optional)",
+      "hint": "Use it on low-memory computers or to work from another PC. The whole file will be sent.",
+      "confirm": "Send the whole topography to the server?",
+      "done": "Topography uploaded to the server"
+    },
+    "sync": {
+      "pending_one": "The profile for {{count}} section is missing. It will be computed on this computer.",
+      "pending_other": "Profiles for {{count}} sections are missing. They will be computed on this computer.",
+      "failed_one": "{{count}} section could not be computed.",
+      "failed_other": "{{count}} sections could not be computed.",
+      "error": {
+        "topo_fingerprint_mismatch": "The topography on this computer does not match the one registered on the server (the fingerprint is different).",
+        "cutter_version_mismatch": "The server and this browser use different versions of the profile cutter. Reload the application.",
+        "topo_server_mesh_exists": "There is already a topography stored on the server for this session. Replace it from the upload area to use the one on this computer.",
+        "profile_body_too_large": "A batch of profiles exceeds the maximum size the server accepts.",
+        "profile_batch_invalid": "The server rejected a batch of profiles because it was not valid.",
+        "topo_local_not_registered": "The session has no local topography registered on the server.",
+        "profile_rejected": "The server rejected profiles computed on this computer.",
+        "plan_grid_spec_mismatch": "The server changed the plan grid layout while it was being uploaded. Try again.",
+        "plan_grid_invalid": "The plan grid layout defined by the server is not valid."
+      }
+    },
+    "process": {
+      "blocked": "Topography profiles are missing. Load the topography on this computer to continue."
+    },
+    "heatmap": {
+      "preparing": "Preparing the heat map stations…",
+      "missing": "Topography profiles are missing for the heat map. Load the topography on this computer."
+    },
+    "recent": {
+      "available": "In this browser",
+      "metadata_only": "Metadata only: load the file again"
+    },
+    "viewer": {
+      "simplified": "Simplified view of {{faces}} faces generated on this computer"
+    }
   }
 }

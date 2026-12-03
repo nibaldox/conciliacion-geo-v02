@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, Fragment, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Bench, BenchStatus, ComparisonBenchStatus } from '../domain/types';
 import type { SortField, SortDirection } from '../domain/sorting';
@@ -158,7 +158,14 @@ export function BenchTable({
       <table className="w-full border-collapse text-sm">
         <thead>
           <tr>
-            {TABLE_SORT_FIELDS.map((f) => headerCell(f))}
+            {TABLE_SORT_FIELDS.map((f) => (
+              <Fragment key={f}>
+                {headerCell(f)}
+                {f === 'benchNumber' && (
+                  <th scope="col" className={`${HEADER_CLASS} text-right text-text-muted`}>{t('profileView.table.columns.designLevel')}</th>
+                )}
+              </Fragment>
+            ))}
             <th scope="col" className={`${HEADER_CLASS} text-right text-text-muted`}>{t('profileView.table.columns.floor')}</th>
             <th scope="col" className={`${HEADER_CLASS} text-right text-text-muted`}>{t('profileView.table.columns.score')}</th>
           </tr>
@@ -198,6 +205,7 @@ export function BenchTable({
                       : b.benchNumber}</span>
                   </span>
                 </td>
+                <td className={CELL_CLASS}>{b.designLevel ?? '—'}</td>
                 <td className={CELL_CLASS}>{b.crestElevation.toFixed(1)}</td>
                 <td className={`${CELL_CLASS} text-text-muted`}>{b.designHeight === null ? '—' : b.designHeight.toFixed(1)}</td>
                 <td className={CELL_CLASS}><StatusValue status={b.heightStatus}>{b.height.toFixed(1)}</StatusValue></td>

@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useInstabilityFiles, useInstabilityOverlay } from '../../api/instabilities';
 import type { InstabilityPlanPart, InstabilityPolygonOverlay } from '../../api/types';
@@ -129,7 +129,7 @@ interface PlanPolygonShape {
  * reads. Callers own both inputs, which keeps the geometry testable without
  * a QueryClient or a session store.
  */
-export function InstabilityPlanOverlay({ polygons, transform, visible = true }: InstabilityPlanOverlayProps) {
+export const InstabilityPlanOverlay = memo(function InstabilityPlanOverlay({ polygons, transform, visible = true }: InstabilityPlanOverlayProps) {
   const { t } = useTranslation();
   const shapes = useMemo<PlanPolygonShape[]>(() => polygons
     .map((polygon) => {
@@ -181,7 +181,7 @@ export function InstabilityPlanOverlay({ polygons, transform, visible = true }: 
       ))}
     </g>
   );
-}
+});
 
 /**
  * Raw file geometry gate, mirroring Mesh3DViewer: both queries must be settled
