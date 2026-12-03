@@ -13,7 +13,6 @@ import functools
 import importlib
 import inspect
 import sys
-from pathlib import Path
 
 import numpy as np
 import plotly.graph_objects as go
@@ -22,12 +21,11 @@ import trimesh
 
 import ui.step1_upload as step1
 from core.instability_import import InstabilityFile, InstabilityPolygon, import_instability_dxf, plan_geometry
+from tests.support import instability_dxf as synthetic
 from ui.instability_state import set_instability_files
 from ui.instability_traces import INSTABILITY_LEGEND_NAME
 from ui.state_keys import StateKey as K
 
-ROOT = Path(__file__).resolve().parents[1]
-REAL_DXF = ROOT / "data-input" / "INES_F9_B2930_M33.dxf"
 SQUARE = ((0.0, 0.0, 3095.0), (10.0, 0.0, 3100.0), (10.0, 10.0, 3110.0), (0.0, 10.0, 3105.0))
 BASE_3D = ["Diseño", "Topografía Real"]
 BASE_CONTOUR = ["Diseño"]
@@ -214,10 +212,9 @@ class TestApplyFile:
         assert [trace.showlegend for trace in layers(figc)] == [True]
         assert {trace.legendgroup for trace in layers(fig3d) + layers(figc)} == {"instabilities"}
 
-    def test_real_dxf_probe_adds_one_layer_set_per_polygon(self, mod):
-        if not REAL_DXF.exists():
-            pytest.skip(f"Missing {REAL_DXF}")
-        imported = import_instability_dxf(str(REAL_DXF))
+    @pytest.mark.parametrize("source", synthetic.SOURCES)
+    def test_real_dxf_probe_adds_one_layer_set_per_polygon(self, mod, source):
+        imported = import_instability_dxf(str(synthetic.source_path(source, "F9")))
         set_instability_files([imported])
 
         (_, fig3d), (_, figc) = build(mod)

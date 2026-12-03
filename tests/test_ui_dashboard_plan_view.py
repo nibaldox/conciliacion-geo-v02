@@ -2,7 +2,6 @@
 import contextlib
 import copy
 import inspect
-from pathlib import Path
 
 import numpy as np
 import plotly.graph_objects as go
@@ -11,6 +10,7 @@ import trimesh
 
 from core.instability_import import import_instability_dxf
 from core.section_cutter import ProfileResult, SectionLine
+from tests.support import instability_dxf as synthetic
 from ui.instability_traces import INSTABILITY_LEGEND_NAME
 from ui.tabs.dashboard_plan_view import (
     _face_hillshade,
@@ -1532,13 +1532,8 @@ class TestRenderPlanViewHighDetail:
 # Instability layer: kw-only instability_files on build_plan_view_figure
 # ---------------------------------------------------------------------------
 
-_F9_DXF = Path(__file__).resolve().parents[1] / "data-input" / "INES_F9_B2930_M33.dxf"
-
-
 def _real_f9():
-    if not _F9_DXF.exists():
-        pytest.skip(f"Missing {_F9_DXF}")
-    return import_instability_dxf(str(_F9_DXF))
+    return import_instability_dxf(str(synthetic.synthetic_f9_path()))
 
 
 def _instability_outlines(fig):
@@ -1578,8 +1573,9 @@ class TestInstabilityLayer:
         assert fig.to_json() == base.to_json()
         assert not any(t.name == INSTABILITY_LEGEND_NAME for t in fig.data)
 
-    def test_real_f9_draws_one_outline_and_mesh_per_polygon_with_one_legend(self):
-        imported = _real_f9()
+    @pytest.mark.parametrize("source", synthetic.SOURCES)
+    def test_real_f9_draws_one_outline_and_mesh_per_polygon_with_one_legend(self, source):
+        imported = import_instability_dxf(str(synthetic.source_path(source, "F9")))
         fig = build_plan_view_figure(_synthetic_topo(), _sections(), _status(),
                                      profiles_by_name={}, instability_files=[imported])
 

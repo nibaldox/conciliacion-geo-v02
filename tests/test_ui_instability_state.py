@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from pathlib import Path
 
 import ezdxf
 import numpy as np
@@ -15,14 +14,10 @@ from core.instability_import import import_instability_dxf, plan_geometry
 from core.profile_compliance import compare_design_vs_asbuilt
 from core.profile_extract import BenchParams, ExtractionResult
 from core.section_cutter import SectionLine
+from tests.support import instability_dxf as synthetic
 from ui import instability_state as state
 from ui.state_keys import StateKey as K
 
-ROOT = Path(__file__).resolve().parents[1]
-REAL_DXF = {
-    "F12": ROOT / "data-input" / "INES_F12_B3095_M18_M19.dxf",
-    "F9": ROOT / "data-input" / "INES_F9_B2930_M33.dxf",
-}
 SQUARE = ((0.0, 0.0, 3095.0), (10.0, 0.0, 3100.0), (10.0, 10.0, 3110.0), (0.0, 10.0, 3105.0))
 TOL = {"bench_height": {"neg": 1.0, "pos": 1.0}, "face_angle": {"neg": 1.0, "pos": 1.0},
        "berm_width": {"min": 7.0}}
@@ -342,11 +337,10 @@ class TestGetInstabilityCrossing:
         assert len(build_spy) == 2
 
 
-@pytest.mark.parametrize("label", sorted(REAL_DXF))
-def test_real_dxf_crossing_through_state(label, build_spy):
-    path = REAL_DXF[label]
-    if not path.exists():
-        pytest.skip(f"DXF real ausente: {path}")
+@pytest.mark.parametrize("label", ["F12", "F9"])
+@pytest.mark.parametrize("source", synthetic.SOURCES)
+def test_dxf_crossing_through_state(source, label, build_spy):
+    path = synthetic.source_path(source, label)
     file = import_instability_dxf(str(path))
     polygon = file.polygons[0]
     point = plan_geometry(polygon).representative_point()

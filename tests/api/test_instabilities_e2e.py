@@ -33,10 +33,11 @@ from core.instability_import import import_instability_dxf, plan_geometry
 from core.profile_compliance import compare_design_vs_asbuilt
 from core.profile_extract import BenchParams, ExtractionResult
 from core.section_cutter import SectionLine
+from tests.support import instability_dxf as synthetic
 
 ROOT = Path(__file__).resolve().parents[2]
-F12_PATH = ROOT / "data-input" / "INES_F12_B3095_M18_M19.dxf"
-F9_PATH = ROOT / "data-input" / "INES_F9_B2930_M33.dxf"
+F12_PATH = synthetic.synthetic_f12_path()
+F9_PATH = synthetic.synthetic_f9_path()
 BASE = "/api/v1/instabilities"
 SESSION_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
 OTHER_SESSION_ID = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
@@ -222,6 +223,25 @@ def test_public_app_is_asgi_only_and_preview_requires_canonical_session(client):
     assert db.session_exists(SESSION_ID) is False
 
 
+def test_preview_accepts_the_real_dxf_files(client):
+    f12, f9 = synthetic.source_paths("real")
+    uploads = [("files", (path.name, path.read_bytes(), "application/dxf")) for path in (f12, f9)]
+    response = _preview(client, uploads=uploads)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["can_apply"] is True and body["issues"] == []
+    assert [part["file"]["n_polygons"] for part in body["files"]] == [4, 5]
+    assert sum(len(part["overlay"]) for part in body["files"]) == 9
+    stored = _put(client, uploads=uploads)
+    assert stored.status_code == 200, stored.text
+    overlay = client.get(f"{BASE}/overlay", headers=_headers())
+    assert overlay.status_code == 200, overlay.text
+    listed = client.get(f"{BASE}/files", headers=_headers())
+    by_id = {item["id"]: item["source_file"] for item in listed.json()["files"]}
+    faces = _faces_by_file(overlay.json())
+    assert [faces[file_id] for file_id in sorted(faces, key=lambda value: by_id[value])] == [36, 79]
+
+
 def test_main_import_does_not_need_uvicorn_for_asgi_testclient():
     code = "import sys, api.main; print('uvicorn' in sys.modules)"
     result = subprocess.run(
@@ -265,7 +285,7 @@ def test_put_persists_exact_raw_bytes_and_files_overlay_readback_the_same_revisi
     assert len(polygons) == 9
     faces = _faces_by_file(overlay.json())
     by_id = {item["id"]: item["source_file"] for item in listed.json()["files"]}
-    assert [faces[file_id] for file_id in sorted(faces, key=lambda value: by_id[value])] == [36, 79]
+    assert [faces[file_id] for file_id in sorted(faces, key=lambda value: by_id[value])] == [13, 14]
     assert all(polygon["file_id"] in by_id for polygon in polygons)
 
     spool = Path(tempfile.gettempdir())

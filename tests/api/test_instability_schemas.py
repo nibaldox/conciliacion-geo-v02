@@ -9,7 +9,6 @@ import copy
 import dataclasses
 import json
 import uuid
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -47,12 +46,8 @@ from core.instability_import import IMPORTER_VERSION, import_instability_dxf, pl
 from core.profile_compliance import compare_design_vs_asbuilt
 from core.profile_extract import BenchParams, ExtractionResult
 from core.section_cutter import SectionLine
+from tests.support import instability_dxf as synthetic
 
-ROOT = Path(__file__).resolve().parents[2]
-REAL_DXF = {
-    "F12": ROOT / "data-input" / "INES_F12_B3095_M18_M19.dxf",
-    "F9": ROOT / "data-input" / "INES_F9_B2930_M33.dxf",
-}
 FILE_ID = str(uuid.UUID("6f1c0d4e-2b7a-4c1e-9a55-3d2e8f0b7c11"))
 HEX = "a" * 64
 OTHER_HEX = "b" * 64
@@ -334,12 +329,15 @@ def real_summary_payload(instance, raw: bytes):
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(scope="module", params=synthetic.SOURCES)
+def real_paths(request):
+    f12, f9 = synthetic.source_paths(request.param)
+    return {"F12": f12, "F9": f9}
+
+
 @pytest.fixture(scope="module")
-def real_files():
-    missing = [str(path) for path in REAL_DXF.values() if not path.exists()]
-    if missing:
-        pytest.skip(f"real DXF file not present: {missing}")
-    return {name: import_instability_dxf(str(path)) for name, path in REAL_DXF.items()}
+def real_files(real_paths):
+    return {name: import_instability_dxf(str(path)) for name, path in real_paths.items()}
 
 
 def _bench(toe=3095, crest=3110, a: float = 1, b: float = 3, number=1):
@@ -453,15 +451,15 @@ def test_real_overlays_pass_all_nine_meshes(real_files):
 
 
 @pytest.mark.parametrize("name", ["F12", "F9"])
-def test_real_file_summary_validates_from_importer_output(real_files, name):
-    raw = REAL_DXF[name].read_bytes()
+def test_real_file_summary_validates_from_importer_output(real_files, real_paths, name):
+    raw = real_paths[name].read_bytes()
     summary = InstabilityFileSummary.model_validate(real_summary_payload(real_files[name], raw))
     assert summary.size_bytes == len(raw)
     assert summary.n_polygons == len(real_files[name].polygons)
 
 
-def test_real_f9_warning_and_zero_declared_units_survive(real_files):
-    raw = REAL_DXF["F9"].read_bytes()
+def test_real_f9_warning_and_zero_declared_units_survive(real_files, real_paths):
+    raw = real_paths["F9"].read_bytes()
     payload = real_summary_payload(real_files["F9"], raw)
     assert "PLAN_POLYGON_REPAIRED" in payload["warnings"]
     dumped = InstabilityFileSummary.model_validate(_with(payload, declared_units=0)).model_dump(mode="json")
@@ -1035,8 +1033,8 @@ def test_preview_response_applies_only_when_every_file_applies():
     assert response.can_apply is False
 
 
-def test_preview_with_real_f9_overlay_validates(real_files):
-    raw = REAL_DXF["F9"].read_bytes()
+def test_preview_with_real_f9_overlay_validates(real_files, real_paths):
+    raw = real_paths["F9"].read_bytes()
     overlay = build_file_overlay(real_files["F9"], FILE_ID)
     payload = {
         "files": [{"index": 0, "file": real_summary_payload(real_files["F9"], raw),

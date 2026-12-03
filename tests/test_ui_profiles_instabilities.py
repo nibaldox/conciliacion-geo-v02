@@ -5,7 +5,6 @@ figure cache is checked through the build spy on ``render_tab_profiles`` and
 through the figures stored by the tab in ``_profile_figs``.
 """
 from dataclasses import replace
-from pathlib import Path
 
 import ezdxf
 import numpy as np
@@ -18,11 +17,10 @@ from core.instability_import import import_instability_dxf, plan_geometry
 from core.profile_compliance import compare_design_vs_asbuilt
 from core.profile_extract import BenchParams, ExtractionResult
 from core.section_cutter import SectionLine
+from tests.support import instability_dxf as synthetic
 from ui.state_keys import StateKey as K
 from ui.tabs.profiles.figure import build_profile_figure
 
-ROOT = Path(__file__).resolve().parents[1]
-REAL_F12 = ROOT / "data-input" / "INES_F12_B3095_M18_M19.dxf"
 SQUARE = ((0.0, 0.0, 3095.0), (10.0, 0.0, 3100.0), (10.0, 10.0, 3110.0), (0.0, 10.0, 3105.0))
 LOW_SQUARE = ((0.0, 0.0, 3096.0), (10.0, 0.0, 3098.0), (10.0, 10.0, 3100.0), (0.0, 10.0, 3097.0))
 FAR_SQUARE = tuple((x + 500.0, y + 500.0, z) for x, y, z in SQUARE)
@@ -274,10 +272,9 @@ class TestInstabilityBandInProfilesTab:
         assert first[0] == pytest.approx([-5.0, 5.0, 5.0, -5.0, -5.0])
         assert second[0] == pytest.approx([-2.0, 8.0, 8.0, -2.0, -2.0])
 
-    def test_real_dxf_band_is_drawn_on_crossed_section_only(self, builds):
-        if not REAL_F12.exists():
-            pytest.skip(f"DXF real ausente: {REAL_F12}")
-        instability = import_instability_dxf(str(REAL_F12))
+    @pytest.mark.parametrize("source", synthetic.SOURCES)
+    def test_real_dxf_band_is_drawn_on_crossed_section_only(self, builds, source):
+        instability = import_instability_dxf(str(synthetic.source_path(source, "F12")))
         point = plan_geometry(instability.polygons[0]).representative_point()
         crossed = _section("S01", origin=(point.x, point.y))
         far = _section("S02", origin=(point.x + 5000.0, point.y + 5000.0))

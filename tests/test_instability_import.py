@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import FrozenInstanceError
-from pathlib import Path
 
 import ezdxf
 import numpy as np
@@ -15,6 +14,7 @@ from core.instability_crossing import build_instability_crossing
 from core.profile_compliance import compare_design_vs_asbuilt
 from core.profile_extract import BenchParams, ExtractionResult
 from core.section_cutter import SectionLine
+from tests.support import instability_dxf as synthetic
 
 
 RECT = [(0, 0, 1), (4, 0, 2), (4, 3, 3), (0, 3, 4)]
@@ -166,9 +166,7 @@ def test_invalid_dxf(tmp_path):
     ('INES_F9_B2930_M33.dxf', [169.8, 264.0, 28.4, 218.4, 18.6], 2930, 'F9', ('M33',), True),
 ])
 def test_real_files(name, areas, bench, phase, patterns, repaired):
-    path = Path(__file__).resolve().parents[1] / 'data-input' / name
-    if not path.exists():
-        pytest.skip('Real DXF not available')
+    path = synthetic.require_real_dxf(synthetic.REAL_DATA_INPUT / name)
     result = importer.import_instability_dxf(str(path))
     assert len(result.polygons) == len(areas)
     assert [p.plan_area_m2 for p in result.polygons] == pytest.approx(areas, abs=0.5)
@@ -179,6 +177,34 @@ def test_real_files(name, areas, bench, phase, patterns, repaired):
     else:
         assert not result.skipped
         assert all(p.z_min >= 3094.99 and p.z_max <= 3110.05 for p in result.polygons)
+
+
+def test_synthetic_f12_file_matches_independent_expectations():
+    result = importer.import_instability_dxf(str(synthetic.synthetic_f12_path()))
+    assert result.source_file == synthetic.F12_NAME
+    assert (result.declared_bench_level, result.phase, result.pattern_ids) == (3095.0, 'F12', ('M18', 'M19'))
+    assert (result.bench_level_source, result.declared_units) == ('filename', 6)
+    assert not result.skipped and not result.warnings
+    assert len(result.polygons) == 4
+    assert [p.plan_area_m2 for p in result.polygons] == pytest.approx(
+        [synthetic.shoelace_area(ring) for ring in synthetic.F12_RINGS], abs=1e-6)
+    for polygon, ring in zip(result.polygons, synthetic.F12_RINGS):
+        assert polygon.vertices == tuple(tuple(v) for v in ring)
+        assert polygon.z_min >= 3094.99 and polygon.z_max <= 3110.05
+
+
+def test_synthetic_f9_file_repairs_its_bowtie_polygon_with_independent_area():
+    result = importer.import_instability_dxf(str(synthetic.synthetic_f9_path()))
+    assert (result.declared_bench_level, result.phase, result.pattern_ids) == (2930.0, 'F9', ('M33',))
+    assert 'PLAN_POLYGON_REPAIRED' in result.warnings and not result.skipped
+    assert len(result.polygons) == 5 and len({p.layer for p in result.polygons}) == 5
+    bowtie = synthetic.F9_BOWTIE_INDEX
+    expected = [synthetic.shoelace_area(ring) for ring in synthetic.F9_RINGS]
+    expected[bowtie] = 2 * (16 * 16 / 4)
+    assert [p.plan_area_m2 for p in result.polygons] == pytest.approx(expected, abs=1e-6)
+    assert len(getattr(importer.plan_geometry(result.polygons[bowtie]), 'geoms', ())) == 2
+    repaired = result.polygons[bowtie]
+    assert (repaired.z_min, repaired.z_max) == (2930.0, 2945.0)
 
 
 @pytest.mark.parametrize(("unit", "factor"), [(21, 1200 / 3937), (22, 100 / 3937), (23, 3600 / 3937), (24, 1200 * 5280 / 3937)])
@@ -309,9 +335,7 @@ def test_retained_footprint_without_vertices_uses_crossing_elevations():
 
 
 def test_real_f9_repaired_polygon_keeps_elevation_extremes():
-    path = Path(__file__).resolve().parents[1] / 'data-input' / 'INES_F9_B2930_M33.dxf'
-    if not path.exists():
-        pytest.skip('Real DXF not available')
+    path = synthetic.require_real_dxf(synthetic.REAL_DATA_INPUT / 'INES_F9_B2930_M33.dxf')
     result = importer.import_instability_dxf(str(path))
     p = next(p for p in result.polygons if p.index == 4)
     assert (p.z_min, p.z_max) == pytest.approx((2933.9372, 2945.0), abs=1e-4)

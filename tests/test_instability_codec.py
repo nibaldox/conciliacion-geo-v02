@@ -32,13 +32,9 @@ from core.instability_import import (
     import_instability_dxf,
     plan_geometry,
 )
+from tests.support import instability_dxf as synthetic
 from ui.instability_traces import _mesh as ui_mesh  # oráculo de paridad; el codec no lo importa
 
-ROOT = Path(__file__).resolve().parents[1]
-REAL_DXF = {
-    "F12": ROOT / "data-input" / "INES_F12_B3095_M18_M19.dxf",
-    "F9": ROOT / "data-input" / "INES_F9_B2930_M33.dxf",
-}
 SHA = "a" * 64
 FILE_ID = str(uuid.UUID("6f1c0d4e-2b7a-4c1e-9a55-3d2e8f0b7c11"))
 FILE_FIELDS = {field.name for field in dataclasses.fields(InstabilityFile)}
@@ -86,9 +82,15 @@ def translate(ring, dx, dy):
     return tuple((x + dx, y + dy, z) for x, y, z in ring)
 
 
+@pytest.fixture(scope="module", params=synthetic.SOURCES)
+def source(request):
+    return request.param
+
+
 @pytest.fixture(scope="module")
-def real_files():
-    return {name: import_instability_dxf(str(path)) for name, path in REAL_DXF.items()}
+def real_files(source):
+    f12, f9 = synthetic.source_paths(source)
+    return {"F12": import_instability_dxf(str(f12)), "F9": import_instability_dxf(str(f9))}
 
 
 BASE_SKIPPED = ({"entity_type": "LINE", "layer": "0", "reason": "UNSUPPORTED_ENTITY"},)
@@ -341,14 +343,21 @@ def test_overlay_envelope_and_exact_polygon_fields(real_files):
         assert dto["file_id"] == FILE_ID
 
 
-def test_overlay_counts_and_real_f9_area_are_correct(real_files):
+def test_overlay_counts_and_f9_area_are_correct(real_files, source):
     f12 = build_file_overlay(real_files["F12"], FILE_ID)["polygons"]
     f9 = build_file_overlay(real_files["F9"], FILE_ID)["polygons"]
     assert len(f12) == 4
     assert len(f9) == 5
     assert all(dto["mesh"] is not None for dto in f9)
     polygon_four = next(dto for dto in f9 if dto["instability_id"] == "INES_F9_B2930_M33#4")
-    assert polygon_four["plan_area_m2"] == pytest.approx(218.45, abs=0.01)
+    if source == "real":
+        assert polygon_four["plan_area_m2"] == pytest.approx(218.45, abs=0.01)
+    else:
+        expected = synthetic.shoelace_area(synthetic.F9_RINGS[synthetic.F9_CONCAVE_INDEX])
+        assert expected == 720.0
+        assert polygon_four["plan_area_m2"] == pytest.approx(expected, abs=1e-6)
+        bowtie = next(dto for dto in f9 if dto["instability_id"] == "INES_F9_B2930_M33#2")
+        assert bowtie["plan_area_m2"] == pytest.approx(2 * (16 * 16 / 4), abs=1e-6)
 
 
 @pytest.mark.parametrize("name", ["F12", "F9"])

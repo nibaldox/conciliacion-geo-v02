@@ -30,10 +30,11 @@ from api.instability_worker import (
     InstabilityWorkerError,
     run_instability_job,
 )
+from tests.support import instability_dxf as synthetic
 
 ROOT = Path(__file__).resolve().parents[2]
-DXF_F12 = ROOT / "data-input" / "INES_F12_B3095_M18_M19.dxf"
-DXF_F9 = ROOT / "data-input" / "INES_F9_B2930_M33.dxf"
+DXF_F12 = synthetic.synthetic_f12_path()
+DXF_F9 = synthetic.synthetic_f9_path()
 F12_ID = "6f1c0d4e-2b7a-4c1e-9a55-3d2e8f0b7c11"
 F9_ID = "0b6f8f0e-7d3a-4f6e-8c21-5a9d4e3b2c10"
 PIDFILE_ENV = "INSTABILITY_TEST_PIDFILE"
@@ -450,22 +451,24 @@ def test_parent_module_import_does_not_load_dxf_uploads():
     assert output.stdout.strip() == "False False"
 
 
-def test_real_import_job_round_trips_both_dxf_and_keeps_inputs(children, scratch_root, tmp_path):
+@pytest.mark.parametrize("source", synthetic.SOURCES)
+def test_real_import_job_round_trips_both_dxf_and_keeps_inputs(source, children, scratch_root, tmp_path):
     from api.instability_codec import build_file_overlay, encode_instability_file
     from core.instability_import import import_instability_dxf
 
+    dxf_f12, dxf_f9 = synthetic.source_paths(source)
     copy_dir = tmp_path / "copied 'dxf' dir"
     copy_dir.mkdir()
-    copy_f9 = copy_dir / DXF_F9.name
-    shutil.copy2(DXF_F9, copy_f9)
-    before = {path: path.read_bytes() for path in (DXF_F12, copy_f9)}
-    payload = {"files": [_import_item(DXF_F12, F12_ID), _import_item(copy_f9, F9_ID)]}
+    copy_f9 = copy_dir / dxf_f9.name
+    shutil.copy2(dxf_f9, copy_f9)
+    before = {path: path.read_bytes() for path in (dxf_f12, copy_f9)}
+    payload = {"files": [_import_item(dxf_f12, F12_ID), _import_item(copy_f9, F9_ID)]}
 
     result = _run(InstabilityJob("import", payload), timeout_s=60)
 
     assert set(result) == {"files"}
     assert [item["file_id"] for item in result["files"]] == [F12_ID, F9_ID]
-    for item, path in zip(result["files"], (DXF_F12, copy_f9)):
+    for item, path in zip(result["files"], (dxf_f12, copy_f9)):
         assert set(item) == {"file_id", "encoded", "overlay"}
         expected_file = import_instability_dxf(str(path), source_name=path.name)
         _assert_same(item["encoded"], _json(encode_instability_file(expected_file)))

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import json
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -15,11 +14,9 @@ from core.instability_import import InstabilityFile, InstabilityPolygon, import_
 from core.profile_compliance import compare_design_vs_asbuilt
 from core.profile_extract import BenchParams, ExtractionResult
 from core.section_cutter import SectionLine
+from tests.support import instability_dxf as synthetic
 
 TOL = {"bench_height": {"neg": 1.0, "pos": 1.0}, "face_angle": {"neg": 1.0, "pos": 1.0}, "berm_width": {"min": 7.0}}
-DATA_INPUT = Path(__file__).resolve().parents[1] / "data-input"
-F12_DXF = DATA_INPUT / "INES_F12_B3095_M18_M19.dxf"
-F9_DXF = DATA_INPUT / "INES_F9_B2930_M33.dxf"
 ABSENT = object()
 MATCH_ROW = {"section": "S", "sector": "N", "type": "MATCH", "bench_num": 1, "bench_num_topo": 1, "level": "3095"}
 
@@ -354,9 +351,10 @@ def test_non_mapping_rows_are_rejected(value):
         attach_bench_geometry([value], {}, {})
 
 
-@pytest.mark.parametrize(("path", "expected_polygons"), [(F12_DXF, 4), (F9_DXF, 5)])
-def test_real_dxf_polygons_keep_core_parity_without_skips(path, expected_polygons):
-    assert path.exists()
+@pytest.mark.parametrize("source", synthetic.SOURCES)
+@pytest.mark.parametrize(("label", "expected_polygons"), [("F12", 4), ("F9", 5)])
+def test_dxf_polygons_keep_core_parity_without_skips(source, label, expected_polygons):
+    path = synthetic.source_path(source, label)
     dxf = import_instability_dxf(str(path))
     assert len(dxf.polygons) == expected_polygons
     sections, pairs = [], {}

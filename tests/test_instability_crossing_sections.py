@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
 from math import sqrt
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,6 +12,7 @@ from shapely.geometry import LineString, Polygon
 from core.instability_crossing import SectionCrossing, cross_sections_with_instabilities
 from core.instability_import import InstabilityPolygon, import_instability_dxf, plan_geometry
 from core.section_cutter import SectionLine, azimuth_to_direction
+from tests.support import instability_dxf as synthetic
 
 
 def polygon(points, identifier="P"):
@@ -31,7 +31,7 @@ def section(name="S", origin=(10, 5), azimuth=90, length=100, **kwargs):
 
 
 def distances(result):
-    return [(crossing.d_start, crossing.d_end) for crossing in result]
+    return [value for crossing in result for value in (crossing.d_start, crossing.d_end)]
 
 
 def test_rectangle_east_and_metadata():
@@ -63,17 +63,17 @@ def test_concave_polygon_has_two_ordered_crossings():
                      (7, 3, 0), (3, 3, 0), (3, 10, 0), (0, 10, 0)])
     result = cross_sections_with_instabilities([section(origin=(5, 5))], [shape])
     assert len(result) == 2
-    assert distances(result) == pytest.approx([(-5, -2), (2, 5)], abs=1e-9)
+    assert distances(result) == pytest.approx([-5, -2, 2, 5], abs=1e-9)
 
 
 def test_asymmetric_section_clips():
     result = cross_sections_with_instabilities([section(length_up=4, length_down=20)], [rectangle()])
-    assert distances(result) == pytest.approx([(-10, 4)], abs=1e-9)
+    assert distances(result) == pytest.approx([-10, 4], abs=1e-9)
 
 
 def test_length_only_clips_symmetrically():
     result = cross_sections_with_instabilities([section(length=8)], [rectangle()])
-    assert distances(result) == pytest.approx([(-4, 4)], abs=1e-9)
+    assert distances(result) == pytest.approx([-4, 4], abs=1e-9)
 
 
 def test_corner_touch_is_not_a_crossing():
@@ -83,7 +83,7 @@ def test_corner_touch_is_not_a_crossing():
 
 def test_large_coordinates():
     result = cross_sections_with_instabilities([section(origin=(92110, 21105))], [rectangle(x=92100, y=21100)])
-    assert distances(result) == pytest.approx([(-10, 10)], abs=1e-6)
+    assert distances(result) == pytest.approx([-10, 10], abs=1e-6)
 
 
 def test_order_is_section_then_polygon_then_distance():
@@ -121,10 +121,9 @@ def test_crossing_is_frozen():
         crossing.d_start = 2
 
 
-def test_real_dxf_polygon():
-    path = Path(__file__).resolve().parents[1] / "data-input" / "INES_F12_B3095_M18_M19.dxf"
-    if not path.exists():
-        pytest.skip("real DXF file not present")
+@pytest.mark.parametrize("source", synthetic.SOURCES)
+def test_dxf_polygon(source):
+    path, _ = synthetic.source_paths(source)
     shape = import_instability_dxf(str(path)).polygons[2]
     geometry = plan_geometry(shape)
     point = geometry.representative_point()

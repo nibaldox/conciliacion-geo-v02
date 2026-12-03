@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, replace
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -15,6 +14,7 @@ from core.instability_import import InstabilityFile, InstabilityPolygon, import_
 from core.profile_compliance import compare_design_vs_asbuilt
 from core.profile_extract import BenchParams, ExtractionResult
 from core.section_cutter import SectionLine, azimuth_to_direction
+from tests.support import instability_dxf as synthetic
 
 TOL = {"bench_height": {"neg": 1.0, "pos": 1.0}, "face_angle": {"neg": 1.0, "pos": 1.0}, "berm_width": {"min": 7.0}}
 
@@ -123,10 +123,9 @@ def test_builder_availability_fingerprint_and_defaults():
         result.bench_flags[0].affected = False
 
 
-def test_real_dxf_benches():
-    path = Path(__file__).resolve().parents[1] / 'data-input' / 'INES_F12_B3095_M18_M19.dxf'
-    if not path.exists():
-        pytest.skip('real DXF file not present')
+@pytest.mark.parametrize('source', synthetic.SOURCES)
+def test_dxf_benches(source):
+    path, _ = synthetic.source_paths(source)
     f = import_instability_dxf(str(path))
     p = f.polygons[2]
     pt = plan_geometry(p).representative_point()
@@ -155,10 +154,9 @@ def test_overlap_is_union_length_of_clipped_intervals(hits, expected):
     assert f.overlap_m <= 2
 
 
-def test_real_overlapping_polygons_use_union_length():
-    path = Path(__file__).resolve().parents[1] / 'data-input' / 'INES_F12_B3095_M18_M19.dxf'
-    if not path.exists():
-        pytest.skip('real DXF file not present')
+@pytest.mark.parametrize('source', synthetic.SOURCES)
+def test_overlapping_polygons_use_union_length(source):
+    path, _ = synthetic.source_paths(source)
     f = import_instability_dxf(str(path))
     p2, p3 = f.polygons[1], f.polygons[2]
     point = plan_geometry(p2).intersection(plan_geometry(p3)).representative_point()

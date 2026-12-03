@@ -13,6 +13,7 @@ import pytest
 from shapely.geometry import Polygon
 
 from core.instability_import import InstabilityFile, InstabilityPolygon, import_instability_dxf, plan_geometry
+from tests.support import instability_dxf as synthetic
 from ui.instability_traces import (
     INSTABILITY_COLOR, INSTABILITY_LEGEND_GROUP, INSTABILITY_LEGEND_NAME,
     instability_plan_traces, instability_contour_traces, add_instability_profile_band,
@@ -154,10 +155,9 @@ def test_no_streamlit_import():
     subprocess.run([sys.executable, "-c", "import sys; import ui.instability_traces; assert 'streamlit' not in sys.modules"], cwd=root, env=env, check=True)
 
 
-def test_real_dxf():
-    path = Path(__file__).resolve().parents[1] / "data-input" / "INES_F9_B2930_M33.dxf"
-    if not path.exists():
-        pytest.skip(f"Missing {path}")
+@pytest.mark.parametrize("source", synthetic.SOURCES)
+def test_real_dxf(source):
+    path = synthetic.source_path(source, "F9")
     imported = import_instability_dxf(str(path))
     traces = instability_plan_traces([imported])
     assert len(imported.polygons) == 5 and len(traces) == 10

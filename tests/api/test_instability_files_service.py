@@ -1,6 +1,6 @@
 """Servicio de archivos de inestabilidad: preview, apply atómico, lecturas y bajas.
 
-Usa DXF reales de data-input (F12 y F9) y DXF generados en tmp_path. Salvo el test de
+Usa DXF sintéticos deterministas (F12 y F9, tests/support/instability_dxf.py) y DXF generados en tmp_path. Salvo el test de
 integración con spawn real, el worker se sustituye por el despacho real del hijo
 (``instability_worker_child._dispatch``) en el mismo proceso, para ejercitar el core y el codec
 sin cambiar el contrato de payload ni de resultado.
@@ -33,12 +33,12 @@ from api.instability_schemas import (
     InstabilityPreviewResponse,
 )
 from api.instability_worker import InstabilityBusy, InstabilityTimeout, InstabilityWorkerError
+from tests.support import instability_dxf as synthetic
 
-ROOT = Path(__file__).resolve().parents[2]
-DXF_F12 = ROOT / "data-input" / "INES_F12_B3095_M18_M19.dxf"
-DXF_F9 = ROOT / "data-input" / "INES_F9_B2930_M33.dxf"
-F12_NAME = "INES_F12_B3095_M18_M19.dxf"
-F9_NAME = "INES_F9_B2930_M33.dxf"
+DXF_F12 = synthetic.synthetic_f12_path()
+DXF_F9 = synthetic.synthetic_f9_path()
+F12_NAME = synthetic.F12_NAME
+F9_NAME = synthetic.F9_NAME
 EMPTY_REVISION = hashlib.sha256(b"[]").hexdigest()
 SQUARE = ((0.0, 0.0, 100.0), (10.0, 0.0, 100.0), (10.0, 10.0, 101.0), (0.0, 10.0, 101.0))
 WRITE_SQL = re.compile(r"\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b", re.IGNORECASE)
@@ -256,6 +256,17 @@ class TestPreview:
             assert part.file.import_options == _manifest(6)
             assert {polygon.file_id for polygon in part.overlay} == {part.file.id}
         assert len(inline_worker) == 1 and inline_worker[0].operation == "import"
+        assert _count("SELECT COUNT(*) FROM instability_files") == 0
+
+    def test_real_dxf_batch_reports_real_polygon_counts(self, tmp_path, inline_worker, api_isolated_db):
+        f12, f9 = synthetic.source_paths("real")
+        items = [_item(tmp_path, path.name, path.read_bytes()) for path in (f12, f9)]
+        resp = _run(files.preview_files(items, [_manifest(6), _manifest(6)]))
+
+        assert resp.can_apply is True and resp.issues == []
+        assert [part.file.source_file for part in resp.files] == [F12_NAME, F9_NAME]
+        assert [part.file.n_polygons for part in resp.files] == [4, 5]
+        assert [len(part.overlay) for part in resp.files] == [4, 5]
         assert _count("SELECT COUNT(*) FROM instability_files") == 0
 
     def test_units_none_blocks_with_units_required_and_shows_declared_units(

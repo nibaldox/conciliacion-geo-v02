@@ -33,10 +33,8 @@ from core.instability_import import InstabilityFile, InstabilityPolygon, import_
 from core.profile_compliance import compare_design_vs_asbuilt
 from core.profile_extract import BenchParams, ExtractionResult
 from core.section_cutter import SectionLine
+from tests.support import instability_dxf as synthetic
 
-ROOT = Path(__file__).resolve().parents[2]
-F12_PATH = ROOT / "data-input" / "INES_F12_B3095_M18_M19.dxf"
-F9_PATH = ROOT / "data-input" / "INES_F9_B2930_M33.dxf"
 SYN_F12_ID = "3c9e1f2a-5b7d-4e8f-9a0b-1c2d3e4f5a6b"
 SYN_F9_ID = "4d0f2a3b-6c8e-4f9a-8b1c-2d3e4f5a6b7c"
 REAL_F12_ID = "6f1c0d4e-2b7a-4c1e-9a55-3d2e8f0b7c11"
@@ -891,11 +889,13 @@ def test_snapshot_publishes_summary_from_worker_without_recomputing_it(api_isola
     assert posted.summary.n_files == 41
 
 
-def test_real_spawn_worker_publishes_two_dxf_crossing_and_reads_back(api_isolated_db):
+@pytest.mark.parametrize("source", synthetic.SOURCES)
+def test_real_spawn_worker_publishes_two_dxf_crossing_and_reads_back(source, api_isolated_db):
     from core.instability_crossing import cross_sections_with_instabilities
 
-    f12 = import_instability_dxf(str(F12_PATH), source_name=F12_PATH.name)
-    f9 = import_instability_dxf(str(F9_PATH), source_name=F9_PATH.name)
+    f12_path, f9_path = synthetic.source_paths(source)
+    f12 = import_instability_dxf(str(f12_path), source_name=f12_path.name)
+    f9 = import_instability_dxf(str(f9_path), source_name=f9_path.name)
     polygon = f12.polygons[2]
     point = plan_geometry(polygon).representative_point()
     line = SectionLine("S1", np.array([point.x, point.y]), 30, 400)
@@ -905,8 +905,8 @@ def test_real_spawn_worker_publishes_two_dxf_crossing_and_reads_back(api_isolate
     section = {"name": "S1", "origin": [float(point.x), float(point.y)], "azimuth": 30.0, "length": 400.0,
                "length_up": None, "length_down": None, "sector": "N"}
     files = [
-        _real_item(F12_PATH, f12, REAL_F12_ID),
-        _real_item(F9_PATH, f9, REAL_F9_ID),
+        _real_item(f12_path, f12, REAL_F12_ID),
+        _real_item(f9_path, f9, REAL_F9_ID),
     ]
     sid = _seed(sections=[section], design_benches=benches, topo_benches=benches, files=files)
     posted = asyncio.run(svc.recompute_crossing(sid))

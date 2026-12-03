@@ -15,10 +15,10 @@ import pytest
 import core.instability_import as importer
 import ui.instability_upload as upload_mod
 import ui.step1_upload as step1
+from tests.support import instability_dxf as synthetic
 
-ROOT = Path(__file__).resolve().parents[1]
-REAL_F12 = ROOT / "data-input" / "INES_F12_B3095_M18_M19.dxf"
-REAL_F9 = ROOT / "data-input" / "INES_F9_B2930_M33.dxf"
+DXF_F12 = synthetic.synthetic_f12_path()
+DXF_F9 = synthetic.synthetic_f9_path()
 RECT = [(0, 0, 1), (4, 0, 2), (4, 3, 3), (0, 3, 4)]
 
 
@@ -36,9 +36,7 @@ def rect_dxf(points=None, units=6):
     return dxf_bytes(lambda m: m.add_polyline3d(pts, close=True), units=units)
 
 
-def real_bytes(path):
-    if not path.exists():
-        pytest.skip("Real DXF not available")
+def file_bytes(path):
     return path.read_bytes()
 
 
@@ -158,10 +156,10 @@ def _remove_key():
 
 
 
-def test_real_files_parse_with_declared_units_and_name_bench():
-    f12 = upload_mod.parse_instability_bytes(real_bytes(REAL_F12), REAL_F12.name)
-    f9 = upload_mod.parse_instability_bytes(real_bytes(REAL_F9), REAL_F9.name)
-    assert (f12.source_file, f12.phase, f12.pattern_ids) == (REAL_F12.name, "F12", ("M18", "M19"))
+def test_synthetic_files_parse_with_declared_units_and_name_bench():
+    f12 = upload_mod.parse_instability_bytes(file_bytes(DXF_F12), DXF_F12.name)
+    f9 = upload_mod.parse_instability_bytes(file_bytes(DXF_F9), DXF_F9.name)
+    assert (f12.source_file, f12.phase, f12.pattern_ids) == (DXF_F12.name, "F12", ("M18", "M19"))
     assert (f12.declared_bench_level, f12.bench_level_source, f12.declared_units) == (3095.0, "filename", 6)
     assert len(f12.polygons) == 4
     assert (f9.phase, f9.pattern_ids, f9.declared_bench_level) == ("F9", ("M33",), 2930.0)
@@ -269,6 +267,17 @@ def test_same_name_and_size_different_content_changes_keys():
     assert upload_mod.bench_widget_key(staged_a) == upload_mod.bench_widget_key(same)
 
 
+@pytest.mark.parametrize("label, bench, phase, patterns, polygons", [
+    ("F12", 3095.0, "F12", ("M18", "M19"), 4), ("F9", 2930.0, "F9", ("M33",), 5),
+])
+def test_real_files_parse_with_declared_units_and_name_bench(label, bench, phase, patterns, polygons):
+    path = synthetic.require_real_dxf(synthetic.REAL_DATA_INPUT / (synthetic.F12_NAME if label == "F12" else synthetic.F9_NAME))
+    parsed = upload_mod.parse_instability_bytes(path.read_bytes(), path.name)
+    assert (parsed.source_file, parsed.phase, parsed.pattern_ids) == (path.name, phase, patterns)
+    assert (parsed.declared_bench_level, parsed.bench_level_source, parsed.declared_units) == (bench, "filename", 6)
+    assert len(parsed.polygons) == polygons
+
+
 def test_stem_matching_is_case_insensitive_and_strips_folders():
     assert upload_mod.stem_of("dir\\INES_F12_B3095_M18.dxf") == "INES_F12_B3095_M18"
     assert upload_mod.stem_of("INES_F12_B3095_M18.dxf") == "INES_F12_B3095_M18"
@@ -276,7 +285,7 @@ def test_stem_matching_is_case_insensitive_and_strips_folders():
 
 
 def test_bench_override_propagates_to_every_polygon_without_mutation():
-    original = importer.import_instability_dxf(str(REAL_F12), source_name=REAL_F12.name)
+    original = importer.import_instability_dxf(str(DXF_F12), source_name=DXF_F12.name)
     changed = upload_mod.with_bench_level(original, 3100.0)
     assert changed.declared_bench_level == 3100.0
     assert changed.bench_level_source == "user"
@@ -287,7 +296,7 @@ def test_bench_override_propagates_to_every_polygon_without_mutation():
 
 
 def test_bench_none_is_unknown_with_warning_never_zero():
-    original = importer.import_instability_dxf(str(REAL_F12), source_name=REAL_F12.name)
+    original = importer.import_instability_dxf(str(DXF_F12), source_name=DXF_F12.name)
     cleared = upload_mod.with_bench_level(original, None)
     assert cleared.declared_bench_level is None
     assert cleared.bench_level_source is None
@@ -296,7 +305,7 @@ def test_bench_none_is_unknown_with_warning_never_zero():
 
 
 def test_bench_unchanged_returns_same_object():
-    original = importer.import_instability_dxf(str(REAL_F12), source_name=REAL_F12.name)
+    original = importer.import_instability_dxf(str(DXF_F12), source_name=DXF_F12.name)
     assert upload_mod.with_bench_level(original, 3095.0) is original
 
 
@@ -334,7 +343,7 @@ def _resolved(name, data, units=None):
 
 
 def test_duplicate_base_names_are_rejected():
-    data_a = real_bytes(REAL_F12)
+    data_a = file_bytes(DXF_F12)
     problems = upload_mod.selection_problems([
         _resolved("INES_F12_B3095_M18.dxf", data_a),
         _resolved("ines_f12_b3095_m18.DXF", rect_dxf()),
@@ -360,7 +369,7 @@ def test_zero_polygons_and_empty_selection_are_rejected():
 
 def test_valid_selection_has_no_problems():
     problems = upload_mod.selection_problems([
-        _resolved(REAL_F12.name, real_bytes(REAL_F12)) if REAL_F12.exists() else _resolved("INES_F12_B3095_M18.dxf", rect_dxf()),
+        _resolved(DXF_F12.name, file_bytes(DXF_F12)) if DXF_F12.exists() else _resolved("INES_F12_B3095_M18.dxf", rect_dxf()),
         _resolved("INES_F9_B2930_M33.dxf", rect_dxf(points=[(0, 0, 1), (5, 0, 1), (5, 5, 1), (0, 5, 1)])),
     ])
     assert problems == []
@@ -383,8 +392,8 @@ def test_apply_two_real_files_without_loading_meshes(monkeypatch, state, run_ui)
     session = _ss()
     session.step = 1
     fake = run_ui(FakeStreamlit(session, uploads=[
-        Upload(REAL_F12.name, real_bytes(REAL_F12)),
-        Upload(REAL_F9.name, real_bytes(REAL_F9)),
+        Upload(DXF_F12.name, file_bytes(DXF_F12)),
+        Upload(DXF_F9.name, file_bytes(DXF_F9)),
     ], clicks={_apply_key()}))
 
     assert session.step == 1
@@ -401,9 +410,9 @@ def test_apply_two_real_files_without_loading_meshes(monkeypatch, state, run_ui)
 
 def test_bench_override_applies_to_all_polygons_in_render(state, run_ui):
     session = _ss()
-    data = real_bytes(REAL_F12)
-    staged = upload_mod.stage_upload(Upload(REAL_F12.name, data))
-    run_ui(FakeStreamlit(session, uploads=[Upload(REAL_F12.name, data)],
+    data = file_bytes(DXF_F12)
+    staged = upload_mod.stage_upload(Upload(DXF_F12.name, data))
+    run_ui(FakeStreamlit(session, uploads=[Upload(DXF_F12.name, data)],
                          bench={upload_mod.bench_widget_key(staged): 3100.0}, clicks={_apply_key()}))
     f12 = state["set"][0][0]
     assert f12.bench_level_source == "user"
@@ -412,9 +421,9 @@ def test_bench_override_applies_to_all_polygons_in_render(state, run_ui):
 
 def test_cleared_bench_is_allowed_with_warning_and_no_zero(state, run_ui):
     session = _ss()
-    data = real_bytes(REAL_F12)
-    staged = upload_mod.stage_upload(Upload(REAL_F12.name, data))
-    run_ui(FakeStreamlit(session, uploads=[Upload(REAL_F12.name, data)],
+    data = file_bytes(DXF_F12)
+    staged = upload_mod.stage_upload(Upload(DXF_F12.name, data))
+    run_ui(FakeStreamlit(session, uploads=[Upload(DXF_F12.name, data)],
                          bench={upload_mod.bench_widget_key(staged): None}, clicks={_apply_key()}))
     f12 = state["set"][0][0]
     assert f12.declared_bench_level is None
@@ -423,7 +432,7 @@ def test_cleared_bench_is_allowed_with_warning_and_no_zero(state, run_ui):
 
 
 def test_garbage_keeps_previous_applied_files(state, run_ui):
-    previous = importer.import_instability_dxf(str(REAL_F12), source_name=REAL_F12.name)
+    previous = importer.import_instability_dxf(str(DXF_F12), source_name=DXF_F12.name)
     state["files"] = [previous]
     session = _ss()
     fake = run_ui(FakeStreamlit(session, uploads=[Upload("INES_F9_B2930_M33.dxf", b"garbage")],
@@ -434,10 +443,10 @@ def test_garbage_keeps_previous_applied_files(state, run_ui):
 
 
 def test_remove_clears_and_residual_uploader_is_not_reapplied(state, run_ui):
-    previous = importer.import_instability_dxf(str(REAL_F12), source_name=REAL_F12.name)
+    previous = importer.import_instability_dxf(str(DXF_F12), source_name=DXF_F12.name)
     state["files"] = [previous]
     session = _ss()
-    first = run_ui(FakeStreamlit(session, uploads=[Upload(REAL_F12.name, real_bytes(REAL_F12))],
+    first = run_ui(FakeStreamlit(session, uploads=[Upload(DXF_F12.name, file_bytes(DXF_F12))],
                                  clicks={_remove_key()}))
     original_key = first.keys[0][1]
     assert first.rerun_called
@@ -445,14 +454,14 @@ def test_remove_clears_and_residual_uploader_is_not_reapplied(state, run_ui):
     assert state["files"] == []
     assert session["instability_uploader_generation"] == 1
 
-    second = run_ui(FakeStreamlit(session, uploads=[Upload(REAL_F12.name, real_bytes(REAL_F12))],
+    second = run_ui(FakeStreamlit(session, uploads=[Upload(DXF_F12.name, file_bytes(DXF_F12))],
                                   clicks={_apply_key()}, live_key=original_key))
     assert second.keys[0][1] != original_key
     assert state["set"] == [[]]
 
 
 def test_duplicate_base_names_rejected_on_render(state, run_ui):
-    data = real_bytes(REAL_F12)
+    data = file_bytes(DXF_F12)
     session = _ss()
     fake = run_ui(FakeStreamlit(session, uploads=[
         Upload("INES_F12_B3095_M18.dxf", data),
@@ -463,11 +472,11 @@ def test_duplicate_base_names_rejected_on_render(state, run_ui):
 
 
 def test_duplicate_widget_is_not_rendered_twice(state, run_ui):
-    data = real_bytes(REAL_F12)
+    data = file_bytes(DXF_F12)
     session = _ss()
     fake = run_ui(FakeStreamlit(session, uploads=[
-        Upload(REAL_F12.name, data),
-        Upload(REAL_F12.name, data),
+        Upload(DXF_F12.name, data),
+        Upload(DXF_F12.name, data),
     ], clicks={_apply_key()}))
     assert state["set"] == []
     bench_keys = [key for kind, key in fake.keys if kind == "number"]
@@ -518,10 +527,10 @@ def test_parse_is_not_repeated_on_rerun(monkeypatch, state, run_ui):
 
     monkeypatch.setattr(upload_mod, "parse_instability_bytes", counting)
     session = _ss()
-    data = real_bytes(REAL_F12)
-    run_ui(FakeStreamlit(session, uploads=[Upload(REAL_F12.name, data)]))
-    run_ui(FakeStreamlit(session, uploads=[Upload(REAL_F12.name, data)]))
-    assert calls == [REAL_F12.name]
+    data = file_bytes(DXF_F12)
+    run_ui(FakeStreamlit(session, uploads=[Upload(DXF_F12.name, data)]))
+    run_ui(FakeStreamlit(session, uploads=[Upload(DXF_F12.name, data)]))
+    assert calls == [DXF_F12.name]
 
 
 def test_changed_content_with_same_name_reparses_and_rekeys(monkeypatch, state, run_ui):
@@ -546,7 +555,7 @@ def test_changed_content_with_same_name_reparses_and_rekeys(monkeypatch, state, 
 def test_apply_success_has_no_mesh_or_step_side_effects(monkeypatch, state, run_ui):
     session = _ss()
     session.step = 2
-    run_ui(FakeStreamlit(session, uploads=[Upload(REAL_F12.name, real_bytes(REAL_F12))], clicks={_apply_key()}))
+    run_ui(FakeStreamlit(session, uploads=[Upload(DXF_F12.name, file_bytes(DXF_F12))], clicks={_apply_key()}))
     assert session.step == 2
     assert len(state["set"]) == 1
 

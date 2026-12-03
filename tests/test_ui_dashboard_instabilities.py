@@ -8,7 +8,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import re
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -20,12 +19,11 @@ from core.instability_import import InstabilityFile, InstabilityPolygon, import_
 from core.profile_compliance import compare_design_vs_asbuilt
 from core.profile_extract import BenchParams, ExtractionResult
 from core.section_cutter import SectionLine
+from tests.support import instability_dxf as synthetic
 from ui import instability_state as state
 from ui.instability_traces import INSTABILITY_LEGEND_NAME
 from ui.state_keys import StateKey as K
 
-ROOT = Path(__file__).resolve().parents[1]
-F9_DXF = ROOT / "data-input" / "INES_F9_B2930_M33.dxf"
 TOL = {"bench_height": {"neg": 1.0, "pos": 1.0}, "face_angle": {"neg": 1.0, "pos": 1.0},
        "berm_width": {"min": 7.0}}
 SQUARE = ((0.0, 0.0, 3095.0), (10.0, 0.0, 3100.0), (10.0, 10.0, 3110.0), (0.0, 10.0, 3105.0))
@@ -151,9 +149,7 @@ def _file(polygons, sha="a", level=3095.0):
 
 
 def _real_f9():
-    if not F9_DXF.exists():
-        pytest.skip(f"Missing {F9_DXF}")
-    return import_instability_dxf(str(F9_DXF))
+    return import_instability_dxf(str(synthetic.synthetic_f9_path()))
 
 
 def _scene(files, rows=None, sections=None):
