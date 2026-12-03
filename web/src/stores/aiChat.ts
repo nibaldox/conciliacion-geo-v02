@@ -16,17 +16,28 @@ import {
   fetchProviders,
   readAgentEventStream,
   sendChat,
+  type AgentUiContext,
   type AIProvidersState,
   type ConversationHistoryResponse,
   type SanitizedHistoryMessage,
 } from '../api/aiChat';
-import type { AgentEvent } from '../api/agentChat';
+import type { AgentEvent, AgentToolResultDownload } from '../api/agentChat';
 import { getSessionId } from '../api/client';
 import {
   resolveChatModelSelection,
   shouldClearSessionModel,
   type SessionModelSource,
 } from '../utils/chatModelSelection';
+import { useSession } from './session';
+
+const UI_CONTEXT_SECTION_ID_PATTERN = /^\d{1,5}$/;
+
+function currentUiContext(): AgentUiContext | undefined {
+  const { selectedByUser, selectedSection } = useSession.getState();
+  if (!selectedByUser || selectedSection === null) return undefined;
+  if (!UI_CONTEXT_SECTION_ID_PATTERN.test(selectedSection)) return undefined;
+  return { selected_section_id: selectedSection };
+}
 
 export type ChatMessage =
   | { kind: 'user'; id: string; text: string }
@@ -40,6 +51,9 @@ export type ChatMessage =
       status: 'running' | 'ok' | 'error';
       summary: string | null;
       error: string | null;
+      download?: AgentToolResultDownload | null;
+      durationMs?: number | null;
+      args?: Record<string, unknown> | null;
     }
   | {
       kind: 'confirmation';
@@ -79,7 +93,19 @@ export const WRITE_TOOL_QUERY_KEYS: Record<string, ReadonlyArray<ReadonlyArray<s
   generate_sections_auto: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
   generate_sections_manual: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
   add_section_click: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
-  run_reconciliation: [['process-status'], ['results'], ['profile'], ['export-levels']],
+  generate_sections_curve: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
+  update_section: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
+  delete_section: [...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']],
+  run_reconciliation: [
+    ['settings'],
+    ['horizontal-deviation-mesh'],
+    ['process-status'],
+    ['results'],
+    ['profile'],
+    ['export-levels'],
+    ['blast-correlation'],
+    ['blast-damage-model'],
+  ],
 };
 
 const INFORMATIONAL_OBSERVATION_CODES: ReadonlySet<string> = new Set([
@@ -243,6 +269,19 @@ interface AIChatState {
   sessionModel: string;
   sessionModelSource: SessionModelSource;
   notice: ChatNotice | null;
+  /**
+   * True from the start of a turn until the first visible output (text with
+   * non-blank content, confirmation, error, or the tool_result of an approved
+   * confirmation). A turn that ends while it is still set ended silently
+   * (contrato C7).
+   */
+  turnAwaitingOutput: boolean;
+  /**
+   * True only in a resumed turn after an APPROVED confirmation: its
+   * tool_result is the action card the user authorised, so it counts as
+   * visible output (contrato C7). False in every other turn.
+   */
+  turnToolResultIsOutput: boolean;
   abortController: AbortController | null;
   writeResultObserver: ((toolName: string) => void) | null;
 
@@ -280,6 +319,8 @@ const initialState = {
   sessionModel: '',
   sessionModelSource: 'none' as SessionModelSource,
   notice: null as ChatNotice | null,
+  turnAwaitingOutput: false,
+  turnToolResultIsOutput: false,
   abortController: null as AbortController | null,
   writeResultObserver: null as ((toolName: string) => void) | null,
 };
@@ -432,6 +473,43 @@ async function readErrorDetail(response: Response): Promise<string | null> {
   }
 }
 
+/** A text chunk with no visible character (spaces, tabs, line breaks only). */
+function isBlankText(content: unknown): boolean {
+  return typeof content !== 'string' || content.trim() === '';
+}
+
+/**
+ * Whether one agent event makes the turn visible to the user (contrato C7).
+ * `tool_call`, `done` and a `tool_result` outside an approved confirmation
+ * do not count: the user saw no reply.
+ */
+function isTurnOutput(event: AgentEvent, toolResultIsOutput: boolean): boolean {
+  switch (event.type) {
+    case 'text':
+      return !isBlankText(event.content);
+    case 'tool_result':
+      return toolResultIsOutput;
+    case 'confirmation_required':
+    case 'error':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function emptyResponseNotice(): ChatNotice {
+  return { severity: 'warning', key: 'aiChat.notice.empty_response' };
+}
+
+/**
+ * finish_reason values that end a turn without a confirmation or an error.
+ * `length` is not in AgentFinishReason and the contract does not widen it,
+ * so the check takes a plain string.
+ */
+function endsWithoutReply(finishReason: string): boolean {
+  return finishReason === 'stop' || finishReason === 'length';
+}
+
 export const useAIChat = create<AIChatState>((set, get) => ({
   ...initialState,
 
@@ -580,6 +658,8 @@ export const useAIChat = create<AIChatState>((set, get) => ({
       set((current) => ({
         streaming: true,
         notice: null,
+        turnAwaitingOutput: true,
+        turnToolResultIsOutput: false,
         activeTextId: null,
         abortController: controller,
         acceptedDraft: { id: userId, text: message },
@@ -589,12 +669,14 @@ export const useAIChat = create<AIChatState>((set, get) => ({
         ],
       }));
       try {
+        const uiContext = currentUiContext();
         const response = await sendChat(
           {
             message,
             provider: plan.provider,
             model: plan.model,
             conversation_id: get().conversationId ?? undefined,
+            ...(uiContext ? { ui_context: uiContext } : {}),
           },
           { signal: controller.signal },
         );
@@ -614,6 +696,8 @@ export const useAIChat = create<AIChatState>((set, get) => ({
           set({
             streaming: false,
             abortController: null,
+            turnAwaitingOutput: false,
+            turnToolResultIsOutput: false,
             notice: {
               severity: 'error',
               key: 'aiChat.notice.request_failed',
@@ -633,6 +717,7 @@ export const useAIChat = create<AIChatState>((set, get) => ({
         if (generation !== sendGeneration || controller.signal.aborted) {
           return false;
         }
+        settleStreamedTurn(set, get);
       } catch (err) {
         if (!isAbortError(err) && generation === sendGeneration) {
           set({
@@ -642,7 +727,12 @@ export const useAIChat = create<AIChatState>((set, get) => ({
       } finally {
         set((current) =>
           current.abortController === controller
-            ? { abortController: null, streaming: false }
+            ? {
+                abortController: null,
+                streaming: false,
+                turnAwaitingOutput: false,
+                turnToolResultIsOutput: false,
+              }
             : {},
         );
       }
@@ -752,6 +842,13 @@ export const useAIChat = create<AIChatState>((set, get) => ({
   setWriteResultObserver: (observer) => set({ writeResultObserver: observer }),
 
   applyAgentEvent: (event: AgentEvent) => {
+    const turn = get();
+    if (
+      turn.turnAwaitingOutput &&
+      isTurnOutput(event, turn.turnToolResultIsOutput)
+    ) {
+      set({ turnAwaitingOutput: false });
+    }
     switch (event.type) {
       case 'text':
         set((state) => {
@@ -770,6 +867,8 @@ export const useAIChat = create<AIChatState>((set, get) => ({
               return { messages };
             }
           }
+          // Blank text opens no bubble; with an open bubble it is a line break.
+          if (isBlankText(event.content)) return {};
           const id = makeMessageId();
           return {
             activeTextId: id,
@@ -790,6 +889,7 @@ export const useAIChat = create<AIChatState>((set, get) => ({
               id: makeMessageId(),
               invocationId: event.invocation_id,
               name: event.name,
+              args: event.args !== null && typeof event.args === 'object' && !Array.isArray(event.args) && (Object.getPrototypeOf(event.args) === Object.prototype || Object.getPrototypeOf(event.args) === null) ? event.args : null,
               status: 'running',
               summary: null,
               error: null,
@@ -802,6 +902,8 @@ export const useAIChat = create<AIChatState>((set, get) => ({
         const index = state.messages.findIndex(
           (m) => m.kind === 'tool' && m.invocationId === event.invocation_id,
         );
+        const download = event.download ? { download: event.download } : {};
+        const durationMs = typeof event.duration_ms === 'number' && Number.isFinite(event.duration_ms) && event.duration_ms >= 0 ? event.duration_ms : null;
         const messages = [...state.messages];
         if (index >= 0) {
           const card = messages[index] as Extract<
@@ -813,6 +915,8 @@ export const useAIChat = create<AIChatState>((set, get) => ({
             status: event.ok ? 'ok' : 'error',
             summary: event.summary,
             error: event.error,
+            durationMs,
+            ...download,
           };
         } else {
           messages.push({
@@ -823,6 +927,8 @@ export const useAIChat = create<AIChatState>((set, get) => ({
             status: event.ok ? 'ok' : 'error',
             summary: event.summary,
             error: event.error,
+            durationMs,
+            ...download,
           });
         }
         set({ messages });
@@ -866,11 +972,18 @@ export const useAIChat = create<AIChatState>((set, get) => ({
         }));
         break;
       case 'done':
-        set(
-          event.finish_reason !== 'confirmation_required'
-            ? { pendingConfirmation: null, activeTextId: null }
-            : { activeTextId: null },
-        );
+        set((state) => {
+          const emptyTurn =
+            endsWithoutReply(event.finish_reason) && state.turnAwaitingOutput;
+          return {
+            ...(event.finish_reason !== 'confirmation_required'
+              ? { pendingConfirmation: null, activeTextId: null }
+              : { activeTextId: null }),
+            turnAwaitingOutput: false,
+            turnToolResultIsOutput: false,
+            ...(emptyTurn ? { notice: emptyResponseNotice() } : {}),
+          };
+        });
         break;
     }
   },
@@ -890,6 +1003,22 @@ type SetState = (
 ) => void;
 type GetState = () => AIChatState;
 
+/**
+ * Closes a turn whose stream ended by itself (clean read, no abort, same
+ * send generation). With no visible reply it shows the same warning a
+ * `done/stop` would, but never replaces an error notice already shown.
+ */
+function settleStreamedTurn(set: SetState, get: GetState): void {
+  const turn = get();
+  const silent =
+    turn.turnAwaitingOutput && turn.notice?.severity !== 'error';
+  set({
+    turnAwaitingOutput: false,
+    turnToolResultIsOutput: false,
+    ...(silent ? { notice: emptyResponseNotice() } : {}),
+  });
+}
+
 async function resumeConfirmation(
   invocationId: string,
   approved: boolean,
@@ -897,9 +1026,12 @@ async function resumeConfirmation(
   get: GetState,
 ): Promise<void> {
   const controller = new AbortController();
+  const generation = sendGeneration;
   set((state) => ({
     streaming: true,
     notice: null,
+    turnAwaitingOutput: true,
+    turnToolResultIsOutput: approved,
     abortController: controller,
     messages: state.messages.map((message) =>
       message.kind === 'confirmation' && message.invocationId === invocationId
@@ -917,6 +1049,8 @@ async function resumeConfirmation(
         streaming: false,
         abortController: null,
         pendingConfirmation: null,
+        turnAwaitingOutput: false,
+        turnToolResultIsOutput: false,
         notice: {
           severity: 'error',
           key: 'aiChat.notice.request_failed',
@@ -931,6 +1065,8 @@ async function resumeConfirmation(
       (event) => get().applyAgentEvent(event),
       { signal: controller.signal },
     );
+    if (generation !== sendGeneration || controller.signal.aborted) return;
+    settleStreamedTurn(set, get);
   } catch (err) {
     if (!isAbortError(err)) {
       set({
@@ -939,7 +1075,11 @@ async function resumeConfirmation(
     }
   } finally {
     if (get().abortController === controller) {
-      set({ abortController: null });
+      set({
+        abortController: null,
+        turnAwaitingOutput: false,
+        turnToolResultIsOutput: false,
+      });
     }
     set({
       streaming: false,

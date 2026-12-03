@@ -2,7 +2,7 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { VitePWA } from 'vite-plugin-pwa'
+import { VitePWA, type VitePWAOptions } from 'vite-plugin-pwa'
 import path from 'path'
 
 // Disable PWA / service worker when building for the Electron portable
@@ -15,11 +15,72 @@ import path from 'path'
 // leaving the `<div id="root">` empty. Disable for `VITE_PWA=false`.
 const pwaEnabled = process.env.VITE_PWA !== 'false'
 
+// Workbox options for the PWA build. Exported so viteConfig.test.ts can check
+// the precache / runtime-caching split without running a build.
+export const workboxOptions: NonNullable<VitePWAOptions['workbox']> = {
+  // The browser's normal HTTP cache (Cache-Control + ETag, both set by GitHub
+  // Pages) handles the precached files. Heavy chunks (Plotly) are intentionally
+  // excluded from precache because they'd balloon the install event; they're
+  // served on demand via the runtime caching rules below instead.
+  globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
+  // The engine .wasm (~136 kB, content-hashed) is loaded by the engine Worker
+  // on demand (local topography only); it is cached at runtime, not precached.
+  globIgnores: ['**/vendor-plotly*.*', '**/Cesium/**', '**/*.wasm'],
+  additionalManifestEntries: [],
+  cleanupOutdatedCaches: true,
+  navigateFallbackDenylist: [/assets\/.*-plotly/, /\/api\//],
+  runtimeCaching: [
+    {
+      // Demo data + small static assets: cache-first
+      urlPattern: /\/(demo|icons|og)\/.*\.(stl|dxf|png|json)$/,
+      handler: 'CacheFirst',
+      options: {
+        cacheName: 'static-demo-assets',
+        expiration: { maxEntries: 50, maxAgeSeconds: 60 * 60 * 24 * 7 },
+      },
+    },
+    {
+      // Plotly: cache-first
+      urlPattern: /\/assets\/.*-plotly.*\.js$/,
+      handler: 'CacheFirst',
+      options: {
+        cacheName: 'plotly-js',
+        expiration: { maxEntries: 5, maxAgeSeconds: 60 * 60 * 24 * 30 },
+      },
+    },
+    {
+      // Engine wasm (F1.8): hashed file, so cache-first is safe; a new build
+      // brings a new name and the expiration drops the old one.
+      urlPattern: /\/assets\/.*\.wasm(\?.*)?$/,
+      handler: 'CacheFirst',
+      options: {
+        cacheName: 'engine-wasm',
+        expiration: { maxEntries: 3, maxAgeSeconds: 60 * 60 * 24 * 30 },
+        cacheableResponse: { statuses: [200] },
+      },
+    },
+    {
+      // Google Fonts: cache-first (with long TTL)
+      urlPattern: /^https:\/\/fonts\.(googleapis|gstatic)\.com\/.*/,
+      handler: 'CacheFirst',
+      options: {
+        cacheName: 'google-fonts',
+        expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 },
+      },
+    },
+  ],
+}
+
 export default defineConfig({
   // base path: default works for GitHub Pages at /conciliacion-geo-v02/.
   // For a custom domain (e.g. conciliacion-geo.app), set VITE_BASE=/ in
   // the deploy environment.  See web/README-deploy.md.
   base: process.env.VITE_BASE ?? '/conciliacion-geo-v02/',
+
+  // Dependency cache per worktree. web/node_modules is a symlink shared
+  // between worktrees, so the default node_modules/.vite would be shared too
+  // and a second dev server would rewrite the cache the first one is serving.
+  cacheDir: path.resolve(__dirname, '.vite'),
 
   plugins: [
     react(),
@@ -36,48 +97,7 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.svg', 'robots.txt', 'manifest.webmanifest'],
       manifest: false,                 // we ship our own /manifest.webmanifest
-      workbox: {
-        // and the browser's normal HTTP cache (Cache-Control +
-        // ETag, both set by GitHub Pages) handles those. Heavy
-      // chunks (Plotly) are intentionally excluded from
-        // precache because they'd balloon the install event;
-        // they're served on demand via the runtime caching rules
-        // below instead.
-        globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        globIgnores: ['**/vendor-plotly*.*', '**/Cesium/**'],
-        additionalManifestEntries: [],
-        cleanupOutdatedCaches: true,
-        navigateFallbackDenylist: [/assets\/.*-plotly/, /\/api\//],
-        runtimeCaching: [
-          {
-            // Demo data + small static assets: cache-first
-            urlPattern: /\/(demo|icons|og)\/.*\.(stl|dxf|png|json)$/,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'static-demo-assets',
-              expiration: { maxEntries: 50, maxAgeSeconds: 60 * 60 * 24 * 7 },
-            },
-          },
-          {
-            // Plotly: cache-first
-            urlPattern: /\/assets\/.*-plotly.*\.js$/,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'plotly-js',
-              expiration: { maxEntries: 5, maxAgeSeconds: 60 * 60 * 24 * 30 },
-            },
-          },
-          {
-            // Google Fonts: cache-first (with long TTL)
-            urlPattern: /^https:\/\/fonts\.(googleapis|gstatic)\.com\/.*/,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'google-fonts',
-              expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 },
-            },
-          },
-        ],
-      },
+      workbox: workboxOptions,
       devOptions: {
         // Don't enable the SW in dev — it gets in the way of HMR.
         enabled: false,
@@ -85,6 +105,19 @@ export default defineConfig({
     })]
       : []),
   ],
+  // The engine runs in a module Worker (src/engine/worker.ts, created with
+  // `new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })`).
+  // The wasm glue resolves `new URL('topo_wasm_bg.wasm', import.meta.url)`, which
+  // Vite emits as a content-hashed asset in assets/. No COOP/COEP headers are
+  // set: the engine is single-threaded (no SharedArrayBuffer).
+  worker: {
+    format: 'es',
+    rollupOptions: {
+      output: {
+        assetFileNames: 'assets/[name]-[hash][extname]',
+      },
+    },
+  },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
@@ -116,6 +149,7 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
+        assetFileNames: 'assets/[name]-[hash][extname]',
         manualChunks: {
           'vendor-react': ['react', 'react-dom'],
           'vendor-chartjs': ['chart.js', 'react-chartjs-2'],

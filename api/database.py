@@ -10,10 +10,14 @@ import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Callable, Optional, List, Dict, Any, Tuple
 
+import numpy as np
 import trimesh
 from core import load_mesh
+
+from api.topo_local_contract import PlanGrid, TopoLocalError, TopoLocalRegister, TpfItem
+from api.topo_local_keys import configured_section_wires, expected_plan_grid
 
 _DATA_DIR = Path(
     os.environ.get(
@@ -24,10 +28,20 @@ _DATA_DIR = Path(
 DB_PATH = _DATA_DIR / "conciliacion.db"
 
 
+#: Seconds a connection waits for another writer before ``database is locked`` (sqlite3's
+#: own default is 5). The server is one process with a thread pool, and several write
+#: transactions are legitimately long (a mesh streamed into a blob, the one-shot results
+#: commit, VACUUM): 5 s turned a plain wait into a 500 on the progress/status writes of a
+#: running analysis, whose failure used to leave the session at ``running``. 30 s covers
+#: those without hiding a real deadlock for long; the write transactions that depend on
+#: the request payload (``save_topo_profiles``) were shortened instead of raising it more.
+SQLITE_BUSY_TIMEOUT_S = 30.0
+
+
 def get_connection() -> sqlite3.Connection:
     """Get a connection to the SQLite database."""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(DB_PATH), timeout=SQLITE_BUSY_TIMEOUT_S)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -190,7 +204,8 @@ def init_db():
             process_status TEXT DEFAULT 'idle',
             current_section INTEGER DEFAULT 0,
             total_sections INTEGER DEFAULT 0,
-            completed_sections INTEGER DEFAULT 0
+            completed_sections INTEGER DEFAULT 0,
+            process_run_id TEXT
         );
 
         CREATE TABLE IF NOT EXISTS meshes (
@@ -258,7 +273,9 @@ def init_db():
     if "import_report" not in mesh_columns:
         conn.execute("ALTER TABLE meshes ADD COLUMN import_report TEXT")
     _ensure_settings_version_column(conn)
+    _ensure_process_run_column(conn)
     _ensure_horizontal_deviation_results_table(conn)
+    _ensure_topo_local_tables(conn)
     conn.commit()
     conn.close()
 
@@ -281,6 +298,52 @@ def _ensure_horizontal_deviation_results_table(conn: sqlite3.Connection) -> None
     )
 
 
+def _ensure_topo_local_tables(conn: sqlite3.Connection) -> None:
+    """Create the local-topography tables (contract C5) on new and old databases.
+
+    No mesh blob is stored: the topography file never leaves the browser.
+    """
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS topo_local (
+            session_id    TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            sha256        TEXT NOT NULL,
+            filename      TEXT NOT NULL,
+            size_bytes    INTEGER NOT NULL,
+            n_vertices    INTEGER NOT NULL,
+            n_faces       INTEGER NOT NULL,
+            bounds        TEXT NOT NULL,
+            engine        TEXT NOT NULL,
+            registered_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS topo_profiles (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            topo_sha256    TEXT NOT NULL,
+            section_key    TEXT NOT NULL,
+            kind           TEXT NOT NULL CHECK(kind IN ('section','station')),
+            section_name   TEXT,
+            status         TEXT NOT NULL CHECK(status IN ('ok','failed')),
+            warnings       TEXT NOT NULL DEFAULT '[]',
+            n_nodes        INTEGER NOT NULL,
+            nodes          BLOB,
+            cutter_version TEXT NOT NULL,
+            created_at     TEXT DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(session_id, topo_sha256, section_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS topo_plan_grid (
+            session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            topo_sha256 TEXT NOT NULL,
+            grid_key    TEXT NOT NULL,
+            x0 REAL NOT NULL, y0 REAL NOT NULL, cell_m REAL NOT NULL,
+            nx INTEGER NOT NULL, ny INTEGER NOT NULL,
+            z BLOB NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+
+
 def _ensure_settings_version_column(conn: sqlite3.Connection) -> None:
     """Add ``sessions.settings_version`` to pre-existing databases.
 
@@ -293,6 +356,18 @@ def _ensure_settings_version_column(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE sessions ADD COLUMN settings_version INTEGER NOT NULL DEFAULT 0"
         )
+
+
+def _ensure_process_run_column(conn: sqlite3.Connection) -> None:
+    """Add ``sessions.process_run_id`` (token of the run that owns the lock) to old databases."""
+    session_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "process_run_id" not in session_columns:
+        try:
+            conn.execute("ALTER TABLE sessions ADD COLUMN process_run_id TEXT")
+        except sqlite3.OperationalError as exc:
+            # Another process (a second worker starting at the same time) added it first (R29 F68D-04).
+            if "duplicate column name" not in str(exc).lower():
+                raise
 
 
 def create_session() -> str:
@@ -372,7 +447,8 @@ def cleanup_old_sessions(max_age_days: int | None = None) -> int:
                    AND (sections IS NULL OR sections IN ('', '[]'))
                    AND (settings IS NULL OR settings IN ('', '{}'))
                    AND NOT EXISTS (SELECT 1 FROM meshes WHERE session_id = sessions.id)
-                   AND NOT EXISTS (SELECT 1 FROM results WHERE session_id = sessions.id))
+                   AND NOT EXISTS (SELECT 1 FROM results WHERE session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM topo_local WHERE session_id = sessions.id))
         """
         conn.execute(
             f"DELETE FROM ai_conversations WHERE session_id IN (SELECT id FROM sessions WHERE {predicate})",
@@ -393,8 +469,15 @@ def list_recent_sessions(limit: int) -> list[dict[str, Any]]:
                    COALESCE(s.updated_at, s.created_at) AS last_used_at,
                    (SELECT filename FROM meshes m WHERE m.session_id = s.id AND m.type = 'design'
                     ORDER BY m.uploaded_at DESC, m.rowid DESC LIMIT 1) AS design_filename,
-                   (SELECT filename FROM meshes m WHERE m.session_id = s.id AND m.type = 'topo'
-                    ORDER BY m.uploaded_at DESC, m.rowid DESC LIMIT 1) AS topo_filename,
+                   COALESCE(
+                       (SELECT filename FROM meshes m WHERE m.session_id = s.id AND m.type = 'topo'
+                        ORDER BY m.uploaded_at DESC, m.rowid DESC LIMIT 1),
+                       (SELECT tl.filename FROM topo_local tl WHERE tl.session_id = s.id)
+                   ) AS topo_filename,
+                   CASE WHEN EXISTS (SELECT 1 FROM meshes m WHERE m.session_id = s.id AND m.type = 'topo')
+                        THEN NULL
+                        ELSE (SELECT tl.sha256 FROM topo_local tl WHERE tl.session_id = s.id)
+                   END AS topo_sha256,
                    CASE WHEN json_valid(s.sections) THEN
                        CASE WHEN json_type(s.sections) = 'array' THEN json_array_length(s.sections) ELSE 0 END
                    ELSE 0 END AS n_sections,
@@ -402,6 +485,7 @@ def list_recent_sessions(limit: int) -> list[dict[str, Any]]:
                    s.process_status
             FROM sessions s
             WHERE EXISTS (SELECT 1 FROM meshes m WHERE m.session_id = s.id)
+               OR EXISTS (SELECT 1 FROM topo_local tl WHERE tl.session_id = s.id)
             ORDER BY COALESCE(s.updated_at, s.created_at) DESC, s.id
             LIMIT ?
         """, (limit,)).fetchall()
@@ -541,21 +625,44 @@ def save_mesh(
     import_options: Optional[Dict[str, Any]] = None,
     import_report: Optional[Dict[str, Any]] = None,
     data_path: Optional[str] = None,
+    replace_local_topo: bool = False,
+    invalidate_on_replace: bool = True,
 ) -> str:
     """Save a mesh file to the database. Returns mesh ID.
 
     Exactly one of ``data`` (bytes) or ``data_path`` (file streamed
     into SQLite via blobopen) must be provided.
+
+    With ``replace_local_topo`` and ``mesh_type == "topo"`` the session's local
+    topography record is deleted in the same transaction, together with
+    everything derived from it (profiles, plan grid, heatmaps, results and
+    extraction cache; C5 row "manual upload"): a session holds the server
+    topography mesh OR the local record, never both. If the insert fails nothing
+    is deleted. Without a record the session's analysis is left untouched.
+
+    Replacing an existing mesh of the same type (``invalidate_on_replace``) also
+    clears ``results``, ``extraction_cache`` and the persisted heatmaps in that
+    transaction (bug B3): they derive from the surface that was just replaced.
+    The FIRST mesh of a type leaves the analysis untouched.
     """
     if (data is None) == (data_path is None):
         raise ValueError("save_mesh requires exactly one of data or data_path")
     mesh_id = str(uuid.uuid4())
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        # R27 F68A-01 / R28 F68AC-03: the running pipeline reads both surfaces (design and topography).
+        _ensure_not_busy_in(conn, session_id)
         # Remove any existing mesh of same type for this session
-        conn.execute(
+        replaced = conn.execute(
             "DELETE FROM meshes WHERE session_id = ? AND type = ?", (session_id, mesh_type)
         )
+        if replaced.rowcount > 0 and invalidate_on_replace:
+            _invalidate_mesh_derived_in(conn, session_id)
+        if replace_local_topo and mesh_type == "topo":
+            cursor = conn.execute("DELETE FROM topo_local WHERE session_id = ?", (session_id,))
+            if cursor.rowcount > 0:
+                _clear_topo_derived_in(conn, session_id)
         if data_path is not None:
             blob_size = os.path.getsize(data_path)
             cur = conn.execute(
@@ -599,6 +706,9 @@ def save_mesh(
             "UPDATE sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", (session_id,)
         )
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
     return mesh_id
@@ -687,14 +797,39 @@ def get_trimesh_by_id(mesh_id: str) -> trimesh.Trimesh:
             os.unlink(tmp)
 
 
+def _invalidate_mesh_derived_in(conn: sqlite3.Connection, session_id: str) -> None:
+    """Drop results, extraction cache and heatmaps of a session (caller's transaction).
+
+    Local topography profiles and plan grid are kept: they derive from the local
+    surface and the sections, not from the server meshes.
+    """
+    conn.execute("DELETE FROM horizontal_deviation_results WHERE session_id = ?", (session_id,))
+    _invalidate_analysis_in(conn, session_id)
+
+
 def delete_mesh(mesh_id: str) -> bool:
-    """Delete a mesh by ID. Returns True if deleted."""
+    """Delete a mesh by ID. Returns True if deleted.
+
+    The analysis derived from the session's surfaces (results, extraction cache,
+    heatmaps) is invalidated in the same transaction (bug B3).
+    """
     conn = get_connection()
-    cursor = conn.execute("DELETE FROM meshes WHERE id = ?", (mesh_id,))
-    conn.commit()
-    deleted = cursor.rowcount > 0
-    conn.close()
-    return deleted
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT session_id, type FROM meshes WHERE id = ?", (mesh_id,)).fetchone()
+        if row is not None and row["session_id"] is not None:
+            _ensure_not_busy_in(conn, row["session_id"])  # R27 F68A-01 / R28 F68AC-03: design and topo
+        cursor = conn.execute("DELETE FROM meshes WHERE id = ?", (mesh_id,))
+        deleted = cursor.rowcount > 0
+        if deleted and row is not None and row["session_id"] is not None:
+            _invalidate_mesh_derived_in(conn, row["session_id"])
+        conn.commit()
+        return deleted
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def get_all_meshes(session_id: str) -> List[Dict[str, Any]]:
@@ -718,6 +853,34 @@ def get_all_meshes(session_id: str) -> List[Dict[str, Any]]:
         }
         for r in rows
     ]
+
+
+def get_all_meshes_with_local(session_id: str) -> List[Dict[str, Any]]:
+    """``get_all_meshes`` plus a synthetic topo row for a local registration.
+
+    The row (``id = 'local:<sha256>'``, ``source = 'local'``) is added only when
+    the session has no server-side topography; it never carries a blob.
+    """
+    meshes = get_all_meshes(session_id)
+    if any(m["type"] == "topo" for m in meshes):
+        return meshes
+    local = get_topo_local(session_id)
+    if local is None:
+        return meshes
+    meshes.append(
+        {
+            "id": f"local:{local['sha256']}",
+            "type": "topo",
+            "filename": local["filename"],
+            "n_vertices": local["n_vertices"],
+            "n_faces": local["n_faces"],
+            "bounds": local["bounds"],
+            "uploaded_at": local["registered_at"],
+            "import_report": None,
+            "source": "local",
+        }
+    )
+    return meshes
 
 
 # --- Section operations ---
@@ -800,7 +963,14 @@ def _copy_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     child dicts), so those are copied. The multi-megabyte blast-row lists are
     shared read-only: no audited caller mutates a hole record in place.
     """
+    if not isinstance(settings, dict):  # a corrupt root (null, text, number, list) is "no settings"
+        return {}
     copied = dict(settings)
+    for name in ("tolerances", "blast"):
+        # A null / non-mapping branch is corrupt (O12D-03): nobody reads it, the defaults stand.
+        # (``process`` stays as stored: the detection options answer it with a 422.)
+        if name in copied and not isinstance(copied[name], dict):
+            del copied[name]
     for name in ("process", "tolerances", "blast"):
         branch = copied.get(name)
         if isinstance(branch, dict):
@@ -809,6 +979,45 @@ def _copy_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
                 for key, value in branch.items()
             }
     return copied
+
+
+def _parse_settings_blob(raw: Any) -> Dict[str, Any]:
+    """``sessions.settings`` as a dict; a root that is not a JSON object, or text that is not JSON, is ``{}``.
+
+    O12C-03 (non-object root) and O12D-03 (malformed text): every reader gets ``{}``, none a 500.
+    """
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):  # JSONDecodeError and bad bytes (UnicodeDecodeError) are ValueErrors
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _stable_json_value(value: Any) -> Any:
+    """``value`` with every number as a float: ``1`` / ``1.0`` / ``0.10`` / ``0.1`` are one value."""
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict):
+        return {str(k): _stable_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_stable_json_value(v) for v in value]
+    return repr(value)
+
+
+def process_block_snapshot(block: Any) -> str:
+    """Stable text of a raw ``process`` block, to detect ANY change of it (O12D-02).
+
+    Key order and number spelling do not matter; a missing block and ``null`` are the same
+    (both mean "defaults"); a corrupt block (text, number, list) keeps its value, so it differs
+    from ``{}``.
+    """
+    return json.dumps(
+        _stable_json_value({} if block is None else block), sort_keys=True, separators=(",", ":"), allow_nan=True
+    )
 
 
 def save_settings(session_id: str, settings: Dict):
@@ -863,7 +1072,7 @@ def get_settings(session_id: str) -> Dict:
         if not row or not row["settings"]:
             parsed: Dict[str, Any] = {}
         else:
-            parsed = json.loads(row["settings"])
+            parsed = _parse_settings_blob(row["settings"])
         _SETTINGS_CACHE[key] = (version, parsed)
         _SETTINGS_CACHE.move_to_end(key)
         while len(_SETTINGS_CACHE) > _SETTINGS_CACHE_MAX:
@@ -873,18 +1082,209 @@ def get_settings(session_id: str) -> Dict:
 
 # --- Process status operations ---
 
+BUSY_STATUSES = ("running", "processing")
+
+
+#: ``detail`` of the 409 the routers answer on :class:`ProcessRunningError` (the web translates the code).
+PROCESS_RUNNING_DETAIL: Dict[str, str] = {
+    "code": "process_running",
+    "message": "Analysis is running; wait for it to finish before changing the topography or the design mesh",
+}
+
+
+class ProcessRunningError(Exception):
+    """A topography / design-mesh change was refused because the pipeline owns the session (R27 F68A-01, R28 F68AC-03)."""
+
+
+class TopoChangedDuringProcessError(Exception):
+    """The topography a pipeline started with is no longer the session's current one."""
+
+
+class StaleProcessRunError(Exception):
+    """A newer run owns the session: the finished run must not save over it (R28 F68AC-03)."""
+
+
+def _ensure_not_busy_in(conn: sqlite3.Connection, session_id: str) -> None:
+    """Raise :class:`ProcessRunningError` while the session is running/processing.
+
+    Always called inside the ``BEGIN IMMEDIATE`` transaction that performs the change,
+    so a pipeline claimed (``try_begin_process``) before the lock is seen here and one
+    claimed after waits for the lock.
+    """
+    row = conn.execute("SELECT process_status FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if row is not None and row["process_status"] in BUSY_STATUSES:
+        raise ProcessRunningError(session_id)
+
+
+def _topo_identity_in(conn: sqlite3.Connection, session_id: str) -> Dict[str, Optional[str]]:
+    local = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
+    mesh = conn.execute(
+        "SELECT id FROM meshes WHERE session_id = ? AND type = 'topo' ORDER BY rowid LIMIT 1", (session_id,)
+    ).fetchone()
+    return {"local_sha256": None if local is None else local["sha256"], "mesh_id": None if mesh is None else mesh["id"]}
+
+
+def get_topo_identity(session_id: str) -> Dict[str, Optional[str]]:
+    """Identity of the session's topography: fingerprint of the local record and id of the server mesh."""
+    conn = get_connection()
+    try:
+        return _topo_identity_in(conn, session_id)
+    finally:
+        conn.close()
+
+
+def commit_pipeline_results(
+    session_id: str,
+    expected_topo: Dict[str, Optional[str]],
+    extractions: List[Tuple[str, str, Dict]],
+    results: List[Dict],
+    total_sections: int,
+    run_id: Optional[str] = None,
+    process_overrides: Optional[Dict[str, Any]] = None,
+    expected_detection: Optional[Dict[str, Any]] = None,
+    expected_process: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Save a finished pipeline run if its topography is still the current one (R27 F68A-01).
+
+    One ``BEGIN IMMEDIATE`` transaction: the identity taken when the run started
+    (``get_topo_identity``) is compared with the current one; on a mismatch nothing is
+    written and :class:`TopoChangedDuringProcessError` is raised (the caller resets the
+    status). Otherwise extraction cache, results and the ``complete`` status land together.
+
+    With ``run_id`` the run must also still be the session's current one (token of
+    :func:`begin_process_run`) AND the session must still be busy: a run superseded by a
+    newer one, or whose lock was released (sections changed, restart) with nobody taking
+    over, raises :class:`StaleProcessRunError` and writes nothing (R28 F68AC-03, R29 F68D-02).
+    ``complete`` clears the token, so the same run cannot commit twice.
+
+    ``expected_detection`` (the normalised detection options of the SAVED ``process`` block the
+    run started from) is compared, inside the transaction, with the options the stored block
+    gives now: if someone changed the process
+    settings while the run was working the results no longer match them, so the run raises
+    :class:`StaleProcessRunError` and writes nothing. Tolerance / blast edits do not count.
+    ``expected_process`` (:func:`process_block_snapshot` of the RAW stored ``process`` block when the
+    run started) is stricter and does not need the block to be valid: any change of the stored block
+    since then, whatever the keys, raises :class:`StaleProcessRunError` (O12D-02). It also covers a run
+    that started over an invalid block that the agent's overrides made valid.
+    ``process_overrides`` (the AI agent's) are merged into ``settings.process`` in the SAME
+    transaction as the results, with one ``settings_version`` bump (the one of ``PUT /settings``);
+    a run that fails or is discarded leaves the settings untouched. Returns the overrides saved
+    (``{}`` when there were none).
+    """
+    from fastapi import HTTPException
+
+    from api.detection_options import detection_options_from_settings, saved_process_settings
+
+    overrides = dict(process_overrides or {})
+    conn = get_connection()
+    try:
+        if overrides:
+            # Old databases: add the version column BEFORE the write transaction (DDL commits).
+            _read_settings_version(conn, session_id)
+        conn.execute("BEGIN IMMEDIATE")
+        if run_id is not None:
+            current = conn.execute(
+                "SELECT process_run_id, process_status FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if (
+                current is None
+                or current["process_run_id"] != run_id
+                or current["process_status"] not in BUSY_STATUSES
+            ):
+                raise StaleProcessRunError(session_id)
+        if _topo_identity_in(conn, session_id) != expected_topo:
+            raise TopoChangedDuringProcessError(session_id)
+        new_settings: Optional[Dict[str, Any]] = None
+        if overrides or expected_detection is not None or expected_process is not None:
+            row = conn.execute("SELECT settings FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            stored = _parse_settings_blob(row["settings"] if row else None)
+            if expected_process is not None and process_block_snapshot(stored.get("process")) != expected_process:
+                raise StaleProcessRunError(session_id)
+            new_settings = dict(stored)
+            try:
+                block = saved_process_settings(stored)
+            except HTTPException:  # a corrupt block: nothing of the run's options can be compared with it
+                block = {}
+                if expected_detection is not None:
+                    raise StaleProcessRunError(session_id) from None
+            merged_block = {**block, **overrides}
+            if expected_detection is not None:
+                # The stored block as it is NOW (not with the overrides on top: they would hide a
+                # concurrent edit of the very keys they replace) against what the run started from.
+                try:
+                    now_detection = detection_options_from_settings(block)
+                except HTTPException:
+                    raise StaleProcessRunError(session_id) from None
+                if now_detection != expected_detection:
+                    raise StaleProcessRunError(session_id)
+            new_settings["process"] = merged_block
+        for section_name, ext_type, data in extractions:
+            conn.execute(
+                "INSERT OR REPLACE INTO extraction_cache (session_id, section_name, type, data) VALUES (?, ?, ?, ?)",
+                (session_id, section_name, ext_type, json.dumps(data)),
+            )
+        conn.execute("DELETE FROM results WHERE session_id = ?", (session_id,))
+        for row in results:
+            conn.execute(
+                "INSERT INTO results (session_id, section_name, data) VALUES (?, ?, ?)",
+                (session_id, row.get("section", ""), json.dumps(row)),
+            )
+        if overrides and new_settings is not None:
+            conn.execute(
+                "UPDATE sessions SET settings = ?, settings_version = COALESCE(settings_version, 0) + 1 "
+                "WHERE id = ?",
+                (json.dumps(new_settings), session_id),
+            )
+        conn.execute(
+            "UPDATE sessions SET process_status = 'complete', current_section = ?, total_sections = ?, "
+            "completed_sections = ?, process_run_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (total_sections, total_sections, total_sections, session_id),
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    if overrides:
+        _drop_settings_cache_entry(session_id)
+    return overrides
+
+
 
 def update_process_status(
-    session_id: str, status: str, current: int = 0, total: int = 0, completed: int = 0
+    session_id: str,
+    status: str,
+    current: int = 0,
+    total: int = 0,
+    completed: int = 0,
+    run_id: Optional[str] = None,
 ):
-    """Update processing status."""
-    conn = get_connection()
-    conn.execute(
-        "UPDATE sessions SET process_status = ?, current_section = ?, total_sections = ?, completed_sections = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-        (status, current, total, completed, session_id),
+    """Update processing status.
+
+    With ``run_id`` (token returned by :func:`begin_process_run`) the write only lands while
+    that run is still the session's current one (R28 F68AC-03): a stale run can neither
+    report progress over a newer run nor send the session back to ``idle`` under it.
+    Progress (a busy ``status``) additionally needs the session to still be busy, so a
+    run whose lock was released elsewhere (e.g. the sections changed) does not re-open it.
+    ``run_id=None`` is the unconditional write.
+    """
+    sql = (
+        "UPDATE sessions SET process_status = ?, current_section = ?, total_sections = ?, "
+        "completed_sections = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
     )
-    conn.commit()
-    conn.close()
+    params: List[Any] = [status, current, total, completed, session_id]
+    if run_id is not None:
+        sql += " AND process_run_id = ?"
+        params.append(run_id)
+        if status in BUSY_STATUSES:
+            sql += " AND process_status IN ('running', 'processing')"
+    conn = get_connection()
+    try:
+        conn.execute(sql, params)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def get_process_status(session_id: str) -> Dict:
@@ -910,25 +1310,56 @@ def get_process_status(session_id: str) -> Dict:
     }
 
 
-def try_begin_process(session_id: str) -> bool:
-    """Atomically claim the session for a new pipeline run.
+def begin_process_run(session_id: str) -> Optional[str]:
+    """Atomically claim the session for a new pipeline run and return its token.
 
     Performs the conditional transition to ``'running'`` in a single
     UPDATE: the row only matches when the session is not currently busy
     (``process_status`` NULL on legacy rows, or any non-busy value), so
     exactly one of two concurrent callers wins and a check-then-run race
-    cannot launch the pipeline twice.
+    cannot launch the pipeline twice. The winner gets a fresh run id, stored on the
+    session: pass it to :func:`update_process_status` so only the current run writes
+    progress or returns the session to ``idle`` (R28 F68AC-03). ``None``: already busy.
+    """
+    run_id = uuid.uuid4().hex
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE sessions SET process_status = 'running', process_run_id = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND (process_status IS NULL OR process_status NOT IN ('running', 'processing'))",
+            (run_id, session_id),
+        )
+        claimed = cursor.rowcount > 0
+        conn.commit()
+    finally:
+        conn.close()
+    return run_id if claimed else None
+
+
+def try_begin_process(session_id: str) -> bool:
+    """:func:`begin_process_run` for callers that do not need the run token."""
+    return begin_process_run(session_id) is not None
+
+
+def reset_stale_process_runs() -> int:
+    """Return every ``running``/``processing`` session to ``idle``; how many were reset.
+
+    Called once at startup (R28 F68AC-02): a pipeline lives in a thread of this process, so
+    when the server starts none can be alive and any busy status is an orphan of a previous
+    process (crash, kill, restart) that would otherwise answer 409 ``process_running`` for
+    ever. Results, caches and the registration are untouched; only the lock is released.
     """
     conn = get_connection()
-    cursor = conn.execute(
-        "UPDATE sessions SET process_status = 'running', updated_at = CURRENT_TIMESTAMP "
-        "WHERE id = ? AND (process_status IS NULL OR process_status NOT IN ('running', 'processing'))",
-        (session_id,),
-    )
-    claimed = cursor.rowcount > 0
-    conn.commit()
-    conn.close()
-    return claimed
+    try:
+        cursor = conn.execute(
+            "UPDATE sessions SET process_status = 'idle', current_section = 0, total_sections = 0, "
+            "completed_sections = 0, process_run_id = NULL, updated_at = CURRENT_TIMESTAMP "
+            "WHERE process_status IN ('running', 'processing')"
+        )
+        conn.commit()
+        return cursor.rowcount
+    finally:
+        conn.close()
 
 
 # --- Results operations ---
@@ -1009,20 +1440,612 @@ def invalidate_analysis(session_id: str) -> None:
     list changes. Both tables are cleared and the pipeline status returns to
     ``idle`` in a single transaction. Tables guarded by a source/version
     fingerprint (blast uploads, simulations, settings) are left untouched.
+
+    For a session with local topography (``topo_local``) the same transaction
+    also prunes ``topo_profiles`` to the keys of the current sections
+    (promoting them to ``section``) and drops ``topo_plan_grid`` unless its
+    ``grid_key`` is still the expected one (C5 invalidation matrix, row
+    "sections change"). Heatmaps and the registration are kept.
     """
     conn = get_connection()
     try:
-        conn.execute("DELETE FROM results WHERE session_id = ?", (session_id,))
-        conn.execute("DELETE FROM extraction_cache WHERE session_id = ?", (session_id,))
-        conn.execute(
-            "UPDATE sessions SET process_status = 'idle', current_section = 0, "
-            "total_sections = 0, completed_sections = 0, "
-            "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-            (session_id,),
-        )
+        _invalidate_analysis_in(conn, session_id)
+        _prune_topo_in(conn, session_id)
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
+
+
+def _invalidate_analysis_in(conn: sqlite3.Connection, session_id: str) -> None:
+    """Body of :func:`invalidate_analysis` on a caller-owned transaction."""
+    conn.execute("DELETE FROM results WHERE session_id = ?", (session_id,))
+    conn.execute("DELETE FROM extraction_cache WHERE session_id = ?", (session_id,))
+    conn.execute(
+        "UPDATE sessions SET process_status = 'idle', current_section = 0, "
+        "total_sections = 0, completed_sections = 0, process_run_id = NULL, "
+        "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (session_id,),
+    )
+
+
+# --- Local topography (contract C5) ---
+
+_TOPO_KINDS = ("section", "station")
+_SQL_KEY_CHUNK = 500  # stay far below SQLITE_MAX_VARIABLE_NUMBER
+
+_PROFILE_UPSERT = """
+    INSERT INTO topo_profiles
+        (session_id, topo_sha256, section_key, kind, section_name, status,
+         warnings, n_nodes, nodes, cutter_version)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(session_id, topo_sha256, section_key) DO UPDATE SET
+        kind = CASE WHEN topo_profiles.kind = 'section' OR excluded.kind = 'section'
+                    THEN 'section' ELSE 'station' END,
+        section_name = CASE WHEN excluded.kind = 'section'
+                            THEN COALESCE(excluded.section_name, topo_profiles.section_name)
+                            ELSE COALESCE(topo_profiles.section_name, excluded.section_name) END,
+        status = excluded.status,
+        warnings = excluded.warnings,
+        n_nodes = excluded.n_nodes,
+        nodes = excluded.nodes,
+        cutter_version = excluded.cutter_version
+"""
+
+
+def _clear_topo_derived_in(conn: sqlite3.Connection, session_id: str) -> None:
+    """Drop profiles, plan grid, heatmaps and analysis of a session (caller's transaction)."""
+    conn.execute("DELETE FROM topo_profiles WHERE session_id = ?", (session_id,))
+    conn.execute("DELETE FROM topo_plan_grid WHERE session_id = ?", (session_id,))
+    conn.execute("DELETE FROM horizontal_deviation_results WHERE session_id = ?", (session_id,))
+    _invalidate_analysis_in(conn, session_id)
+
+
+def register_topo_local(
+    session_id: str,
+    record: TopoLocalRegister | Dict[str, Any],
+    replace_server_mesh: bool = False,
+) -> Dict[str, bool]:
+    """Register (or replace) the local topography fingerprint of a session.
+
+    Same ``sha256`` as the stored one: nothing changes (``changed=False``).
+    Otherwise, in one transaction, profiles, plan grid, heatmaps, results and
+    extraction cache of the session are dropped and the record is replaced.
+
+    A session has the server topography mesh OR the local record, never both
+    (C5). The check runs inside the same ``BEGIN IMMEDIATE`` transaction as the
+    write: with a server mesh and ``replace_server_mesh=False`` it raises
+    ``TopoLocalError("topo_server_mesh_exists")`` and nothing changes; with
+    ``replace_server_mesh=True`` the ``meshes(type='topo')`` rows are deleted,
+    every derived artifact is cleared and the record is inserted atomically
+    (``changed`` and ``invalidated`` are then always ``True``).
+
+    The session must exist (use :func:`get_or_create_session` first);
+    ``ValueError`` is raised for an invalid record.
+    """
+    reg = record if isinstance(record, TopoLocalRegister) else TopoLocalRegister.model_validate(record)
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        server_mesh = conn.execute(
+            "SELECT id FROM meshes WHERE session_id = ? AND type = 'topo' ORDER BY rowid LIMIT 1", (session_id,)
+        ).fetchone()
+        if server_mesh is not None and not replace_server_mesh:
+            raise TopoLocalError("topo_server_mesh_exists", mesh_id=server_mesh["id"])
+        row = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
+        if server_mesh is None and row is not None and row["sha256"] == reg.sha256:
+            conn.commit()
+            return {"registered": True, "changed": False, "invalidated": False}
+        _ensure_not_busy_in(conn, session_id)  # R27 F68A-01: a real change under a running pipeline
+        if server_mesh is not None:
+            conn.execute("DELETE FROM meshes WHERE session_id = ? AND type = 'topo'", (session_id,))
+        _clear_topo_derived_in(conn, session_id)
+        conn.execute(
+            "INSERT INTO topo_local (session_id, sha256, filename, size_bytes, n_vertices, n_faces, bounds, engine) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET sha256 = excluded.sha256, filename = excluded.filename, "
+            "size_bytes = excluded.size_bytes, n_vertices = excluded.n_vertices, n_faces = excluded.n_faces, "
+            "bounds = excluded.bounds, engine = excluded.engine, registered_at = CURRENT_TIMESTAMP",
+            (
+                session_id,
+                reg.sha256,
+                reg.filename,
+                reg.size_bytes,
+                reg.n_vertices,
+                reg.n_faces,
+                json.dumps(reg.bounds.model_dump()),
+                json.dumps(reg.engine.model_dump()),
+            ),
+        )
+        conn.commit()
+        return {"registered": True, "changed": True, "invalidated": True}
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_topo_local(session_id: str) -> Optional[Dict[str, Any]]:
+    """Return the local topography record of a session, or ``None``."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT sha256, filename, size_bytes, n_vertices, n_faces, bounds, engine, registered_at "
+            "FROM topo_local WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return {
+        "sha256": row["sha256"],
+        "filename": row["filename"],
+        "size_bytes": row["size_bytes"],
+        "n_vertices": row["n_vertices"],
+        "n_faces": row["n_faces"],
+        "bounds": json.loads(row["bounds"]),
+        "engine": json.loads(row["engine"]),
+        "registered_at": row["registered_at"],
+    }
+
+
+def delete_topo_local(session_id: str) -> bool:
+    """Delete the registration and everything derived from it.
+
+    The registration is deleted first; profiles, plan grid, heatmaps, results
+    and extraction cache are cleared (same transaction) only if it existed, so
+    a legacy session with server-side topography keeps its results
+    (``DELETE /topo/local`` row of the C5 invalidation matrix).
+    Returns whether a registration existed; the session itself is kept.
+    """
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone() is not None:
+            _ensure_not_busy_in(conn, session_id)  # R27 F68A-01
+        cursor = conn.execute("DELETE FROM topo_local WHERE session_id = ?", (session_id,))
+        existed = cursor.rowcount > 0
+        if existed:
+            _clear_topo_derived_in(conn, session_id)
+        conn.commit()
+        return existed
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _profile_rows_change_existing(conn: sqlite3.Connection, rows: List[tuple]) -> bool:
+    """Whether an upsert batch alters the stored nodes/state of any row that already exists.
+
+    Compares what reaches a heatmap (``status``, ``warnings``, ``n_nodes``, ``nodes``,
+    ``cutter_version``); ``kind`` and ``section_name`` do not count, and neither do new keys.
+    ``rows`` are the parameter tuples of ``_PROFILE_UPSERT``.
+    """
+    by_key = {row[2]: row for row in rows}
+    if not by_key:
+        return False
+    session_id, topo_sha256 = rows[0][0], rows[0][1]
+    keys = list(by_key)
+    for start in range(0, len(keys), _SQL_KEY_CHUNK):
+        chunk = keys[start:start + _SQL_KEY_CHUNK]
+        stored = conn.execute(
+            "SELECT section_key, status, warnings, n_nodes, nodes, cutter_version FROM topo_profiles "
+            "WHERE session_id = ? AND topo_sha256 = ? AND section_key IN (%s)" % ",".join("?" * len(chunk)),
+            [session_id, topo_sha256, *chunk],
+        ).fetchall()
+        for old in stored:
+            new = by_key[old["section_key"]]
+            # new: (..., status, warnings, n_nodes, nodes, cutter_version) at indexes 5..9
+            incoming = (new[5], new[6], new[7], new[8], new[9])
+            current = (
+                old["status"],
+                old["warnings"],
+                old["n_nodes"],
+                None if old["nodes"] is None else bytes(old["nodes"]),
+                old["cutter_version"],
+            )
+            if incoming != current:
+                return True
+    return False
+
+
+def _prepare_profile_payload(item: TpfItem) -> Tuple[str, str, int, Optional[bytes]]:
+    """``(status, warnings_json, n_nodes, nodes_blob)`` of one item; ``ValueError`` if malformed.
+
+    Pure CPU work that does not depend on the database (validation, ``tobytes``,
+    ``json.dumps``): ``save_topo_profiles`` runs it BEFORE ``BEGIN IMMEDIATE``.
+    """
+    if item.status == "failed":
+        n, blob = 0, None
+    elif item.status == "ok":
+        d = np.ascontiguousarray(item.distances, dtype="<f8")
+        z = np.ascontiguousarray(item.elevations, dtype="<f8")
+        if d.ndim != 1 or d.shape != z.shape or d.size < 2:
+            raise ValueError(f"profile {item.section_key}: distances/elevations must be 1-D, equal length, n >= 2")
+        if not (np.isfinite(d).all() and np.isfinite(z).all()):
+            raise ValueError(f"profile {item.section_key}: non-finite values")
+        n, blob = int(d.size), d.tobytes() + z.tobytes()
+    else:
+        raise ValueError(f"profile {item.section_key}: invalid status {item.status!r}")
+    return item.status, json.dumps(list(item.warnings)), n, blob
+
+
+def _profile_rows(
+    session_id: str,
+    topo_sha256: str,
+    kind: str,
+    items: List[TpfItem],
+    cutter_version: str,
+    names: Dict[str, str],
+    prepared: Optional[Dict[int, Tuple[str, str, int, Optional[bytes]]]] = None,
+) -> List[tuple]:
+    """Parameter tuples of ``_PROFILE_UPSERT``; ``ValueError`` on a malformed item.
+
+    ``prepared`` maps ``id(item)`` to an already computed :func:`_prepare_profile_payload`.
+    """
+    rows = []
+    for item in items:
+        payload = prepared.get(id(item)) if prepared is not None else None
+        status, warnings_json, n, blob = payload if payload is not None else _prepare_profile_payload(item)
+        rows.append(
+            (
+                session_id,
+                topo_sha256,
+                item.section_key,
+                kind,
+                names.get(item.section_key),
+                status,
+                warnings_json,
+                n,
+                blob,
+                cutter_version,
+            )
+        )
+    return rows
+
+
+def _require_registered_in(conn: sqlite3.Connection, session_id: str, expected_sha256: str) -> None:
+    """Raise 404/409 unless ``expected_sha256`` is the fingerprint registered right now (caller's transaction)."""
+    row = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
+    if row is None:
+        raise TopoLocalError("topo_local_not_registered")
+    if row["sha256"] != expected_sha256:
+        raise TopoLocalError("topo_fingerprint_mismatch")
+
+
+def _sections_in(conn: sqlite3.Connection, session_id: str) -> List[Dict[str, Any]]:
+    """Configured sections as ``get_sections`` returns them, read on the caller's transaction."""
+    row = conn.execute("SELECT sections FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if not row or not row["sections"]:
+        return []
+    return json.loads(row["sections"])
+
+
+def save_topo_profiles(
+    session_id: str,
+    topo_sha256: str,
+    kind: str,
+    items: List[TpfItem],
+    cutter_version: str,
+    section_names: Optional[Dict[str, str]] = None,
+    *,
+    expected_sha256: Optional[str] = None,
+    authorize: Optional[Callable[[List[Dict[str, Any]]], Tuple[List[TpfItem], Dict[str, str]]]] = None,
+) -> int:
+    """Upsert raw stage-A profiles (all-or-nothing) and return how many were stored.
+
+    The unique key ignores ``kind``: a ``section`` is never downgraded to
+    ``station`` and a ``station`` is promoted when its ``section`` arrives
+    (C5, rule of ``kind``). ``section_names`` maps ``section_key`` to a display
+    name. ``nodes`` is ``distances ‖ elevations`` as float64 little-endian;
+    ``failed`` items store ``n_nodes = 0`` and no blob. Raises ``ValueError``
+    on a bad ``kind`` or malformed item before touching the database.
+
+    ``expected_sha256`` (R27 F68A-02) makes the write conditional, in the same
+    ``BEGIN IMMEDIATE`` transaction, on that being the registered fingerprint:
+    ``TopoLocalError`` ``topo_local_not_registered`` (404) when the record is gone,
+    ``topo_fingerprint_mismatch`` (409) when it changed; nothing is written then, so a
+    stale upload neither overwrites the new fingerprint's rows nor resurrects deleted ones.
+    ``authorize(sections)`` runs in that transaction with the sections read there and
+    returns ``(items, section_names)`` to store (it may raise ``TopoLocalError``): the
+    key authorisation and the write see the same sections.
+
+    If the upsert really changes the nodes or state of an existing row, the
+    session's persisted heatmaps (``horizontal_deviation_results``) are deleted
+    in the same transaction (W5-C1): their key carries no profile signature, so
+    a stale payload would otherwise be served to an export. Re-saving identical
+    profiles, or adding new keys, keeps them.
+
+    Lock time (R28 F68AC-05): with ``authorize`` every item of ``items`` is validated and
+    serialised (``tobytes``, ``json.dumps``) BEFORE ``BEGIN IMMEDIATE`` (a malformed item
+    that ``authorize`` does not accept is never an error, as before); inside the
+    transaction only the registration check, ``authorize`` (it may reuse a computation made
+    on a snapshot of the sections, see ``topo_local_upload``), the comparison with the stored
+    rows and the SQL run. ``authorize`` must return items of ``items`` (the objects given).
+    """
+    if kind not in _TOPO_KINDS:
+        raise ValueError(f"kind must be one of {_TOPO_KINDS}, got {kind!r}")
+    rows: List[tuple] = []
+    prepared: Dict[int, Tuple[str, str, int, Optional[bytes]]] = {}
+    if authorize is None:
+        rows = _profile_rows(session_id, topo_sha256, kind, items, cutter_version, section_names or {})
+        if not rows and expected_sha256 is None:
+            return 0
+    else:
+        for item in items:
+            try:
+                prepared[id(item)] = _prepare_profile_payload(item)
+            except ValueError:
+                pass  # only an error if ``authorize`` accepts the item (raised again below)
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if expected_sha256 is not None:
+            _require_registered_in(conn, session_id, expected_sha256)
+        if authorize is not None:
+            accepted, names = authorize(_sections_in(conn, session_id))
+            rows = _profile_rows(session_id, topo_sha256, kind, accepted, cutter_version, names, prepared)
+        if not rows:
+            conn.commit()
+            return 0
+        if _profile_rows_change_existing(conn, rows):
+            # W5-C1: persisted heatmaps carry no profile signature; stale ones must not be exported.
+            conn.execute("DELETE FROM horizontal_deviation_results WHERE session_id = ?", (session_id,))
+        conn.executemany(_PROFILE_UPSERT, rows)
+        conn.commit()
+        return len(rows)
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _key_chunks(keys: Optional[List[str]]) -> List[Optional[List[str]]]:
+    if keys is None:
+        return [None]
+    unique = list(dict.fromkeys(keys))
+    return [unique[i:i + _SQL_KEY_CHUNK] for i in range(0, len(unique), _SQL_KEY_CHUNK)]
+
+
+def _profile_filter(
+    session_id: str, topo_sha256: str, cutter_version: Optional[str], chunk: Optional[List[str]]
+) -> Tuple[str, List[Any]]:
+    clause = "WHERE session_id = ? AND topo_sha256 = ?"
+    params: List[Any] = [session_id, topo_sha256]
+    if cutter_version is not None:
+        clause += " AND cutter_version = ?"
+        params.append(cutter_version)
+    if chunk is not None:
+        clause += " AND section_key IN (%s)" % ",".join("?" * len(chunk))
+        params.extend(chunk)
+    return clause, params
+
+
+def _prune_profiles_in(
+    conn: sqlite3.Connection, session_id: str, keep: Dict[str, Optional[str]]
+) -> None:
+    """Keep and promote to ``section`` the profiles whose key is in ``keep``; delete the rest."""
+    rows = conn.execute(
+        "SELECT id, section_key, kind, section_name FROM topo_profiles WHERE session_id = ?",
+        (session_id,),
+    ).fetchall()
+    drop: List[int] = []
+    promote: List[int] = []
+    rename: List[Tuple[Optional[str], int]] = []
+    for row in rows:
+        key = row["section_key"]
+        if key not in keep:
+            drop.append(row["id"])
+            continue
+        if row["kind"] != "section":
+            promote.append(row["id"])
+        name = keep[key]
+        if name is not None and row["section_name"] != name:
+            rename.append((name, row["id"]))
+    for i in range(0, len(drop), _SQL_KEY_CHUNK):
+        chunk = drop[i:i + _SQL_KEY_CHUNK]
+        conn.execute(f"DELETE FROM topo_profiles WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+    for i in range(0, len(promote), _SQL_KEY_CHUNK):
+        chunk = promote[i:i + _SQL_KEY_CHUNK]
+        conn.execute(
+            f"UPDATE topo_profiles SET kind = 'section' WHERE id IN ({','.join('?' * len(chunk))})", chunk
+        )
+    conn.executemany("UPDATE topo_profiles SET section_name = ? WHERE id = ?", rename)
+
+
+def prune_topo_profiles(session_id: str, keep_keys: Any) -> None:
+    """Prune the session's profiles to ``keep_keys`` (C5, "sections change" row).
+
+    Rows whose ``section_key`` is kept are promoted to ``kind = 'section'``
+    (a station colliding with a configured section becomes that section);
+    every other row, section or station, is deleted. ``keep_keys`` is an
+    iterable of keys or a mapping ``key -> display name`` (the name then
+    refreshes ``section_name``). Pruning is by key, never by ``kind``.
+    """
+    keep = dict(keep_keys) if isinstance(keep_keys, dict) else {k: None for k in keep_keys}
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _prune_profiles_in(conn, session_id, keep)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _prune_topo_in(conn: sqlite3.Connection, session_id: str) -> None:
+    """Sections changed: prune profiles and plan grid of a local-topography session.
+
+    No-op without a ``topo_local`` record (legacy server-mesh sessions).
+    Runs on the caller's transaction.
+    """
+    local = conn.execute("SELECT sha256 FROM topo_local WHERE session_id = ?", (session_id,)).fetchone()
+    if local is None:
+        return
+
+    row = conn.execute("SELECT sections FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    try:
+        sections = json.loads(row["sections"]) if row and row["sections"] else []
+    except ValueError:
+        sections = []
+    if not isinstance(sections, list):
+        sections = []
+
+    # Keys and grid come from the pure helpers of ``topo_local_keys`` (no service import).
+    keys: Dict[str, Optional[str]] = {}
+    for wire in configured_section_wires(sections):
+        keys.setdefault(wire["section_key"], wire["name"])
+    _prune_profiles_in(conn, session_id, keys)
+
+    expected = expected_plan_grid(local["sha256"], sections)
+    if expected is None:
+        conn.execute("DELETE FROM topo_plan_grid WHERE session_id = ?", (session_id,))
+        return
+    conn.execute(
+        "DELETE FROM topo_plan_grid WHERE session_id = ? AND grid_key <> ?",
+        (session_id, expected["grid_key"]),
+    )
+
+
+def get_topo_profiles(
+    session_id: str,
+    topo_sha256: str,
+    keys: Optional[List[str]] = None,
+    *,
+    cutter_version: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Return stored profiles by ``section_key`` (any ``kind``, never filtered).
+
+    ``keys=None`` returns every profile of the fingerprint. ``cutter_version``
+    restricts to rows computed with that version (others count as absent).
+    ``distances``/``elevations`` are read-only float64 views over the stored
+    blob; copy before mutating (``finish_profile_from_nodes`` already does).
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    conn = get_connection()
+    try:
+        for chunk in _key_chunks(keys):
+            clause, params = _profile_filter(session_id, topo_sha256, cutter_version, chunk)
+            for row in conn.execute(
+                "SELECT section_key, kind, section_name, status, warnings, n_nodes, nodes, cutter_version "
+                f"FROM topo_profiles {clause}",
+                params,
+            ):
+                out[row["section_key"]] = _topo_profile_from_row(row)
+    finally:
+        conn.close()
+    return out
+
+
+def _topo_profile_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+    n = int(row["n_nodes"])
+    blob = row["nodes"]
+    if n and (blob is None or len(blob) != 16 * n):
+        raise ValueError(f"corrupt topo profile {row['section_key']}: blob size does not match n_nodes={n}")
+    if n:
+        flat = np.frombuffer(blob, dtype="<f8")
+        distances, elevations = flat[:n], flat[n:]
+    else:
+        distances = elevations = np.empty(0, dtype=np.float64)
+    return {
+        "section_key": row["section_key"],
+        "kind": row["kind"],
+        "section_name": row["section_name"],
+        "status": row["status"],
+        "warnings": json.loads(row["warnings"]),
+        "n_nodes": n,
+        "distances": distances,
+        "elevations": elevations,
+        "cutter_version": row["cutter_version"],
+    }
+
+
+def count_topo_profiles(
+    session_id: str,
+    topo_sha256: str,
+    *,
+    keys: Optional[List[str]] = None,
+    cutter_version: Optional[str] = None,
+) -> int:
+    """Count stored profiles of a fingerprint (any ``kind``), optionally by keys/version."""
+    total = 0
+    conn = get_connection()
+    try:
+        for chunk in _key_chunks(keys):
+            clause, params = _profile_filter(session_id, topo_sha256, cutter_version, chunk)
+            total += conn.execute(f"SELECT count(*) FROM topo_profiles {clause}", params).fetchone()[0]
+    finally:
+        conn.close()
+    return total
+
+
+def save_plan_grid(
+    session_id: str,
+    grid: PlanGrid,
+    *,
+    expected_sha256: Optional[str] = None,
+    authorize: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+) -> None:
+    """Replace the session's plan grid (one per session; ``z`` stored as float32 LE).
+
+    ``expected_sha256`` (R27 F68A-02) verifies in the writing ``BEGIN IMMEDIATE`` transaction
+    that it is the registered fingerprint (``topo_local_not_registered`` 404 /
+    ``topo_fingerprint_mismatch`` 409). ``authorize(sections)`` then runs in that same
+    transaction with the sections read there: it checks the grid against the spec the
+    server expects for them (``plan_grid_spec_mismatch`` 409) and may normalise ``grid``.
+    """
+    z = np.ascontiguousarray(grid.z, dtype="<f4")
+    if z.shape != (grid.ny, grid.nx):
+        raise ValueError(f"plan grid z has shape {z.shape}, expected {(grid.ny, grid.nx)}")
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if expected_sha256 is not None:
+            _require_registered_in(conn, session_id, expected_sha256)
+        if authorize is not None:
+            authorize(_sections_in(conn, session_id))
+        conn.execute(
+            "INSERT INTO topo_plan_grid (session_id, topo_sha256, grid_key, x0, y0, cell_m, nx, ny, z) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET topo_sha256 = excluded.topo_sha256, "
+            "grid_key = excluded.grid_key, x0 = excluded.x0, y0 = excluded.y0, cell_m = excluded.cell_m, "
+            "nx = excluded.nx, ny = excluded.ny, z = excluded.z, created_at = CURRENT_TIMESTAMP",
+            (session_id, grid.topo_sha256, grid.grid_key, grid.x0, grid.y0, grid.cell_m, grid.nx, grid.ny, z.tobytes()),
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_plan_grid(session_id: str, topo_sha256: Optional[str] = None) -> Optional[PlanGrid]:
+    """Return the session's plan grid (optionally only if it matches ``topo_sha256``)."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT topo_sha256, grid_key, x0, y0, cell_m, nx, ny, z FROM topo_plan_grid WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None or (topo_sha256 is not None and row["topo_sha256"] != topo_sha256):
+        return None
+    nx, ny = int(row["nx"]), int(row["ny"])
+    if len(row["z"]) != 4 * nx * ny:
+        raise ValueError("corrupt topo plan grid: blob size does not match nx*ny")
+    z = np.frombuffer(row["z"], dtype="<f4").reshape(ny, nx)
+    return PlanGrid(row["topo_sha256"], row["grid_key"], row["x0"], row["y0"], row["cell_m"], nx, ny, z)
 
 
 def get_all_extractions(session_id: str, ext_type: str) -> List[Tuple[str, Dict]]:

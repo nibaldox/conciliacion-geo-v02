@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import userEvent from '@testing-library/user-event';
 
 const { mockGet, mockDelete, mockGetSessionId, mockFetch } = vi.hoisted(() => ({
@@ -84,6 +85,12 @@ describe('ChatPanel — explicit deployment states', () => {
     expect(panel?.style.position).toBe('fixed');
     expect(panel?.style.width).toBe('380px');
     expect(panel?.style.left).toBe(`${window.innerWidth - 380 - 16}px`);
+  });
+
+  it('uses the backend label when provided', async () => {
+    mockGet.mockResolvedValueOnce({ data: providersBody({ chat_backend_label: 'Strata · Servidor IA' }) });
+    renderWithProviders(<ChatPanel onClose={() => undefined} />);
+    expect(await screen.findByTestId('ai-chat-local-badge')).toHaveTextContent('Strata · Servidor IA');
   });
 
   it('shows the no-tool-calls notice for a provider without tool support', async () => {
@@ -219,7 +226,7 @@ describe('ChatPanel — placeholder model handling', () => {
     await userEvent.type(input, 'hola');
     await userEvent.click(screen.getByTestId('ai-chat-send'));
     expect(mockFetch).not.toHaveBeenCalled();
-    expect(screen.getByText('Indica el modelo cargado en LM Studio antes de enviar mensajes.')).toBeInTheDocument();
+    expect(screen.getByText('Indica el modelo cargado en el servidor de IA local antes de enviar mensajes.')).toBeInTheDocument();
     expect(input).toHaveValue('hola');
 
     await userEvent.type(screen.getByTestId('ai-chat-session-model-input'), 'qwen3-32b');
@@ -301,5 +308,33 @@ describe('ChatPanel — a11y and history restore (T5)', () => {
       invocation_id: 'inv_rest',
       approved: true,
     });
+  });
+});
+
+
+describe('ChatPanel — embedded presentation', () => {
+  it('keeps the draft across presentation changes and exposes real upload controls', async () => {
+    mockGet.mockResolvedValue({ data: providersBody() });
+    const onClose = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const panelWithProvider = (presentation: 'embedded' | 'floating') => (
+      <QueryClientProvider client={client}><ChatPanel onClose={onClose} presentation={presentation} /></QueryClientProvider>
+    );
+    const view = render(panelWithProvider('embedded'));
+    const panel = screen.getByTestId('ai-chat-panel');
+    expect(panel).not.toHaveAttribute('role', 'dialog');
+    expect(panel.style.position).not.toBe('fixed');
+    expect(screen.queryByTestId('ai-chat-close')).toBeNull();
+    expect(screen.queryByTestId('ai-chat-resize-e')).toBeNull();
+    expect(screen.getByTestId('ai-chat-upload-dropzone')).not.toBeVisible();
+    await userEvent.click(screen.getByTestId('ai-chat-attachments'));
+    expect(screen.getByTestId('ai-chat-upload-type-design')).toBeInTheDocument();
+    expect(screen.getByTestId('ai-chat-upload-type-topo')).toBeInTheDocument();
+    expect(screen.getByTestId('ai-chat-upload-dropzone')).toBeInTheDocument();
+    const input = screen.getByTestId('ai-chat-input');
+    await userEvent.type(input, 'borrador{Escape}');
+    expect(onClose).not.toHaveBeenCalled();
+    view.rerender(panelWithProvider('floating'));
+    expect(screen.getByTestId('ai-chat-input')).toHaveValue('borrador');
   });
 });

@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentEvent } from '../../api/agentChat';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AgentEvent, AgentToolResultDownload } from '../../api/agentChat';
 
 const { mockGet, mockDelete, mockGetSessionId, mockFetch } = vi.hoisted(() => ({
   mockGet: vi.fn(),
@@ -18,6 +18,7 @@ vi.mock('../../api/client', () => ({
 }));
 
 import { useAIChat, historyToChatMessages, type ChatMessage } from '../aiChat';
+import { useSession, type DemoData } from '../session';
 import type { AIProvidersState } from '../../api/aiChat';
 
 function providersBody(overrides: Partial<AIProvidersState> = {}): AIProvidersState {
@@ -606,6 +607,49 @@ describe('aiChat store — incremental text merging', () => {
 });
 
 
+describe('aiChat store — export download payload', () => {
+  it('stores the download of a tool_result on its tool card', () => {
+    const download: AgentToolResultDownload = {
+      format: 'excel',
+      query: { filters: '{"sector":["Norte"]}' },
+    };
+    useAIChat.getState().applyAgentEvent({
+      type: 'tool_call',
+      invocation_id: 'inv_dl',
+      name: 'export_report',
+      args: { format: 'excel' },
+      requires_confirmation: false,
+    });
+    useAIChat.getState().applyAgentEvent({
+      type: 'tool_result',
+      invocation_id: 'inv_dl',
+      name: 'export_report',
+      ok: true,
+      summary: '{"ok": true, "format": "excel"}',
+      duration_ms: 5,
+      error: null,
+      download,
+    });
+    const card = useAIChat.getState().messages.find((m) => m.kind === 'tool');
+    expect(card).toMatchObject({ status: 'ok', download });
+  });
+
+  it('keeps a tool card without a download key when the event has none', () => {
+    useAIChat.getState().applyAgentEvent({
+      type: 'tool_result',
+      invocation_id: 'inv_nd',
+      name: 'get_workflow_state',
+      ok: true,
+      summary: 'estado',
+      duration_ms: 1,
+      error: null,
+    });
+    const card = useAIChat.getState().messages.find((m) => m.kind === 'tool');
+    expect(card).toBeDefined();
+    expect(card).not.toHaveProperty('download');
+  });
+});
+
 describe('write tool query dependencies', () => {
   it('invalidates all section dependents and export levels after reconciliation', async () => {
     const { WRITE_TOOL_QUERY_KEYS, SECTION_DEPENDENT_QUERY_KEYS } = await import('../aiChat');
@@ -614,4 +658,212 @@ describe('write tool query dependencies', () => {
     }
     expect(WRITE_TOOL_QUERY_KEYS.run_reconciliation).toContainEqual(['export-levels']);
   });
+
+  it('invalidates settings and the heatmap after run_reconciliation (the server persists its overrides)', async () => {
+    const { WRITE_TOOL_QUERY_KEYS } = await import('../aiChat');
+    expect(WRITE_TOOL_QUERY_KEYS.run_reconciliation).toContainEqual(['settings']);
+    expect(WRITE_TOOL_QUERY_KEYS.run_reconciliation).toContainEqual(['horizontal-deviation-mesh']);
+  });
+
+  it('invalidates the blast correlation and damage model queries after run_reconciliation', async () => {
+    const { WRITE_TOOL_QUERY_KEYS } = await import('../aiChat');
+    expect(WRITE_TOOL_QUERY_KEYS.run_reconciliation).toContainEqual(['blast-correlation']);
+    expect(WRITE_TOOL_QUERY_KEYS.run_reconciliation).toContainEqual(['blast-damage-model']);
+  });
+
+  it('maps update_section and delete_section to the section dependents and process status', async () => {
+    const { WRITE_TOOL_QUERY_KEYS, SECTION_DEPENDENT_QUERY_KEYS } = await import('../aiChat');
+    for (const name of ['update_section', 'delete_section']) {
+      expect(WRITE_TOOL_QUERY_KEYS[name]).toEqual([...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']]);
+    }
+  });
+
+  it('notifies the observer after a successful update_section or delete_section tool_result', () => {
+    const observer = vi.fn();
+    useAIChat.getState().setWriteResultObserver(observer);
+    for (const name of ['update_section', 'delete_section']) {
+      useAIChat.getState().applyAgentEvent({
+        type: 'tool_result',
+        invocation_id: `inv_${name}`,
+        name,
+        ok: true,
+        summary: 'sección editada',
+        duration_ms: 8,
+        error: null,
+      } as AgentEvent);
+    }
+    expect(observer.mock.calls).toEqual([['update_section'], ['delete_section']]);
+  });
+
+  it('maps generate_sections_curve to the section dependents and process status', async () => {
+    const { WRITE_TOOL_QUERY_KEYS, SECTION_DEPENDENT_QUERY_KEYS } = await import('../aiChat');
+    expect(WRITE_TOOL_QUERY_KEYS.generate_sections_curve).toEqual([...SECTION_DEPENDENT_QUERY_KEYS, ['process-status']]);
+  });
+
+  it('notifies the observer after a successful generate_sections_curve tool_result', () => {
+    const observer = vi.fn();
+    useAIChat.getState().setWriteResultObserver(observer);
+    useAIChat.getState().applyAgentEvent({
+      type: 'tool_result',
+      invocation_id: 'inv_curve',
+      name: 'generate_sections_curve',
+      ok: true,
+      summary: '8 secciones añadidas',
+      duration_ms: 8,
+      error: null,
+    } as AgentEvent);
+    expect(observer.mock.calls).toEqual([['generate_sections_curve']]);
+  });
+
+  it('does not notify the observer for a failed update_section tool_result', () => {
+    const observer = vi.fn();
+    useAIChat.getState().setWriteResultObserver(observer);
+    useAIChat.getState().applyAgentEvent({
+      type: 'tool_result',
+      invocation_id: 'inv_fail',
+      name: 'update_section',
+      ok: false,
+      summary: '',
+      duration_ms: 3,
+      error: 'section_id_out_of_range',
+    } as AgentEvent);
+    expect(observer).not.toHaveBeenCalled();
+  });
+});
+
+describe('aiChat store — ui_context from the user section selection', () => {
+  function requestBody(index = 0): Record<string, unknown> {
+    const call = mockFetch.mock.calls[index] as unknown as [string, RequestInit];
+    return JSON.parse(String(call[1].body)) as Record<string, unknown>;
+  }
+
+  async function sendOnce(message: string): Promise<void> {
+    mockFetch.mockResolvedValueOnce(ndjsonResponse(TEXT_DONE));
+    await useAIChat.getState().send(message);
+  }
+
+  beforeEach(() => {
+    mockGet.mockResolvedValue({ data: providersBody() });
+    useSession.getState().reset();
+    return useAIChat.getState().loadProviderState();
+  });
+
+  afterEach(() => {
+    useSession.getState().reset();
+  });
+
+  it('sends ui_context.selected_section_id after the user picks a numeric section', async () => {
+    useSession.getState().setSelectedSection('2');
+    await sendOnce('¿cuánto tengo en esta sección?');
+    expect(requestBody().ui_context).toEqual({ selected_section_id: '2' });
+  });
+
+  it('never sends the legacy selected_section key', async () => {
+    useSession.getState().setSelectedSection('2');
+    await sendOnce('hola');
+    expect(requestBody().ui_context).not.toHaveProperty('selected_section');
+  });
+
+  it('sends ids of one to five digits, including zero and leading zeros', async () => {
+    useSession.getState().setSelectedSection('0');
+    await sendOnce('uno');
+    useSession.getState().setSelectedSection('12345');
+    await sendOnce('dos');
+    useSession.getState().setSelectedSection('00042');
+    await sendOnce('tres');
+    expect(requestBody(0).ui_context).toEqual({ selected_section_id: '0' });
+    expect(requestBody(1).ui_context).toEqual({ selected_section_id: '12345' });
+    expect(requestBody(2).ui_context).toEqual({ selected_section_id: '00042' });
+  });
+
+  it('omits ui_context for a six-digit id', async () => {
+    useSession.getState().setSelectedSection('123456');
+    await sendOnce('hola');
+    expect(requestBody()).not.toHaveProperty('ui_context');
+  });
+
+  it('omits ui_context for a non-numeric section name', async () => {
+    useSession.getState().setSelectedSection('S-03');
+    await sendOnce('hola');
+    expect(requestBody()).not.toHaveProperty('ui_context');
+  });
+
+  it('omits ui_context for values that only look numeric', async () => {
+    const values = [' 2', '2 ', '2\n', '+2', '-1', '2.0', '1e3', '٣'];
+    for (const [index, value] of values.entries()) {
+      useSession.getState().setSelectedSection(value);
+      await sendOnce('hola');
+      expect(requestBody(index)).not.toHaveProperty('ui_context');
+    }
+  });
+
+  it('omits ui_context when the store auto-selects a numeric first section on load', async () => {
+    useSession.setState({ demoData: { sections: [{ section_name: '1' }] } as unknown as DemoData });
+    await useSession.getState().loadDemo();
+    expect(useSession.getState().selectedSection).toBe('1');
+    expect(useSession.getState().selectedByUser).toBe(false);
+    await sendOnce('hola');
+    expect(requestBody()).not.toHaveProperty('ui_context');
+  });
+
+  it('omits ui_context when a numeric section is set without user intent', async () => {
+    useSession.setState({ selectedSection: '2', selectedByUser: false });
+    await sendOnce('hola');
+    expect(requestBody()).not.toHaveProperty('ui_context');
+  });
+
+  it('drops ui_context again after the session is reset', async () => {
+    useSession.getState().setSelectedSection('2');
+    await sendOnce('uno');
+    expect(requestBody(0).ui_context).toEqual({ selected_section_id: '2' });
+    useSession.getState().reset();
+    await sendOnce('dos');
+    expect(requestBody(1)).not.toHaveProperty('ui_context');
+  });
+
+  it('drops ui_context again when a demo load replaces the user selection', async () => {
+    useSession.getState().setSelectedSection('2');
+    useSession.setState({ demoData: { sections: [{ section_name: '1' }] } as unknown as DemoData });
+    await useSession.getState().loadDemo();
+    await sendOnce('dos');
+    expect(requestBody()).not.toHaveProperty('ui_context');
+  });
+
+  it('omits ui_context for an empty or cleared selection', async () => {
+    useSession.getState().setSelectedSection('');
+    await sendOnce('uno');
+    expect(requestBody(0)).not.toHaveProperty('ui_context');
+    useSession.getState().setSelectedSection(null);
+    await sendOnce('dos');
+    expect(requestBody(1)).not.toHaveProperty('ui_context');
+  });
+});
+
+
+describe('tool metadata', () => {
+  it('retains arguments and validates durations, including orphan results', () => {
+    useAIChat.getState().reset();
+    useAIChat.getState().applyAgentEvent({ type: 'tool_call', invocation_id: 'meta', name: 'get_profile', args: { section: 'S-37' }, requires_confirmation: false });
+    useAIChat.getState().applyAgentEvent({ type: 'tool_result', invocation_id: 'meta', name: 'get_profile', ok: true, summary: 'ok', error: null, duration_ms: 123 });
+    expect(useAIChat.getState().messages[0]).toMatchObject({ args: { section: 'S-37' }, durationMs: 123 });
+    for (const [index, duration] of [NaN, -1, undefined].entries()) {
+      useAIChat.getState().applyAgentEvent({ type: 'tool_result', invocation_id: `orphan-${index}`, name: 'get_profile', ok: true, summary: '', error: null, duration_ms: duration } as Parameters<ReturnType<typeof useAIChat.getState>['applyAgentEvent']>[0]);
+      expect(useAIChat.getState().messages.at(-1)).toMatchObject({ durationMs: null });
+    }
+  });
+});
+
+  it('restored history does not invent metadata', () => {
+    const [card] = historyToChatMessages([{ role: 'tool', ok: true, summary: 'ok', error: null }]);
+    expect(card).not.toHaveProperty('args');
+    expect(card).not.toHaveProperty('durationMs');
+  });
+
+
+it('rejects non-plain tool arguments from the stream', () => {
+  for (const args of ['bad', [], null, new Date()]) {
+    useAIChat.getState().applyAgentEvent({ type: 'tool_call', invocation_id: 'bad-' + String(args), name: 'x', args: args as unknown as Record<string, unknown>, requires_confirmation: false });
+    const message = useAIChat.getState().messages.at(-1);
+    expect(message?.kind === 'tool' && message.args).toBeNull();
+  }
 });

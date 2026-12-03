@@ -85,6 +85,22 @@ describe('computeWorkflowStatus', () => {
     expect(result.projectStatus).toBe('processing');
   });
 
+  it('reports processing when the server has just started the pipeline (running)', () => {
+    const result = computeWorkflowStatus({
+      ...base,
+      designMeshId: 'd1',
+      topoMeshId: 't1',
+      sectionCount: 3,
+      processStatus: 'running',
+      parametersConfirmed: true,
+    });
+    expect(result.isProcessing).toBe(true);
+    expect(result.isComplete).toBe(false);
+    expect(result.steps.process).toBe('current');
+    expect(result.nextStep).toBe('process');
+    expect(result.projectStatus).toBe('processing');
+  });
+
   it('marks every step done when processing is complete', () => {
     const result = computeWorkflowStatus({
       ...base,

@@ -11,6 +11,7 @@ import type {
   BlastCorrelationRow,
   BlastDamagePoint,
   BlastDamageModelFit,
+  BlastDataStatus,
 } from '../../../api/types';
 
 // ─── Pure helper: buildDamageTraces ─────────────────────────
@@ -145,9 +146,9 @@ vi.mock('../../charts/Plot', () => ({
 
 const { useBlastCorrelation, useBlastDamageModel } = await import('../../../api/hooks');
 
-function mockRows(rows: BlastCorrelationRow[]) {
+function mockRows(rows: BlastCorrelationRow[], dataStatus?: BlastDataStatus) {
   vi.mocked(useBlastCorrelation).mockReturnValue({
-    data: { rows, tolerance: 2.0, n_sections: rows.length },
+    data: { rows, tolerance: 2.0, n_sections: rows.length, data_status: dataStatus },
     isLoading: false,
     error: null,
   } as ReturnType<typeof useBlastCorrelation>);
@@ -156,13 +157,16 @@ function mockRows(rows: BlastCorrelationRow[]) {
 function mockDamageModel(
   points: BlastDamagePoint[],
   fit: BlastDamageModelFit | null,
+  dataStatus?: BlastDataStatus,
 ) {
   vi.mocked(useBlastDamageModel).mockReturnValue({
-    data: { points, fit, x_metric: 'pf_g_per_ton', y_metric: 'over_break' },
+    data: { points, fit, x_metric: 'pf_g_per_ton', y_metric: 'over_break', data_status: dataStatus },
     isLoading: false,
     error: null,
   } as ReturnType<typeof useBlastDamageModel>);
 }
+
+const LEGACY_NOTICE = /Estos pozos se importaron con una versión anterior/;
 
 function makeRow(name: string): BlastCorrelationRow {
   return {
@@ -192,14 +196,56 @@ describe('<BlastCorrelation /> damage chart', () => {
 
   beforeEach(() => vi.clearAllMocks());
 
-  it('warns when the damage response is legacy even without valid points', () => {
-    mockRows([makeRow('S-01')]);
-    vi.mocked(useBlastDamageModel).mockReturnValue({ data: { points: [], fit: null, x_metric: 'pf_g_per_ton', y_metric: 'over_break', data_status: 'legacy_reimport_required' }, isLoading: false, error: null } as unknown as ReturnType<typeof useBlastDamageModel>);
+  it('warns when the correlation response is legacy even without valid points', () => {
+    mockRows([makeRow('S-01')], 'legacy_reimport_required');
+    mockDamageModel([], null, 'legacy_reimport_required');
     const onData = vi.fn();
-    render(<BlastCorrelation presentation="analysis" onData={onData} />);
-    expect(screen.getByText(/Estos pozos se importaron con una versión anterior/)).toBeInTheDocument();
+    render(<BlastCorrelation presentation="legacy" onData={onData} />);
+    expect(screen.getAllByText(LEGACY_NOTICE)).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: /ir a datos/i }));
     expect(onData).toHaveBeenCalled();
+  });
+
+  it('shows the legacy notice once in legacy presentation when correlation and damage are both legacy', () => {
+    mockRows([makeRow('S-01'), makeRow('S-02')], 'legacy_reimport_required');
+    mockDamageModel(
+      [
+        { section_name: 'S-01', pf_g_per_ton: 80, over_break: 0.5 },
+        { section_name: 'S-02', pf_g_per_ton: 90, over_break: 0.7 },
+      ],
+      null,
+      'legacy_reimport_required',
+    );
+    render(<BlastCorrelation presentation="legacy" />);
+    expect(screen.getAllByText(LEGACY_NOTICE)).toHaveLength(1);
+  });
+
+  it('does not show the legacy notice in analysis presentation (the container shows it)', () => {
+    mockRows([makeRow('S-01'), makeRow('S-02')], 'legacy_reimport_required');
+    mockDamageModel(
+      [
+        { section_name: 'S-01', pf_g_per_ton: 80, over_break: 0.5 },
+        { section_name: 'S-02', pf_g_per_ton: 90, over_break: 0.7 },
+      ],
+      null,
+      'legacy_reimport_required',
+    );
+    render(<BlastCorrelation presentation="analysis" workspaceShowsLegacyNotice />);
+    expect(screen.queryAllByText(LEGACY_NOTICE)).toHaveLength(0);
+  });
+
+  it('shows exactly one notice in analysis presentation when the workspace does not show one', () => {
+    mockRows([makeRow('S-01'), makeRow('S-02')], 'legacy_reimport_required');
+    mockDamageModel(
+      [
+        { section_name: 'S-01', pf_g_per_ton: 80, over_break: 0.5 },
+        { section_name: 'S-02', pf_g_per_ton: 90, over_break: 0.7 },
+      ],
+      null,
+      'legacy_reimport_required',
+    );
+    render(<BlastCorrelation presentation="analysis" />);
+    expect(screen.getAllByText(LEGACY_NOTICE)).toHaveLength(1);
   });
 
   it('renders the insufficient-samples caption when fewer than 5 points', async () => {

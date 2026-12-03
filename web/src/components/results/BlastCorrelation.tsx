@@ -109,9 +109,11 @@ export function buildOverlayHistogram(
 export interface BlastCorrelationProps {
   presentation?: 'legacy' | 'analysis';
   onData?: () => void;
+  /** True when the BlastWorkspace container already shows the legacy notice. */
+  workspaceShowsLegacyNotice?: boolean;
 }
 
-export function BlastCorrelation({ presentation = 'legacy', onData }: BlastCorrelationProps = {}) {
+export function BlastCorrelation({ presentation = 'legacy', onData, workspaceShowsLegacyNotice = false }: BlastCorrelationProps = {}) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const { designMeshId, topoMeshId } = useSession();
@@ -126,7 +128,10 @@ export function BlastCorrelation({ presentation = 'legacy', onData }: BlastCorre
   const setSurveyDate = isAnalysis ? setStoreSurveyDate : setLocalSurveyDate;
   const { data: definitions } = useBlastDefinitions();
   const { data, isLoading, error } = useBlastCorrelation(surveyDate || undefined);
-  const legacyNotice = data?.data_status === 'legacy_reimport_required' ? <BlastLegacyNotice onData={openData} /> : null;
+  // One notice per view: the workspace container wins, then this panel, then the damage panel.
+  const ownLegacy = data?.data_status === 'legacy_reimport_required';
+  const legacyNotice = ownLegacy && !workspaceShowsLegacyNotice ? <BlastLegacyNotice onData={openData} /> : null;
+  const damageOnData = !workspaceShowsLegacyNotice && !ownLegacy ? openData : undefined;
   const temporalControl = <BlastTemporalFilter surveyDate={surveyDate} onApply={setSurveyDate} metadata={data?.temporal_filter} />;
   const refreshAnalysis = () => Promise.all([
     qc.invalidateQueries({ queryKey: ['blast-correlation'] }),
@@ -213,7 +218,7 @@ export function BlastCorrelation({ presentation = 'legacy', onData }: BlastCorre
       </section>
 
       <div className="grid grid-cols-1 gap-6 2xl:grid-cols-2">
-        <PowderFactorDamagePanel surveyDate={surveyDate || undefined} totalSections={rows.length} onData={openData} />
+        <PowderFactorDamagePanel surveyDate={surveyDate || undefined} totalSections={rows.length} onData={damageOnData} />
         <BlastHistogramChart carga={data?.kg_per_meter ?? carga} loadedColumn={data?.kg_per_meter_loaded_column ?? []} descarga={descarga} definitions={definitions} />
       </div>
 

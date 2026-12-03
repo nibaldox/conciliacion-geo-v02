@@ -55,3 +55,6 @@ web/nul
 # Video demo project (kept local until the README video is final)
 motion/*
 !motion/.gitkeep
+
+# Motor Rust de topografía local (build)
+engine/target/

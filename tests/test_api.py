@@ -644,13 +644,13 @@ class TestProcessRun:
 
         resp = client.post("/api/v1/process", headers=headers)
         assert resp.status_code == 409
-        assert resp.json()["detail"] == process_router._MSG_PROCESS_RUNNING
+        assert resp.json()["detail"] == {"code": "process_running", "message": process_router._MSG_PROCESS_RUNNING}
         assert counter["idle"] == 0
         assert db.get_process_status(session)["status"] == "running"
 
         third = client.post("/api/v1/process", headers=headers)
         assert third.status_code == 409
-        assert third.json()["detail"] == process_router._MSG_PROCESS_RUNNING
+        assert third.json()["detail"] == {"code": "process_running", "message": process_router._MSG_PROCESS_RUNNING}
         assert counter["idle"] == 0
         assert db.get_process_status(session)["status"] == "running"
 

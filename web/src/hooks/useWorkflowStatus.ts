@@ -11,7 +11,7 @@ export interface WorkflowStatusInput {
   topoMeshId: string | null;
   sectionCount: number;
   parametersConfirmed?: boolean;
-  processStatus: 'idle' | 'processing' | 'complete' | 'error' | null | undefined;
+  processStatus: 'idle' | 'running' | 'processing' | 'complete' | 'error' | null | undefined;
 }
 
 export interface WorkflowStatus {
@@ -35,7 +35,7 @@ export function computeWorkflowStatus(input: WorkflowStatusInput): WorkflowStatu
   const surfacesDone = hasDesign && hasTopo;
   const sectionCount = input.sectionCount;
   const sectionsDone = surfacesDone && sectionCount > 0;
-  const isProcessing = input.processStatus === 'processing';
+  const isProcessing = input.processStatus === 'processing' || input.processStatus === 'running';
   const isComplete = input.processStatus === 'complete';
 
   const done: Record<WorkflowStepKey, boolean> = {

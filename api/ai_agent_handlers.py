@@ -26,15 +26,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import sqlite3
 from collections import Counter
+from datetime import date
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import api.database as db
+import numpy as np
 from fastapi import HTTPException
 from core.ai_v2.agent.catalog import TOOL_CATALOG
 from core.ai_v2.agent.models import (
     AchievementFilterArgs,
+    BlastCorrelationArgs,
+    BlastDamageArgs,
     MeshIdArgs,
     NoArgs,
     ResultQueryArgs,
@@ -47,9 +53,13 @@ from core.compliance_status import (
     STATUS_NO_CUMPLE,
     STATUS_RAMPA_OK,
 )
+from core.config import TOLERANCES
 from core.report_data import compute_dashboard_weighted_score
+from core.report_levels import BENCH_TYPES, assign_nominal_levels
 
 Handler = Callable[[str, Any], Awaitable[Dict[str, Any]]]
+
+_logger = logging.getLogger(__name__)
 
 _MAX_SECTION_ENTRIES = 30
 _MAX_LIST_ENTRIES = 50
@@ -57,6 +67,20 @@ _MAX_PAYLOAD_BYTES = 4096
 _NO_SCOREABLE_BENCHES_WARNING = "no hay bancos MATCH puntuables con los filtros aplicados"
 
 _UNMEASURED_KEY = "sin_medir"
+
+_SECTIONS_ORDER = "score_asc"
+_COMPARED_TYPE = "MATCH"
+_COUNTS_MEANING_RESULTS = (
+    "n_results = filas de resultado (todas las clasificaciones: comparados, "
+    "no construidos, extra…); n_compared_benches = bancos comparados (MATCH)"
+)
+_COUNTS_MEANING_QUERY = (
+    "n_matched_rows = filas del filtro (comparados, no construidos, extra); "
+    "n_compared_benches = bancos comparados (MATCH); n_truncated_berm_design = "
+    "bancos comparados con berma de diseño cortada por la sección (no implica "
+    "defecto constructivo); n_sections = secciones distintas del filtro "
+    "(sections viene recortada: no la cuentes)."
+)
 
 _STATUS_FIELDS: Tuple[str, ...] = (
     "section_status",
@@ -127,7 +151,12 @@ def _level_sort_key(level: str) -> Tuple[int, float, str]:
 
 
 def _pct_entry(counter: Counter) -> Dict[str, Any]:
-    """Precomputed percentages over evaluable rows (not ``-``/empty/None)."""
+    """Percentages over the compared benches (MATCH rows) only.
+
+    The denominator is the count of compared rows whose status is evaluable
+    (not ``-``/empty/None). MISSING and EXTRA rows must be excluded by the
+    caller: their status is not a measurement of the bench.
+    """
     counts = {
         key: n
         for key, n in counter.items()
@@ -149,6 +178,25 @@ _PARAMETER_STATUS_FIELDS: Dict[str, str] = {
     "berm": "berm_status",
 }
 _MAX_LEVEL_ENTRIES = 60
+_TOLERANCE_UNITS: Dict[str, str] = {
+    "bench_height": "m",
+    "face_angle": "deg",
+    "berm_width": "m",
+    "inter_ramp_angle": "deg",
+    "overall_angle": "deg",
+    "crest_toe_deviation": "m",
+}
+_TOLERANCE_BOUND_KEYS: Tuple[str, ...] = ("neg", "pos", "min")
+_PROCESS_SETTING_KEYS: Tuple[str, ...] = ("resolution", "face_threshold", "berm_threshold")
+_BLAST_SETTING_KEYS: Tuple[str, ...] = ("rock_density_tm3", "height_fallback_m")
+_CLASSIFICATION_RULES: Dict[str, str] = {
+    "bench_height": "CUMPLE si la desviación está dentro de −neg/+pos; FUERA DE TOLERANCIA hasta 1,5× ese límite; NO CUMPLE sobre 1,5×",
+    "face_angle": "CUMPLE si la desviación está dentro de −neg/+pos; FUERA DE TOLERANCIA hasta 1,5× ese límite; NO CUMPLE sobre 1,5×",
+    "berm_width": "CUMPLE si el ancho real es mayor o igual al mínimo; NO CUMPLE si es menor; sin banda FUERA DE TOLERANCIA",
+    "crest_toe_deviation": "Desplazamiento de cresta y pata en el cumplimiento propuesto: misma regla de 1,5× que la altura",
+    "inter_ramp_angle": "Informativo: se reporta en el Excel y no clasifica bancos",
+    "overall_angle": "Informativo: se reporta en el Excel y no clasifica bancos",
+}
 
 
 ResultT = TypeVar("ResultT")
@@ -165,7 +213,7 @@ async def _run_off_loop(func: Callable[..., ResultT], *args: Any) -> ResultT:
 
 
 def _mesh_summary(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Compact JSON-safe projection of one persisted mesh row."""
+    """Compact JSON-safe projection of one mesh row (persisted or the local topo row)."""
     return {
         "id": row["id"],
         "type": row["type"],
@@ -307,6 +355,38 @@ def _aggregate_results(
     return _results_from_rows(session_id, section=section)
 
 
+def _section_rank_key(item: Tuple[str, Dict[str, Any]]) -> Tuple[int, float, int, str]:
+    """Worst score first (None last), then worst status, then name."""
+    name, entry = item
+    score = entry.get("score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+        return (1, 0.0, -entry["worst_rank"], name)
+    return (0, float(score), -entry["worst_rank"], name)
+
+
+def _compared_count_sql(session_id: str) -> int:
+    """Number of MATCH result rows (compared benches) of the session."""
+    conn = db.get_connection()
+    try:
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM results WHERE session_id = ? "
+                "AND json_extract(data, '$.type') = ?",
+                (session_id, _COMPARED_TYPE),
+            ).fetchone()
+            return int(row["n"])
+        except sqlite3.OperationalError:
+            count = 0
+            for raw in conn.execute(
+                "SELECT data FROM results WHERE session_id = ?", (session_id,)
+            ):
+                if json.loads(raw["data"]).get("type") == _COMPARED_TYPE:
+                    count += 1
+            return count
+    finally:
+        conn.close()
+
+
 def _section_compliance(
     session_id: str,
     section_name: str,
@@ -332,13 +412,16 @@ async def get_workflow_state(session_id: str, args: NoArgs) -> Dict[str, Any]:
     """Aggregate session state from SQL counts and small JSON columns."""
     status = db.get_process_status(session_id)
     n_results = db.get_results_count(session_id)
+    n_compared = _compared_count_sql(session_id) if n_results else 0
     sections = db.get_sections(session_id)
-    meshes = db.get_all_meshes(session_id)
+    meshes = db.get_all_meshes_with_local(session_id)
     design = next((m for m in meshes if m["type"] == "design"), None)
     topo = next((m for m in meshes if m["type"] == "topo"), None)
     return {
         "n_sections": len(sections),
         "n_results": n_results,
+        "n_compared_benches": n_compared,
+        "counts_meaning": _COUNTS_MEANING_RESULTS,
         "process_status": status["status"],
         "has_design_mesh": design is not None,
         "has_topo_mesh": topo is not None,
@@ -355,7 +438,7 @@ async def get_workflow_state(session_id: str, args: NoArgs) -> Dict[str, Any]:
 
 async def list_meshes(session_id: str, args: NoArgs) -> Dict[str, Any]:
     """List the session's persisted mesh rows without BLOB data."""
-    meshes = db.get_all_meshes(session_id)
+    meshes = db.get_all_meshes_with_local(session_id)
     return {
         "n_meshes": len(meshes),
         "meshes": [_mesh_summary(row) for row in meshes],
@@ -364,7 +447,7 @@ async def list_meshes(session_id: str, args: NoArgs) -> Dict[str, Any]:
 
 async def get_mesh_info(session_id: str, args: MeshIdArgs) -> Dict[str, Any]:
     """Compact info for one mesh; scoped to the session for isolation."""
-    meshes = db.get_all_meshes(session_id)
+    meshes = db.get_all_meshes_with_local(session_id)
     row = next((m for m in meshes if m["id"] == args.mesh_id), None)
     if row is None:
         return {"found": False, "mesh_id": args.mesh_id}
@@ -400,12 +483,16 @@ async def list_sections(session_id: str, args: NoArgs) -> Dict[str, Any]:
 
 
 async def get_results_summary(session_id: str, args: NoArgs) -> Dict[str, Any]:
-    """Aggregate comparison results: counts per status, sector and section."""
+    """Aggregate comparison results: counts per status, sector and section.
+
+    ``pct_by_parameter`` and ``n_truncated_berm_design`` use the same helpers
+    and inputs as ``query_results`` without filters (F07).
+    """
+    from api.routers.process import _filter_comparisons
+    from api.routers.settings import _merged_settings_sync
+
     counters, sections = _aggregate_results(session_id)
-    ranked = sorted(
-        sections.items(),
-        key=lambda item: (-item[1]["worst_rank"], item[0]),
-    )
+    ranked = sorted(sections.items(), key=_section_rank_key)
     shown = ranked[:_MAX_SECTION_ENTRIES]
     scores = [
         entry["score"]
@@ -419,9 +506,18 @@ async def get_results_summary(session_id: str, args: NoArgs) -> Dict[str, Any]:
             "min": round(min(scores), 1),
             "max": round(max(scores), 1),
         }
+    rows = await _run_off_loop(db.get_results, session_id)
+    unfiltered = _filter_comparisons(rows, None, None, None, None)
+    merged = await _run_off_loop(_merged_settings_sync, session_id)
     section_status = counters["section_status"]
     return {
         "n_results": sum(section_status.values()),
+        "n_compared_benches": counters["type"].get(_COMPARED_TYPE, 0),
+        "n_truncated_berm_design": _count_truncated_berm_design(
+            unfiltered, _session_berm_min(merged)
+        ),
+        "pct_by_parameter": _pct_by_parameter(unfiltered),
+        "counts_meaning": _COUNTS_MEANING_RESULTS,
         "by_section_status": {_json_key(k): v for k, v in section_status.items()},
         "by_type": {_json_key(k): v for k, v in counters["type"].items()},
         "by_sector": {_json_key(k): v for k, v in counters["sector"].items()},
@@ -433,6 +529,7 @@ async def get_results_summary(session_id: str, args: NoArgs) -> Dict[str, Any]:
         "n_sections": len(sections),
         "sections_shown": len(shown),
         "sections_truncated": len(shown) < len(ranked),
+        "sections_order": _SECTIONS_ORDER,
         "sections": [
             {
                 "name": name,
@@ -444,6 +541,162 @@ async def get_results_summary(session_id: str, args: NoArgs) -> Dict[str, Any]:
         ],
         "section_score": score_stats,
     }
+
+
+def _settings_view(merged: Dict[str, Any]) -> Dict[str, Any]:
+    """Project merged settings onto the agent payload, critical keys first."""
+    raw_tolerances = merged.get("tolerances") or {}
+    tolerances: Dict[str, Any] = {}
+    for key, unit in _TOLERANCE_UNITS.items():
+        entry = raw_tolerances.get(key)
+        bounds = (
+            {bound: entry[bound] for bound in _TOLERANCE_BOUND_KEYS if bound in entry}
+            if isinstance(entry, dict)
+            else {}
+        )
+        tolerances[key] = {**bounds, "unit": unit}
+    payload: Dict[str, Any] = {
+        "ok": True,
+        "tolerances": tolerances,
+        "classification_rules": dict(_CLASSIFICATION_RULES),
+    }
+    raw_process = merged.get("process")
+    if not isinstance(raw_process, dict):  # None or a corrupt saved block: nothing to project
+        raw_process = {}
+    process = {key: raw_process[key] for key in _PROCESS_SETTING_KEYS if key in raw_process}
+    if process:
+        payload["process"] = process
+    raw_blast = merged.get("blast") or {}
+    blast = {key: raw_blast[key] for key in _BLAST_SETTING_KEYS if key in raw_blast}
+    if blast:
+        payload["blast"] = blast
+    return payload
+
+
+async def get_settings(session_id: str, args: NoArgs) -> Dict[str, Any]:
+    """Detection settings and compliance tolerances, as ``GET /settings`` merges them.
+
+    Reuses the router's ``_merged_settings_sync`` so the agent and the REST
+    endpoint cannot drift. Only the tolerance bounds, the process knobs and
+    the two blast tunables are projected; hole lists never leave the database.
+    """
+    from api.routers.settings import _merged_settings_sync
+
+    merged = await _run_off_loop(_merged_settings_sync, session_id)
+    return _settings_view(merged)
+
+
+_DH_CATEGORIES = {
+    "within_tolerance": "dentro de tolerancia",
+    "underbreak_minor": "leve",
+    "underbreak_moderate": "moderado",
+    "underbreak_severe": "severo",
+    "overbreak_minor": "leve",
+    "overbreak_moderate": "moderado",
+    "overbreak_severe": "severo",
+}
+_DH_STATUSES = {
+    "missing": "Sin cruce único",
+    "ambiguous": "Cruce ambiguo",
+    "horizontal_segment": "Tramo horizontal",
+}
+
+
+def _finite_number(value: Any) -> Optional[float]:
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ):
+        return value
+    return None
+
+
+def _horizontal_deviation_digest(hd: Optional[dict]) -> dict:
+    if not isinstance(hd, dict):
+        return {"available": False, "reason": "perfil de diseño o topografía no disponible"}
+    points = hd.get("points") or []
+    counts = Counter(p.get("category", "") for p in points)
+    original = hd.get("summary") or {}
+    source_thresholds = hd.get("thresholds") or {}
+    thresholds = {
+        k: _finite_number(source_thresholds.get(k))
+        for k in ("within", "moderate", "severe")
+    }
+    def label(value: Optional[float]) -> str:
+        return str(value).replace(".", ",") if value is not None else "?"
+
+    within, moderate, severe = (
+        label(thresholds[k]) for k in ("within", "moderate", "severe")
+    )
+    rows = []
+    samples = sorted(
+        hd.get("samples") or [],
+        key=lambda s: (s.get("design_bench_num") or 0, s.get("height_above_toe") or 0),
+    )
+    for sample in samples:
+        bench = sample.get("design_bench_num")
+        deviation = _finite_number(sample.get("deviation"))
+        height = _finite_number(sample.get("height_above_toe"))
+        if deviation is None:
+            value = None
+            meaning = "sin medición"
+            severity = _DH_STATUSES.get(sample.get("status"), "Sin medición")
+        else:
+            value = round(deviation, 2)
+            meaning = (
+                "faltante" if deviation < 0 else
+                "sobreexcavación" if deviation > 0 else "sin desviación"
+            )
+            severity = _DH_CATEGORIES.get(sample.get("category"), "sin clasificar")
+        rows.append([bench, round(height, 1) if height is not None else None,
+                     value, meaning, severity])
+    maximum = _finite_number(original.get("max_abs_deviation"))
+    return {
+        "available": True,
+        "convention": (
+            "dH: desplazamiento horizontal de la cara real vs diseño a igual cota. "
+            "Negativo = FALTANTE (cara real delante del diseño, roca por excavar). "
+            "Positivo = SOBREEXCAVACIÓN (cara real detrás del diseño, dentro del macizo)."
+        ),
+        "unit": "m",
+        "thresholds_m": thresholds,
+        "severity_ranges": (
+            f"dentro de tolerancia ≤{within} m; leve {within}–{moderate} m; "
+            f"moderado {moderate}–{severe} m; severo >{severe} m"
+        ),
+        "summary": {
+            "scope": "vértices de la topografía sobre caras de diseño",
+            "measured": _finite_number(original.get("measured")),
+            "total": _finite_number(original.get("total")),
+            "within_percent": _finite_number(original.get("within_percent")),
+            "max_abs_m": round(maximum, 2) if maximum is not None else None,
+            "n_faltante": sum(v for k, v in counts.items() if k.startswith("underbreak_")),
+            "n_sobreexcavacion": sum(v for k, v in counts.items() if k.startswith("overbreak_")),
+            "n_dentro_tolerancia": counts["within_tolerance"],
+        },
+        "benches_total": len({row[0] for row in rows}),
+        "samples_total": len(samples),
+        "rows_shown": len(rows),
+        "truncated": False,
+        "columns": ["bench", "h_m", "dH_m", "meaning", "severity"],
+        "columns_note": "severity: dentro de tolerancia/leve/moderado/severo; en filas sin medición contiene el motivo",
+        "rows": rows,
+    }
+
+
+def _fit_profile_deviation(payload: dict) -> dict:
+    digest = payload["horizontal_deviation"]
+    if digest.get("available"):
+        from core.ai_v2.agent.loop import _dumps_safe
+
+        while digest["rows"] and len(_dumps_safe(payload)) > 4000:
+            last_bench = digest["rows"][-1][0]
+            while digest["rows"] and digest["rows"][-1][0] == last_bench:
+                digest["rows"].pop()
+            digest["rows_shown"] = len(digest["rows"])
+            digest["truncated"] = True
+    return payload
 
 
 async def get_profile(session_id: str, args: SectionIdArgs) -> Dict[str, Any]:
@@ -460,6 +713,14 @@ async def get_profile(session_id: str, args: SectionIdArgs) -> Dict[str, Any]:
     try:
         payload = await _run_off_loop(_build_profile_payload_sync, session_id, sections[index])
     except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict) and detail.get("code") == "topo_profiles_missing":
+            return {
+                "found": False,
+                "section_id": args.section_id,
+                "error": "topo_profiles_missing",
+                "missing": [str(name) for name in detail.get("missing") or []],
+            }
         return {
             "found": False,
             "section_id": args.section_id,
@@ -470,7 +731,7 @@ async def get_profile(session_id: str, args: SectionIdArgs) -> Dict[str, Any]:
     warnings = payload.get("profile_warnings") or {}
     design_points = len((payload.get("design") or {}).get("distances", []))
     topo_points = len((payload.get("topo") or {}).get("distances", []))
-    return {
+    return _fit_profile_deviation({
         "found": True,
         "section_id": args.section_id,
         "name": payload.get("section_name"),
@@ -487,7 +748,8 @@ async def get_profile(session_id: str, args: SectionIdArgs) -> Dict[str, Any]:
         "n_warnings_topo": len(warnings.get("topo") or []),
         "worst_status": compliance["worst_status"],
         "section_score": compliance["section_score"],
-    }
+        "horizontal_deviation": _horizontal_deviation_digest(payload.get("horizontal_deviation")),
+    })
 
 
 def _dashboard_weighted_score_sync(
@@ -627,6 +889,496 @@ async def get_proposed_compliance(session_id: str, args: AchievementFilterArgs) 
     return out
 
 
+_BLAST_NO_DATA_MESSAGE = "La sesión no tiene pozos de tronadura cargados."
+_BLAST_NO_RESULTS_MESSAGE = (
+    "No hay resultados de conciliación: ejecuta el procesamiento antes de correlacionar la tronadura."
+)
+_BLAST_FAILED_MESSAGE = "No se pudo calcular la tronadura para esta sesión."
+_BLAST_UNKNOWN_POLICY = "Explosivo desconocido: sin energía, nunca se asume ANFO"
+_BLAST_DENSITY_UNIT = "t/m³"
+_BLAST_DENSITY_SAVED_SOURCE = "settings.blast.rock_density_tm3"
+_BLAST_DENSITY_DEFAULT_SOURCE = "core.config default"
+_BLAST_BENCH_UNIT = "m"
+_BLAST_METRE_UNIT = "m"
+_BLAST_MAX_WARNINGS = 10
+_BLAST_PAYLOAD_BUDGET = 3900
+_BLAST_PF_UNIT = "g/t"
+_BLAST_ENERGY_UNIT = "fracción 0–1"
+_BLAST_KG_UNIT = "kg"
+_BLAST_FIT_MIN_SAMPLES = 5
+_BLAST_MAX_POINTS = 12
+
+
+def _finite_positive(value: Any) -> Optional[float]:
+    """Return ``value`` as a float when it is a finite number above zero."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if math.isfinite(number) and number > 0.0:
+        return number
+    return None
+
+
+def _blast_density(settings: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """Rock density exactly as the correlation pipeline receives it.
+
+    ``GET /process/blast-correlation`` forwards ``blast.rock_density_tm3``
+    unchanged (``api/routers/process.py:1401-1409``). A stored finite positive
+    value is used and reported SAVED. An absent value makes the core fall back
+    to ``core.config`` BLAST (DEFAULT, ``MISSING_DENSITY``). A present but
+    unusable value (zero, negative, non-numeric) yields a PF that is NaN, so it
+    is reported INVALID with no value.
+    """
+    from core.config import BLAST
+
+    default = float(BLAST.rock_density_tm3)
+    blast = settings.get("blast")
+    raw = blast.get("rock_density_tm3") if isinstance(blast, dict) else None
+    if raw is None:
+        return (
+            {
+                "value": default,
+                "unit": _BLAST_DENSITY_UNIT,
+                "status": "DEFAULT",
+                "source": _BLAST_DENSITY_DEFAULT_SOURCE,
+            },
+            ["MISSING_DENSITY"],
+        )
+    stored = _finite_positive(raw)
+    if stored is None:
+        return (
+            {
+                "value": None,
+                "unit": _BLAST_DENSITY_UNIT,
+                "status": "INVALID",
+                "source": _BLAST_DENSITY_SAVED_SOURCE,
+            },
+            ["INVALID_DENSITY", "MISSING_DENSITY"],
+        )
+    density = {
+        "value": stored,
+        "unit": _BLAST_DENSITY_UNIT,
+        "status": "SAVED",
+        "source": _BLAST_DENSITY_SAVED_SOURCE,
+    }
+    return density, (["DENSITY_EQUALS_DEFAULT"] if stored == default else [])
+
+
+def _sector_density_sectors(settings: Dict[str, Any]) -> Tuple[set, bool]:
+    """Sectors with a saved per-sector density, and whether any override exists."""
+    blast = settings.get("blast")
+    raw = blast.get("sector_density") if isinstance(blast, dict) else None
+    if not isinstance(raw, dict) or not raw:
+        return set(), False
+    sectors = {str(sector) for sector, rho in raw.items() if _finite_positive(rho) is not None}
+    return sectors, True
+
+
+def _blast_bench_height(holes: List[Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """Bench height from the per-hole event attributes, read-only."""
+    values = set()
+    statuses = set()
+    sources = set()
+    confirmed = True
+    for hole in holes:
+        record = hole if isinstance(hole, dict) else {}
+        value = _finite_positive(record.get("bench_height_m"))
+        if value is None:
+            statuses.add("MISSING")
+            confirmed = False
+            continue
+        values.add(value)
+        status = record.get("bench_height_status")
+        statuses.add(status if isinstance(status, str) else "MISSING")
+        source = record.get("bench_height_source")
+        sources.add(source if isinstance(source, str) else "")
+        if record.get("bench_height_user_confirmed") is not True or record.get("bench_height_assumption_flag") is True:
+            confirmed = False
+    warnings: List[str] = []
+    if "MISSING" in statuses:
+        warnings.append("MISSING_BENCH_HEIGHT")
+    if len(values) > 1:
+        warnings.append("MIXED_BENCH_HEIGHT")
+    if not values:
+        return {
+            "value": None,
+            "unit": _BLAST_BENCH_UNIT,
+            "status": "MISSING",
+            "source": "",
+            "user_confirmed": False,
+        }, warnings
+    single_value = len(values) == 1
+    bench = {
+        "value": next(iter(values)) if single_value else None,
+        "unit": _BLAST_BENCH_UNIT,
+        "status": next(iter(statuses)) if single_value and len(statuses) == 1 else "MIXED",
+        "source": next(iter(sources)) if len(sources) == 1 else "MIXED",
+        "user_confirmed": confirmed and single_value,
+    }
+    return bench, warnings
+
+
+def _blast_summary_sync(session_id: str) -> Dict[str, Any]:
+    """Compact, audited digest of the session's holes (runs off the event loop)."""
+    from api.routers.blast import blast_summary_payload
+
+    settings = db.get_settings(session_id) or {}
+    holes = settings.get("blast_holes")
+    if not isinstance(holes, list) or not holes:
+        return {"ok": False, "error": "no_blast_data", "message": _BLAST_NO_DATA_MESSAGE}
+    report = blast_summary_payload(settings)
+    density, density_warnings = _blast_density(settings)
+    bench, bench_warnings = _blast_bench_height(holes)
+    geometry = settings.get("geometry_configuration")
+    geometry = geometry if isinstance(geometry, dict) else {}
+    explosive_counts: Counter = Counter(
+        hole.get("explosive_status") if isinstance(hole, dict) else None for hole in holes
+    )
+    unknown_holes = sum(explosive_counts[key] for key in (None, "", "UNKNOWN"))
+    consolidation = report.get("consolidation_report") or {}
+    conflicts = consolidation.get("conflicts")
+    footprint = report.get("footprint_report") or {}
+    codes: List[str] = list(density_warnings)
+    codes.extend(bench_warnings)
+    for entry in settings.get("event_warnings") or []:
+        code = entry.get("warning_code") if isinstance(entry, dict) else None
+        if isinstance(code, str) and code and code not in codes:
+            codes.append(code)
+    return {
+        "ok": True,
+        "data_status": report.get("data_status"),
+        "n_holes": report.get("n_holes"),
+        "rock_density": density,
+        "bench_height": bench,
+        "inclination": {
+            "convention": geometry.get("inclination_convention"),
+            "sign": geometry.get("inclination_sign_convention"),
+            "unit": geometry.get("inclination_unit"),
+            "user_confirmed": geometry.get("geometry_user_confirmed") is True,
+        },
+        "explosives": {
+            "unknown_holes": unknown_holes,
+            "unvalidated_reference_holes": explosive_counts.get("UNVALIDATED_REFERENCE", 0),
+            "unknown_policy": _BLAST_UNKNOWN_POLICY,
+        },
+        "dedup": {
+            "rows_in": consolidation.get("rows_in"),
+            "exact_copies_removed": consolidation.get("exact_copies_removed"),
+            "holes_with_decks": consolidation.get("holes_with_decks"),
+            "conflicts": len(conflicts) if isinstance(conflicts, list) else None,
+        },
+        "footprint": {
+            "mode": footprint.get("mode"),
+            "n_estimated": footprint.get("n_estimated"),
+            "n_user": footprint.get("n_user"),
+            "n_missing": footprint.get("n_missing"),
+        },
+        "warnings": codes[:_BLAST_MAX_WARNINGS],
+    }
+
+
+async def get_blast_summary(session_id: str, args: NoArgs) -> Dict[str, Any]:
+    """Blast digest over the shared settings blob, bounded by the blast slots."""
+    from api._async_db import run_blast_limited
+
+    return await run_blast_limited(_blast_summary_sync, session_id)
+
+
+def _round_or_none(value: Any, digits: int) -> Optional[float]:
+    """Round a finite number for output; NaN, None and non-numbers become None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(number, digits) if math.isfinite(number) else None
+
+
+def _json_bytes(payload: Any) -> int:
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _blast_tolerance(requested: Optional[float]) -> Dict[str, Any]:
+    """Inclusion radius actually applied by the REST helpers, with its origin."""
+    from core.config import DEFAULTS
+
+    if requested is None:
+        return {
+            "value": float(DEFAULTS.blast_correlation_radius_m),
+            "unit": _BLAST_METRE_UNIT,
+            "status": "DEFAULT",
+            "source": "core.config DEFAULTS.blast_correlation_radius_m",
+        }
+    return {
+        "value": float(requested),
+        "unit": _BLAST_METRE_UNIT,
+        "status": "REQUESTED",
+        "source": "tool arg",
+    }
+
+
+def _density_context(settings: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str], set]:
+    density, warnings = _blast_density(settings)
+    sector_sectors, overridden = _sector_density_sectors(settings)
+    if overridden:
+        warnings = warnings + ["SECTOR_DENSITY_OVERRIDE"]
+    return density, warnings, sector_sectors
+
+
+def _pf_density_status(density: Dict[str, Any], sector_sectors: set) -> str:
+    status = density["status"]
+    if status == "SAVED":
+        return "RHO_SAVED"
+    if status == "INVALID":
+        return "RHO_INVALID"
+    return "RHO_MIXED" if sector_sectors else "RHO_DEFAULT"
+
+
+def _voronoi_row_status(row: Any, density_saved: bool, sector_sectors: set) -> str:
+    """Per-section Voronoi status; never VALID unless the row's density was saved.
+
+    With the density not user-provided the value is MISSING_DENSITY, followed by
+    any other blocking status the REST row reports (for example MISSING_FOOTPRINT).
+    """
+    if int(row.num_wells) == 0:
+        return "NO_DATA"
+    counts = row.pf_voronoi_bench_status_counts or {}
+    if density_saved or row.sector in sector_sectors:
+        if not counts:
+            return "NO_DATA"
+        ordered = sorted(counts.items(), key=lambda item: (-int(item[1]), str(item[0])))
+        return ",".join(f"{key}:{int(value)}" for key, value in ordered)
+    others = sorted({str(key) for key in counts} - {"VALID", "MISSING_DENSITY"})
+    return ",".join(["MISSING_DENSITY", *others])
+
+
+def _correlation_row(row: Any, density_saved: bool, sector_sectors: set) -> Dict[str, Any]:
+    return {
+        "section": row.section_name,
+        "wells": int(row.num_wells),
+        "kg": _round_or_none(row.total_kg, 1),
+        "pf_g_per_ton": _round_or_none(row.pf_g_per_ton_avg, 1),
+        "pf_voronoi_g_per_ton": _round_or_none(row.pf_voronoi_bench_g_per_ton_section, 1),
+        "pf_voronoi_status": _voronoi_row_status(row, density_saved, sector_sectors),
+        "energy_coverage_fraction": _round_or_none(row.energy_coverage_kg_fraction, 3),
+        "over_break": _round_or_none(row.avg_over_break, 2),
+        "under_break": _round_or_none(row.avg_under_break, 2),
+    }
+
+
+def _correlation_digest(response: Any, settings: Dict[str, Any], requested_tolerance: Optional[float]) -> Dict[str, Any]:
+    density, density_warnings, sector_sectors = _density_context(settings)
+    density_saved = density["status"] == "SAVED"
+    rows = sorted(response.rows, key=lambda row: (-int(row.num_wells), row.section_name))
+    wells_total = sum(int(row.num_wells) for row in rows)
+    kg_known = all(row.total_kg is not None for row in rows)
+    warnings = list(density_warnings)
+    if rows and wells_total == 0:
+        warnings.append("NO_HOLES_IN_TOLERANCE")
+    base: Dict[str, Any] = {
+        "ok": True,
+        "data_status": response.data_status,
+        "tolerance": _blast_tolerance(requested_tolerance),
+        "magnitudes": {
+            "rock_density": density,
+            "pf_g_per_ton": {
+                "unit": _BLAST_PF_UNIT,
+                "status": _pf_density_status(density, sector_sectors),
+                "source": "section mean of 1000*kg/(B*S*H*rho); B*S from design columns or knn proxy",
+            },
+            "pf_voronoi_g_per_ton": {
+                "unit": _BLAST_PF_UNIT,
+                "status": "PER_SECTION" if density_saved else "MISSING_DENSITY",
+                "source": "section value of 1000*kg/(voronoi_area*bench_height*rho)",
+            },
+            "energy_coverage_fraction": {
+                "unit": _BLAST_ENERGY_UNIT,
+                "status": "PER_SECTION",
+                "source": "kg-weighted share with known explosive energy; UNKNOWN explosives are not covered",
+            },
+            "over_break": {
+                "unit": _BLAST_METRE_UNIT,
+                "status": "PER_SECTION",
+                "source": "mean of positive delta_crest (delta_toe without crest); positive = over-excavation; null without comparison rows",
+            },
+            "under_break": {
+                "unit": _BLAST_METRE_UNIT,
+                "status": "PER_SECTION",
+                "source": "mean of negative deltas; negative = debt",
+            },
+            "kg": {
+                "unit": _BLAST_KG_UNIT,
+                "status": "PER_SECTION",
+                "source": "sum of projected hole charges; null when any charge is unknown",
+            },
+        },
+        "warnings": warnings[:_BLAST_MAX_WARNINGS],
+        "n_sections": int(response.n_sections),
+        "n_sections_with_holes": sum(1 for row in rows if int(row.num_wells) > 0),
+        "wells_total": wells_total,
+        "kg_total": round(sum(float(row.total_kg) for row in rows), 1) if kg_known else None,
+        "temporal_filter": {
+            key: value for key, value in (response.temporal_filter or {}).items() if key != "policy"
+        },
+        "rows": [],
+        "rows_omitted": len(rows),
+    }
+    shown: List[Dict[str, Any]] = []
+    for row in rows:
+        entry = _correlation_row(row, density_saved, sector_sectors)
+        candidate = dict(base, rows=shown + [entry], rows_omitted=len(rows) - len(shown) - 1)
+        if _json_bytes(candidate) > _BLAST_PAYLOAD_BUDGET:
+            break
+        shown.append(entry)
+    base["rows"] = shown
+    base["rows_omitted"] = len(rows) - len(shown)
+    return base
+
+
+def _damage_fit_status(fit: Any, points: List[Any]) -> Tuple[str, Optional[float]]:
+    """Fit status and rounded p-value of the PF↔damage model.
+
+    ``FIT`` when the REST helper returned a fit. Without one, fewer than
+    ``_BLAST_FIT_MIN_SAMPLES`` points is ``INSUFFICIENT_SAMPLES``; enough points
+    with no significant fit is ``NOT_SIGNIFICANT``, and its p-value comes from
+    the core fit over the same samples.
+    """
+    from core.blast_model import fit_powder_factor_damage_model
+
+    if fit is not None:
+        return "FIT", _round_or_none(fit.p_value, 4)
+    if len(points) < _BLAST_FIT_MIN_SAMPLES:
+        return "INSUFFICIENT_SAMPLES", None
+    model = fit_powder_factor_damage_model(
+        np.asarray([point.pf_g_per_ton for point in points], dtype=float),
+        np.asarray([point.over_break for point in points], dtype=float),
+        min_samples=_BLAST_FIT_MIN_SAMPLES,
+    )
+    return "NOT_SIGNIFICANT", _round_or_none(model["p_value"], 4)
+
+
+def _damage_digest(response: Any, settings: Dict[str, Any], requested_tolerance: Optional[float]) -> Dict[str, Any]:
+    density, density_warnings, sector_sectors = _density_context(settings)
+    points = list(response.points)
+    fit = response.fit
+    warnings = list(density_warnings)
+    if not points:
+        warnings.append("NO_DAMAGE_POINTS")
+    fit_payload = None
+    if fit is not None:
+        fit_payload = {
+            "beta0_m": fit.beta0,
+            "beta1_m_per_gt": fit.beta1,
+            "r_squared": fit.r_squared,
+            "p_value": fit.p_value,
+            "n": fit.n,
+            "confidence": fit.confidence,
+            "ci_beta1_low_m_per_gt": fit.ci_beta1_low,
+            "ci_beta1_high_m_per_gt": fit.ci_beta1_high,
+        }
+    fit_status, p_value = _damage_fit_status(fit, points)
+    base: Dict[str, Any] = {
+        "ok": True,
+        "data_status": response.data_status,
+        "fit_status": fit_status,
+        "n": len(points),
+        "p_value": p_value,
+        "n_points": len(points),
+        "min_samples": _BLAST_FIT_MIN_SAMPLES,
+        "tolerance": _blast_tolerance(requested_tolerance),
+        "magnitudes": {
+            "rock_density": density,
+            "pf_g_per_ton": {
+                "unit": _BLAST_PF_UNIT,
+                "status": _pf_density_status(density, sector_sectors),
+                "source": "section mean of 1000*kg/(B*S*H*rho); x of the fit",
+            },
+            "over_break": {
+                "unit": _BLAST_METRE_UNIT,
+                "status": "PER_SECTION",
+                "source": "mean of positive delta_crest per section; y of the fit",
+            },
+        },
+        "fit": fit_payload,
+        "temporal_filter": {
+            key: value for key, value in (response.temporal_filter or {}).items() if key != "policy"
+        },
+        "warnings": warnings[:_BLAST_MAX_WARNINGS],
+        "points": [],
+        "points_omitted": len(points),
+    }
+    shown: List[Dict[str, Any]] = []
+    for point in points[:_BLAST_MAX_POINTS]:
+        entry = {
+            "section": point.section_name,
+            "pf_g_per_ton": _round_or_none(point.pf_g_per_ton, 1),
+            "over_break": _round_or_none(point.over_break, 2),
+        }
+        candidate = dict(base, points=shown + [entry], points_omitted=len(points) - len(shown) - 1)
+        if _json_bytes(candidate) > _BLAST_PAYLOAD_BUDGET:
+            break
+        shown.append(entry)
+    base["points"] = shown
+    base["points_omitted"] = len(points) - len(shown)
+    return base
+
+
+def _blast_results_guard(session_id: str) -> Optional[Dict[str, Any]]:
+    """Shared precondition of both blast digests: holes, then sections and results."""
+    settings = db.get_settings(session_id) or {}
+    holes = settings.get("blast_holes")
+    if not isinstance(holes, list) or not holes:
+        return {"ok": False, "error": "no_blast_data", "message": _BLAST_NO_DATA_MESSAGE}
+    if not db.get_sections(session_id) or db.get_results_count(session_id) < 1:
+        return {"ok": False, "error": "no_results", "message": _BLAST_NO_RESULTS_MESSAGE}
+    return None
+
+
+def _blast_correlation_sync(session_id: str, tolerance: Optional[float], survey_date: Optional[date]) -> Dict[str, Any]:
+    from api.routers.process import _build_blast_correlation_sync
+
+    guard = _blast_results_guard(session_id)
+    if guard is not None:
+        return guard
+    settings = db.get_settings(session_id) or {}
+    response = _build_blast_correlation_sync(session_id, tolerance, survey_date)
+    return _correlation_digest(response, settings, tolerance)
+
+
+def _blast_damage_sync(session_id: str, tolerance: Optional[float], survey_date: Optional[date]) -> Dict[str, Any]:
+    from api.routers.process import _build_damage_model_sync
+
+    guard = _blast_results_guard(session_id)
+    if guard is not None:
+        return guard
+    settings = db.get_settings(session_id) or {}
+    response = _build_damage_model_sync(session_id, tolerance, survey_date)
+    return _damage_digest(response, settings, tolerance)
+
+
+async def get_blast_correlation(session_id: str, args: BlastCorrelationArgs) -> Dict[str, Any]:
+    """Per-section blast↔geotech digest from ``GET /process/blast-correlation``."""
+    from api._async_db import run_blast_limited
+
+    try:
+        return await run_blast_limited(_blast_correlation_sync, session_id, args.tolerance, args.survey_date)
+    except Exception:
+        _logger.exception("Agent blast correlation failed")
+        return {"ok": False, "error": "blast_failed", "message": _BLAST_FAILED_MESSAGE}
+
+
+async def get_blast_damage_model(session_id: str, args: BlastDamageArgs) -> Dict[str, Any]:
+    """Over-break versus PF fit digest from the damage-model REST helper."""
+    from api._async_db import run_blast_limited
+
+    try:
+        return await run_blast_limited(_blast_damage_sync, session_id, args.tolerance, args.survey_date)
+    except Exception:
+        _logger.exception("Agent blast damage model failed")
+        return {"ok": False, "error": "blast_failed", "message": _BLAST_FAILED_MESSAGE}
+
+
 _PAYLOAD_LIST_FLOORS = (("sections", 8), ("levels", 12), ("rows", 10))
 
 
@@ -635,36 +1387,82 @@ def _payload_size(payload: Dict[str, Any]) -> int:
 
 
 def _fit_query_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Iteratively trim bulky lists until the payload fits the byte budget.
-
-    Priority order: drop ``weighted_score.by_section`` first, then halve
-    ``sections`` / ``levels`` / ``rows`` in turn (floors 8 / 12 / 10),
-    re-measuring after every step and stopping as soon as the payload
-    fits. ``weighted_score`` (without ``by_section``), ``pct_by_parameter``
-    and ``status_by_parameter`` are never removed: an oversized payload is
-    better than losing the score the model must answer with.
-    """
-    if _payload_size(payload) < _MAX_PAYLOAD_BYTES:
+    """Fit the observation, preserving nominal levels ahead of detail lists."""
+    limit = min(_MAX_PAYLOAD_BYTES, 4000)
+    if _payload_size(payload) < limit:
         return payload
-
     weighted = payload.get("weighted_score")
     if isinstance(weighted, dict):
         weighted.pop("by_section", None)
-        if _payload_size(payload) < _MAX_PAYLOAD_BYTES:
-            return payload
-
-    progress = True
-    while _payload_size(payload) >= _MAX_PAYLOAD_BYTES and progress:
-        progress = False
-        for key, floor in _PAYLOAD_LIST_FLOORS:
-            entries = payload.get(key)
-            if not isinstance(entries, list) or len(entries) <= floor:
-                continue
-            payload[key] = entries[: max(floor, len(entries) // 2)]
-            progress = True
-            if _payload_size(payload) < _MAX_PAYLOAD_BYTES:
-                return payload
+    for key in ("levels", "rows", "sections"):
+        entries = payload.get(key)
+        while isinstance(entries, list) and entries and _payload_size(payload) >= limit:
+            entries.pop()
+            if key == "levels":
+                payload["levels_truncated"] = True
+    nominal = payload.get("nominal_levels", {})
+    while _payload_size(payload) >= limit and nominal:
+        sector = next(reversed(nominal))
+        entries = nominal[sector]
+        if entries:
+            entries.pop()
+        if not entries:
+            del nominal[sector]
+        payload["nominal_levels_truncated"] = True
+    for key in ("filters", "by_type", "by_section_status", "status_by_parameter", "pct_by_parameter"):
+        value = payload.get(key)
+        while isinstance(value, dict) and value and _payload_size(payload) >= limit:
+            value.pop(next(reversed(value)))
     return payload
+
+
+def _session_berm_min(merged: Dict[str, Any]) -> float:
+    """Session minimum berm: the stored tolerance, else the core default."""
+    tolerances = merged.get("tolerances") or {}
+    berm = tolerances.get("berm_width") or {}
+    stored = _finite_number(berm.get("min"))
+    return float(stored if stored is not None else TOLERANCES.berm_width["min"])
+
+
+def _count_truncated_berm_design(rows: List[Dict[str, Any]], session_min: float) -> int:
+    """Compared rows whose design berm is below their minimum (Dashboard rule).
+
+    Mirrors ``isTruncatedBermDesign`` (web coverageSelectors.ts): a MATCH row
+    counts when its ``berm_design`` is a finite number below the row's own
+    finite ``berm_min``, or below ``session_min`` when the row has none.
+    """
+    count = 0
+    for row in rows:
+        if row.get("type") != _COMPARED_TYPE:
+            continue
+        design = _finite_number(row.get("berm_design"))
+        if design is None:
+            continue
+        threshold = _finite_number(row.get("berm_min"))
+        if threshold is None:
+            threshold = session_min
+        if design < threshold:
+            count += 1
+    return count
+
+
+def _pct_by_parameter(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Per-parameter percentages over the compared (MATCH) rows of ``rows``.
+
+    Shared by ``query_results`` and ``get_results_summary`` so both report the
+    same denominator; MISSING and EXTRA rows never enter it.
+    """
+    compared_counters: Dict[str, Counter] = {
+        status_field: Counter() for status_field in _PARAMETER_STATUS_FIELDS.values()
+    }
+    for row in rows:
+        if row.get("type") == _COMPARED_TYPE:
+            for status_field, compared in compared_counters.items():
+                compared[row.get(status_field)] += 1
+    return {
+        param: _pct_entry(compared_counters[status_field])
+        for param, status_field in _PARAMETER_STATUS_FIELDS.items()
+    }
 
 
 async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any]:
@@ -678,10 +1476,12 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
     dashboard's global weighted score (the UI figure) computed over the
     filtered rows so the model never has to compute it itself.
     ``pct_by_parameter`` returns
-    precomputed percentages over evaluable rows (statuses other than
-    ``-``, empty or None) so the model never has to compute them itself.
+    precomputed percentages over the evaluable compared benches (MATCH rows
+    whose status is not ``-``, empty or None) so the model never has to
+    compute them itself; MISSING and EXTRA rows never enter that denominator.
     """
     from api.routers.process import _filter_comparisons
+    from api.routers.settings import _merged_settings_sync
 
     rows = await _run_off_loop(db.get_results, session_id)
     unfiltered_count = len(rows)
@@ -697,6 +1497,8 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         filtered = [
             row for row in filtered if _json_key(row.get(status_field)) == args.status
         ]
+    merged = await _run_off_loop(_merged_settings_sync, session_id)
+    n_truncated_berm = _count_truncated_berm_design(filtered, _session_berm_min(merged))
 
     counters: Dict[str, Counter] = {field: Counter() for field in _ALL_FIELDS}
     sections: Dict[str, Dict[str, Any]] = {}
@@ -705,10 +1507,7 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         fields["section"] = row.get("section")
         fields["section_score"] = row.get("section_score")
         _absorb_row(fields, counters, sections)
-    ranked = sorted(
-        sections.items(),
-        key=lambda item: (-item[1]["worst_rank"], item[0]),
-    )
+    ranked = sorted(sections.items(), key=_section_rank_key)
     shown = ranked[:_MAX_SECTION_ENTRIES]
 
     level_counter: Counter = Counter()
@@ -720,6 +1519,21 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
             level_counter.items(), key=lambda item: _level_sort_key(item[0])
         )[:_MAX_LEVEL_ENTRIES]
     ]
+
+    nominal_levels: Dict[str, List[Dict[str, Any]]] = {}
+    for row in filtered:
+        if row.get("type") in BENCH_TYPES:
+            sector = row.get("sector")
+            name = "" if sector is None or not str(sector).strip() else str(sector)
+            nominal_levels.setdefault(name, [])
+    assignment = assign_nominal_levels(filtered)
+    for level in sorted(assignment.levels, key=lambda item: item.elevation, reverse=True):
+        nominal_levels.setdefault(level.sector, []).append({
+            "label": level.label,
+            "min": round(level.min_level, 1),
+            "max": round(level.max_level, 1),
+            "n": level.n_rows,
+        })
 
     rows_out: Optional[List[Dict[str, Any]]] = None
     if args.include_rows:
@@ -760,18 +1574,12 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
         "weighted_score": weighted_score,
         "n_total_rows": unfiltered_count,
         "n_matched_rows": len(filtered),
-        "filters": {
-            "sector": list(args.sector or []),
-            "section": list(args.section or []),
-            "level": list(args.level or []),
-            "bench": list(args.bench or []),
-            "parameter": args.parameter,
-            "status": args.status,
-        },
-        "pct_by_parameter": {
-            param: _pct_entry(counters[status_field])
-            for param, status_field in _PARAMETER_STATUS_FIELDS.items()
-        },
+        "n_compared_benches": counters["type"].get(_COMPARED_TYPE, 0),
+        "n_truncated_berm_design": n_truncated_berm,
+        "n_sections": len(ranked),
+        "counts_meaning": _COUNTS_MEANING_QUERY,
+        "sections_order": _SECTIONS_ORDER,
+        "pct_by_parameter": _pct_by_parameter(filtered),
         "status_by_parameter": {
             "height": {
                 _json_key(key): value
@@ -786,6 +1594,16 @@ async def query_results(session_id: str, args: ResultQueryArgs) -> Dict[str, Any
                 for key, value in counters["berm_status"].items()
             },
         },
+        "filters": {
+            "sector": list(args.sector or []),
+            "section": list(args.section or []),
+            "level": list(args.level or []),
+            "bench": list(args.bench or []),
+            "parameter": args.parameter,
+            "status": args.status,
+        },
+        "levels_truncated": len(level_counter) > _MAX_LEVEL_ENTRIES,
+        "nominal_levels": nominal_levels,
         "by_type": {_json_key(key): value for key, value in counters["type"].items()},
         "by_section_status": {
             _json_key(key): value for key, value in counters["section_status"].items()
@@ -813,10 +1631,14 @@ _HANDLERS: Dict[str, Handler] = {
     "get_mesh_info": get_mesh_info,
     "list_sections": list_sections,
     "get_results_summary": get_results_summary,
+    "get_settings": get_settings,
     "get_profile": get_profile,
     "get_design_achievement": get_design_achievement,
     "get_proposed_compliance": get_proposed_compliance,
     "query_results": query_results,
+    "get_blast_summary": get_blast_summary,
+    "get_blast_correlation": get_blast_correlation,
+    "get_blast_damage_model": get_blast_damage_model,
 }
 
 READ_HANDLERS: Dict[str, Handler] = {
@@ -828,11 +1650,13 @@ READ_HANDLERS: Dict[str, Handler] = {
 
 __all__ = [
     "READ_HANDLERS",
+    "get_blast_summary",
     "get_design_achievement",
     "get_mesh_info",
     "get_profile",
     "get_proposed_compliance",
     "get_results_summary",
+    "get_settings",
     "get_workflow_state",
     "list_meshes",
     "list_sections",

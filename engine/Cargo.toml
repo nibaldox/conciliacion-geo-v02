@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["topo-core", "topo-wasm"]
+
+# Perfil del artefacto wasm (como `probes/F0-navegador/rs_wb/Cargo.toml`).
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+panic = "abort"

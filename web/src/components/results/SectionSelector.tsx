@@ -2,6 +2,10 @@ import { useTranslation } from 'react-i18next';
 import { useSections } from '../../api/hooks';
 import { useSession } from '../../stores/session';
 
+function hasSector(sector: string | null | undefined): boolean {
+  return (sector ?? '').trim() !== '';
+}
+
 export function SectionSelector() {
   const { data: sections, isLoading } = useSections();
   const selectedSection = useSession((s) => s.selectedSection);
@@ -23,11 +27,16 @@ export function SectionSelector() {
         <option value="">{t('step4.section_select_default')}</option>
         {sections?.map((s) => (
           <option key={s.id} value={s.id}>
-            {t('step4.section_option', {
-              name: s.name,
-              azimuth: s.azimuth.toFixed(1),
-              sector: s.sector,
-            })}
+            {hasSector(s.sector)
+              ? t('step4.section_option', {
+                  name: s.name,
+                  azimuth: s.azimuth.toFixed(1),
+                  sector: s.sector,
+                })
+              : t('step4.section_option_no_sector', {
+                  name: s.name,
+                  azimuth: s.azimuth.toFixed(1),
+                })}
           </option>
         ))}
       </select>

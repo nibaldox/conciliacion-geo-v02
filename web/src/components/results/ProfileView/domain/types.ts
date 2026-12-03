@@ -73,6 +73,8 @@ export interface Bench {
   /** `true` if this bench exists in both design and topo. */
   readonly matched: boolean;
   readonly matchType?: 'MATCH' | 'MISSING' | 'EXTRA' | null;
+  /** Cota nominal del banco de diseño, recortada (p. ej. «3056»). `null` si no hay comparación MATCH con cota. */
+  readonly designLevel?: string | null;
   readonly deltaCrest: number | null;
   readonly deltaToe: number | null;
   readonly floorElevation?: number | null;

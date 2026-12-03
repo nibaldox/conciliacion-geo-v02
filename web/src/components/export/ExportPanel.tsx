@@ -12,9 +12,16 @@ import {
   type ExportProjectInfo,
   type ExportResult,
 } from '../../api/hooks';
+import { topoExportErrorKey } from '../../api/aiChat';
+import { isLocalMeshId } from '../../localTopo/contract';
 import { DEMO_MESH_IDS, useSession } from '../../stores/session';
 import { Button } from '../ui/Button';
 import { ExportLevelSelector } from './ExportLevelSelector';
+
+interface ExportPanelProps {
+  /** true: hay pozos persistidos. false o undefined (desconocido): se trata como sin pozos. El texto y el chip además exigen que el filtro de perfil incluya los pozos. */
+  hasBlastHoles?: boolean;
+}
 
 interface ExportForm {
   project: string;
@@ -40,6 +47,17 @@ interface ExportFormatRow {
   failed: boolean;
   errorLabel: string;
   onClick: () => void;
+}
+
+/**
+ * Clave i18n del motivo cuando el error decodificado trae
+ * `response.data.detail.code` (409 `topo_profiles_missing`, códigos de
+ * sincronización y del motor de la topografía local); `null` → aviso genérico del formato.
+ */
+function exportErrorReasonKey(error: unknown): string | null {
+  const detail = (error as { response?: { data?: { detail?: unknown } } } | null)?.response?.data?.detail;
+  if (!detail || typeof detail !== 'object') return null;
+  return topoExportErrorKey((detail as { code?: unknown }).code);
 }
 
 const PROFILE_FILTERS_STORAGE_KEY = 'profileView.filters';
@@ -124,7 +142,7 @@ function formatAppliedFilters(raw: string | null, translate: Translate): string 
   }
 }
 
-export function ExportPanel() {
+export function ExportPanel({ hasBlastHoles }: ExportPanelProps) {
   const { t } = useTranslation();
   const sessionFilters = useSession((s) => s.filters);
   const { designMeshId, topoMeshId } = useSession();
@@ -194,6 +212,9 @@ export function ExportPanel() {
     ...(hasLevelSelection ? { levelsBySector } : {}),
   };
 
+  // Solo se promete la hoja de pozos si hay pozos persistidos y la petición los incluye.
+  const blastIncluded = hasBlastHoles === true && exportFilters.showBlastHoles === true;
+
   const runExport = async (run: () => Promise<ExportResult | void>) => {
     if (exportsBlocked) return;
     setAppliedFilters(null);
@@ -229,15 +250,21 @@ export function ExportPanel() {
     exportDxf.isPending ||
     exportImages.isPending;
 
+  // Solo con topografía local; con ids de servidor el aviso genérico no cambia.
+  const errorLabelFor = (error: unknown, genericKey: string) =>
+    t((isLocalMeshId(topoMeshId) ? exportErrorReasonKey(error) : null) ?? genericKey);
+
   const formats: ExportFormatRow[] = [
     {
       id: 'excel',
       name: t('export.format_excel', { defaultValue: 'Excel' }),
-      description: t('export.format_excel_desc', { defaultValue: 'Léeme, Resumen, Bancos, Secciones, Sector-Nivel, Tronadura y Pozos' }),
+      description: blastIncluded
+        ? t('export.format_excel_desc', { defaultValue: 'Léeme, Resumen, Bancos, Secciones, Sector-Nivel, Tronadura y Pozos' })
+        : t('export.format_excel_desc_no_blast', { defaultValue: 'Léeme, Resumen, Bancos, Secciones y Sector-Nivel' }),
       actionLabel: t('export.excel'),
       pending: exportExcel.isPending,
       failed: exportExcel.isError,
-      errorLabel: t('export.error_excel'),
+      errorLabel: errorLabelFor(exportExcel.error, 'export.error_excel'),
       onClick: () => void runExport(() => exportExcel.mutateAsync(baseParams)),
     },
     {
@@ -247,7 +274,7 @@ export function ExportPanel() {
       actionLabel: t('export.word'),
       pending: exportWord.isPending,
       failed: exportWord.isError,
-      errorLabel: t('export.error_word'),
+      errorLabel: errorLabelFor(exportWord.error, 'export.error_word'),
       onClick: () => void runExport(() => exportWord.mutateAsync(baseParams)),
     },
     {
@@ -257,7 +284,7 @@ export function ExportPanel() {
       actionLabel: t('export.pdf'),
       pending: exportPdf.isPending,
       failed: exportPdf.isError,
-      errorLabel: t('export.error_pdf'),
+      errorLabel: errorLabelFor(exportPdf.error, 'export.error_pdf'),
       onClick: () => void runExport(() => exportPdf.mutateAsync(baseParams)),
     },
     {
@@ -267,7 +294,7 @@ export function ExportPanel() {
       actionLabel: t('export.dxf'),
       pending: exportDxf.isPending,
       failed: exportDxf.isError,
-      errorLabel: t('export.error_dxf'),
+      errorLabel: errorLabelFor(exportDxf.error, 'export.error_dxf'),
       onClick: () => { if (!exportsBlocked) exportDxf.mutate(); },
     },
     {
@@ -277,7 +304,7 @@ export function ExportPanel() {
       actionLabel: t('export.images'),
       pending: exportImages.isPending,
       failed: exportImages.isError,
-      errorLabel: t('export.error_images'),
+      errorLabel: errorLabelFor(exportImages.error, 'export.error_images'),
       onClick: () => void runExport(() => exportImages.mutateAsync({ filters: exportFilters })),
     },
   ];
@@ -307,12 +334,14 @@ export function ExportPanel() {
                 {isBenchFilterActive ? benchCount : t('export.all_benches')}
               </span>
             </span>
-            <span className="ui-chip">
-              {t('export.blast_tolerance_label')}:
-              <span data-testid="export-filter-blast-tolerance" className="tabular-nums text-text-primary">
-                {exportFilters.blastTolerance}m
+            {blastIncluded && (
+              <span className="ui-chip">
+                {t('export.blast_tolerance_label')}:
+                <span data-testid="export-filter-blast-tolerance" className="tabular-nums text-text-primary">
+                  {exportFilters.blastTolerance}m
+                </span>
               </span>
-            </span>
+            )}
           </div>
         </div>
 
@@ -370,6 +399,27 @@ export function ExportPanel() {
             </li>
           ))}
         </ul>
+
+        <p data-testid="export-project-info-hint" className="flex items-start gap-1.5 text-xs leading-relaxed text-text-muted">
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            className="mt-0.5 shrink-0"
+          >
+            <circle cx="12" cy="12" r="10" />
+            <line x1="12" y1="16" x2="12" y2="12" />
+            <line x1="12" y1="8" x2="12.01" y2="8" />
+          </svg>
+          {t('export.project_info_below_hint', { defaultValue: 'Para incluir los datos de abajo en los informes exportados, completa el campo «Proyecto».' })}
+        </p>
 
         {appliedNote && (
           <p data-testid="export-applied-filters" className="text-xs leading-relaxed text-text-muted">

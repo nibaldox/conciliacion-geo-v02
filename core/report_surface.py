@@ -33,6 +33,38 @@ class PlanSurface:
     cell_m: float
 
 
+@dataclass(frozen=True)
+class PlanGridSpec:
+    """Plan grid definition shared by server and browser (contract ``plan-grid.v1``).
+
+    Node ``(i, j)`` sits at ``(x0 + i * cell_m, y0 + j * cell_m)``; ``z`` rows are
+    ordered by increasing y. ``bounds`` is ``(xmin, ymin, xmax, ymax)``.
+    """
+
+    x0: float
+    y0: float
+    cell_m: float
+    nx: int
+    ny: int
+    bounds: tuple[float, float, float, float]
+    max_nodes: int
+
+
+class PlanSurfacePoints:
+    """Legacy ``mesh_topo`` stand-in: exposes the finite grid nodes as ``.vertices`` (N, 3).
+
+    ``core.report_generator.create_plan_view_image`` only reads ``mesh_topo.vertices``.
+    """
+
+    def __init__(self, surface: "PlanSurface") -> None:
+        z = np.asarray(surface.z, dtype=float)
+        grid_x, grid_y = np.meshgrid(
+            np.asarray(surface.x, dtype=float), np.asarray(surface.y, dtype=float),
+        )
+        finite = np.isfinite(z)
+        self.vertices = np.column_stack([grid_x[finite], grid_y[finite], z[finite]])
+
+
 def _section_mapping(section: Any) -> Optional[Mapping[str, Any]]:
     if isinstance(section, Mapping):
         return section
@@ -98,6 +130,61 @@ def _grid_cell(width: float, height: float, max_nodes: int) -> float:
     while _node_count(width, cell) * _node_count(height, cell) > budget:
         cell += _CELL_STEP_M
     return round(cell, 6)
+
+
+def plan_grid_spec(
+    bounds: Optional[tuple[float, float, float, float]],
+    max_nodes: int = 250_000,
+) -> Optional[PlanGridSpec]:
+    """Grid ``plan_surface_from_mesh`` builds for ``bounds``; ``None`` without valid bounds.
+
+    ``bounds`` is typically ``sections_bounds(...)`` (``None`` when there are no sections).
+    """
+    if bounds is None:
+        return None
+    try:
+        xmin, ymin, xmax, ymax = (float(value) for value in bounds)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(value) for value in (xmin, ymin, xmax, ymax)):
+        return None
+    if xmax < xmin or ymax < ymin:
+        return None
+    cell = _grid_cell(xmax - xmin, ymax - ymin, max_nodes)
+    return PlanGridSpec(
+        x0=xmin, y0=ymin, cell_m=float(cell),
+        nx=_node_count(xmax - xmin, cell), ny=_node_count(ymax - ymin, cell),
+        bounds=(xmin, ymin, xmax, ymax), max_nodes=int(max_nodes),
+    )
+
+
+def plan_surface_from_grid(x0, y0, cell_m, nx, ny, z) -> Optional[PlanSurface]:
+    """``PlanSurface`` from a client-rasterised grid (contract ``plan-grid.v1``).
+
+    ``z`` is flat (``nx * ny`` values, row-major by increasing y) or exactly
+    ``(ny, nx)``. NaN marks a node without coverage; ``±Inf`` is rejected.
+    Returns ``None`` when no node is finite, like ``plan_surface_from_mesh``.
+    """
+    x0, y0, cell = float(x0), float(y0), float(cell_m)
+    nx, ny = int(nx), int(ny)
+    if not (math.isfinite(x0) and math.isfinite(y0)):
+        raise ValueError("plan grid origin must be finite")
+    if nx < 1 or ny < 1 or not math.isfinite(cell) or cell <= 0:
+        raise ValueError("invalid plan grid geometry")
+    values = np.array(z, dtype=float)  # copy: never alias the caller's buffer
+    if values.ndim == 1:
+        if values.size != nx * ny:
+            raise ValueError(f"z has {values.size} values, expected {nx * ny}")
+        values = values.reshape(ny, nx)
+    elif values.shape != (ny, nx):
+        raise ValueError(f"z has shape {values.shape}, expected ({ny}, {nx})")
+    if np.isinf(values).any():
+        raise ValueError("z must not contain infinite values")
+    if not np.isfinite(values).any():
+        return None
+    return PlanSurface(
+        x=x0 + np.arange(nx) * cell, y=y0 + np.arange(ny) * cell, z=values, cell_m=cell,
+    )
 
 
 def _rasterise(tri_u, tri_v, tri_z, nx: int, ny: int) -> np.ndarray:
@@ -196,22 +283,25 @@ def plan_surface_from_mesh(
         return None
 
     if bounds is None:
-        xmin, xmax = float(face_x[usable].min()), float(face_x[usable].max())
-        ymin, ymax = float(face_y[usable].min()), float(face_y[usable].max())
+        bounds = (
+            float(face_x[usable].min()), float(face_y[usable].min()),
+            float(face_x[usable].max()), float(face_y[usable].max()),
+        )
+        spec = plan_grid_spec(bounds, max_nodes)
     else:
-        xmin, ymin, xmax, ymax = (float(value) for value in bounds)
-        if not all(math.isfinite(value) for value in (xmin, ymin, xmax, ymax)):
+        spec = plan_grid_spec(bounds, max_nodes)
+        if spec is None:
             return None
-        if xmax < xmin or ymax < ymin:
-            return None
+        xmin, ymin, xmax, ymax = spec.bounds
         usable &= (face_x.max(axis=1) >= xmin) & (face_x.min(axis=1) <= xmax) \
             & (face_y.max(axis=1) >= ymin) & (face_y.min(axis=1) <= ymax)
         if not usable.any():
             return None
+    if spec is None:
+        return None
 
-    cell = _grid_cell(xmax - xmin, ymax - ymin, max_nodes)
-    nx = _node_count(xmax - xmin, cell)
-    ny = _node_count(ymax - ymin, cell)
+    xmin, ymin = spec.x0, spec.y0
+    cell, nx, ny = spec.cell_m, spec.nx, spec.ny
 
     tri_u = (face_x[usable] - xmin) / cell
     tri_v = (face_y[usable] - ymin) / cell

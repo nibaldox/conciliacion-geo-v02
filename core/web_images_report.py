@@ -79,11 +79,16 @@ def _profile_statuses(data: ReportData) -> tuple[dict[tuple[str, str], str], dic
 
 
 def _plan_backdrop(plan_inputs: Mapping[str, Any], sections: Sequence[Any]):
+    """A stored plan surface (local topography) is used as it is; the mesh only without one."""
+    stored = plan_inputs.get("plan_surface")
     mesh = plan_inputs.get("mesh_topo")
-    if mesh is None:
+    if stored is None and mesh is None:
         return None, None
     try:
-        surface = plan_surface_from_mesh(mesh, bounds=sections_bounds(sections))
+        surface = (
+            stored if stored is not None
+            else plan_surface_from_mesh(mesh, bounds=sections_bounds(sections))
+        )
         shade = shaded_relief(surface) if surface is not None else None
     except Exception:
         logger.exception("Plan surface backdrop failed; rendering the plan without relief")

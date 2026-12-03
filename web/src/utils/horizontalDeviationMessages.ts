@@ -3,8 +3,25 @@ export interface HorizontalDeviationMessage {
   readonly options?: Record<string, string | number>;
 }
 
+// Códigos de la topografía local (C13) que el mapa de calor puede recibir al preparar las
+// estaciones; el texto es el de `localTopo.sync.error.*`.
+const LOCAL_TOPO_SYNC_CODES: ReadonlySet<string> = new Set([
+  'topo_fingerprint_mismatch',
+  'cutter_version_mismatch',
+  'profile_body_too_large',
+  'profile_batch_invalid',
+  'topo_local_not_registered',
+  'profile_rejected',
+]);
+
+// Fallos del motor local (`EngineError.code`) al cortar las estaciones (W10-06).
+const LOCAL_TOPO_ENGINE_CODES: ReadonlySet<string> = new Set(['out_of_memory', 'engine_unavailable']);
+
 export function horizontalDeviationWarning(message: string): HorizontalDeviationMessage {
   const [code, ...parts] = message.split(':');
+  if (code === 'topo_profiles_missing') return { key: 'localTopo.heatmap.missing' };
+  if (LOCAL_TOPO_SYNC_CODES.has(code)) return { key: `localTopo.sync.error.${code}` };
+  if (LOCAL_TOPO_ENGINE_CODES.has(code)) return { key: `localTopo.error.${code}` };
   if (code === 'coarsened_resolution') return { key: 'horizontalDeviation.warning.resolution_limit' };
   if (code === 'rejected_section_pair' || code === 'sector_sections_not_contiguous') {
     return { key: 'horizontalDeviation.warning.rejected_section_pair' };

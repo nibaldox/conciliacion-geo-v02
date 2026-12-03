@@ -101,9 +101,7 @@ export function KeyboardShortcutsHelp() {
             <div className="text-xs uppercase tracking-wide mb-1" style={{ color: 'var(--color-text-muted)' }}>
               {t('shortcuts.navigation')}
             </div>
-            <Row keys={['←']} label={t('shortcuts.prev_step')} />
-            <Row keys={['→']} label={t('shortcuts.next_step')} />
-            <Row keys={['1', '2', '3', '4']} label={t('shortcuts.go_step')} />
+            <Row keys={['1', '2', '3', '4', '5']} label={t('shortcuts.go_view')} />
             <div className="text-xs uppercase tracking-wide mb-1 mt-3" style={{ color: 'var(--color-text-muted)' }}>
               {t('shortcuts.actions')}
             </div>

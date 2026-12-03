@@ -26,7 +26,7 @@ import api.routers.meshes as meshes_router
 UPLOAD_PATH = "/api/v1/meshes/upload"
 UPLOAD_HEADERS = {"X-Session-ID": "api-upload-memory-tests"}
 
-RESPONSE_CONTRACT_KEYS = {"mesh_id", "n_vertices", "n_faces", "bounds"}
+RESPONSE_CONTRACT_KEYS = {"mesh_id", "n_vertices", "n_faces", "bounds", "sha256"}
 BOUNDS_CONTRACT_KEYS = {"xmin", "xmax", "ymin", "ymax", "zmin", "zmax"}
 
 NO_MEMORY_MESSAGE = (

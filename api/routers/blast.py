@@ -17,7 +17,7 @@ import hashlib
 import json
 import threading
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Mapping, Optional, Tuple, cast
 
 import numpy as np
 import pandas as pd
@@ -888,7 +888,7 @@ async def upload_blast_csv(
     from fastapi.responses import JSONResponse
 
     response_body = schemas.BlastUploadResponse(
-        **blast_data_status({"blast_algorithm_version": BLAST_ALGORITHM_VERSION}),
+        **blast_data_status({"blast_algorithm_version": BLAST_ALGORITHM_VERSION}, has_holes=payload["n_holes"] > 0),
         session_id=session_id,
         n_holes=payload["n_holes"],
         n_rows_loaded=payload["n_rows_loaded"],
@@ -957,14 +957,8 @@ async def get_blast_definitions(request: Request) -> dict:
     }
 
 
-@router.get("/{session_id}/summary", response_model=schemas.BlastSessionSummary)
-async def get_blast_holes_summary(session_id: str, request: Request) -> dict:
-    if session_id != request.state.session_id:
-        raise HTTPException(
-            status_code=403,
-            detail={"error_code": "SESSION_ID_MISMATCH"},
-        )
-    settings = db.get_settings(session_id) or {}
+def blast_summary_payload(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Session blast summary shared by ``GET /blast/{id}/summary`` and the agent digest."""
     records = settings.get("blast_holes", [])
     n_holes = len(records) if isinstance(records, list) else 0
     meta = settings.get("blast_upload_meta") or {}
@@ -974,6 +968,16 @@ async def get_blast_holes_summary(session_id: str, request: Request) -> dict:
         "footprint_report": meta.get("footprint_report") or None,
         **blast_data_status(settings),
     }
+
+
+@router.get("/{session_id}/summary", response_model=schemas.BlastSessionSummary)
+async def get_blast_holes_summary(session_id: str, request: Request) -> dict:
+    if session_id != request.state.session_id:
+        raise HTTPException(
+            status_code=403,
+            detail={"error_code": "SESSION_ID_MISMATCH"},
+        )
+    return blast_summary_payload(db.get_settings(session_id) or {})
 
 
 @router.get("/{session_id}/holes")

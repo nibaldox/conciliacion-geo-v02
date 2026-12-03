@@ -1,9 +1,12 @@
 """Section definition, generation and mesh cutting."""
 
+import logging
 import numpy as np
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Any, Iterable, List, Optional
 import trimesh
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -22,6 +25,39 @@ class SectionLine:
             self.length = float(self.length_up + self.length_down)
 
 
+def section_line_from_dict(d: dict) -> SectionLine:
+    """Reconstruct a ``SectionLine`` from a stored ``sessions.sections`` dict.
+
+    Single construction shared by the pipeline, the section keys and the plan
+    grid bounds. It reproduces ``api.routers.process._section_from_dict``
+    exactly (same defaults and same quirks): ``origin`` keeps the dtype
+    ``np.array`` infers and the azimuth is NOT normalized (``% 360``).
+    """
+    return SectionLine(
+        name=d["name"],
+        origin=np.array(d["origin"]),
+        azimuth=float(d["azimuth"]),
+        length=float(d.get("length", 200)),
+        sector=d.get("sector", ""),
+        length_up=d.get("length_up"),
+        length_down=d.get("length_down"),
+    )
+
+
+def configured_section_lines(sections: Optional[Iterable[Any]]) -> List[SectionLine]:
+    """``SectionLine`` of every configured section, in order and with duplicates.
+
+    A malformed record is skipped with a warning instead of failing the caller.
+    """
+    lines: List[SectionLine] = []
+    for index, raw in enumerate(sections or ()):
+        try:
+            lines.append(section_line_from_dict(raw))
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+            logger.warning("Section %s is malformed and cannot be built; skipped", index)
+    return lines
+
+
 @dataclass
 class ProfileResult:
     """Result of cutting a mesh with a section: 2D profile."""
@@ -35,23 +71,81 @@ class ProfileCutDiagnostics:
     warnings: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class NodeCut:
+    """Stage A result: ordered raw nodes of the section cut (rounded distances)."""
+    distances: np.ndarray
+    elevations: np.ndarray
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.warnings
+
+
+# Weld tolerance of the 3-D cut and reversal tolerance of stage B (contract C1).
+ENDPOINT_TOLERANCE_M = 1.0e-3
+
+
 def azimuth_to_direction(azimuth_deg: float) -> np.ndarray:
     """Convert azimuth (degrees from North, clockwise) to 2D direction vector."""
     az_rad = np.radians(azimuth_deg)
     return np.array([np.sin(az_rad), np.cos(az_rad)])
 
 
-def cut_mesh_with_section(mesh: trimesh.Trimesh, section: SectionLine) -> Optional[ProfileResult]:
-    return cut_mesh_with_section_diagnostics(mesh, section).profile
+def _section_window(section: SectionLine) -> tuple[float, float]:
+    """Return ``(lower, upper)`` distances of the section along its direction."""
+    if getattr(section, 'length_up', None) is not None and getattr(section, 'length_down', None) is not None:
+        return -float(section.length_down), float(section.length_up)
+    half_length = float(section.length) / 2.0
+    return -half_length, half_length
 
 
-def cut_mesh_with_section_diagnostics(
+def section_wire(section: SectionLine) -> dict:
+    """Server-side description of a section for the browser engine (contract C2).
+
+    ``dx, dy`` and ``lower, upper`` are computed with the same code as the
+    legacy cutter. The azimuth is NOT normalized (``% 360``): the wire mirrors
+    the ``SectionLine`` each caller builds, so every path keeps parity with its
+    legacy cutter.
+    """
+    from api.topo_local_contract import section_key  # lazy: keep core free of api at import time
+
+    direction = azimuth_to_direction(section.azimuth)
+    dx, dy = float(direction[0]), float(direction[1])
+    lower, upper = _section_window(section)
+    origin = [float(section.origin[0]), float(section.origin[1])]
+    return {
+        "section_key": section_key(origin, dx, dy, lower, upper),
+        "name": section.name,
+        "origin": origin,
+        "dx": dx,
+        "dy": dy,
+        "lower": lower,
+        "upper": upper,
+    }
+
+
+def _failed_nodes(warnings: tuple[str, ...]) -> NodeCut:
+    return NodeCut(np.empty(0, dtype=float), np.empty(0, dtype=float), warnings)
+
+
+def cut_mesh_with_section(
     mesh: trimesh.Trimesh,
     section: SectionLine,
-) -> ProfileCutDiagnostics:
-    """
-    Cut a mesh with a vertical plane defined by a SectionLine.
-    Returns a ProfileResult with distances and elevations, or None.
+    resolution: Optional[float] = None,
+) -> Optional[ProfileResult]:
+    return cut_mesh_with_section_diagnostics(mesh, section, resolution).profile
+
+
+def cut_section_nodes(
+    mesh: trimesh.Trimesh,
+    section: SectionLine,
+) -> NodeCut:
+    """Stage A: cut ``mesh`` with the section plane and return the ordered nodes.
+
+    Plane cut, clipping, welding, graph, ordering and ``np.round(dist, 3)``.
+    On failure returns empty arrays and one stage-A warning code.
     """
     direction = azimuth_to_direction(section.azimuth)
 
@@ -64,18 +158,12 @@ def cut_mesh_with_section_diagnostics(
             mesh, plane_normal, plane_origin
         )
     except (ValueError, np.linalg.LinAlgError, AttributeError):
-        return ProfileCutDiagnostics(None, ("section_cut_error",))
+        return _failed_nodes(("section_cut_error",))
 
     if lines is None or len(lines) == 0:
-        return ProfileCutDiagnostics(None, ("no_section_intersection",))
+        return _failed_nodes(("no_section_intersection",))
 
-    if getattr(section, 'length_up', None) is not None and getattr(section, 'length_down', None) is not None:
-        lower_distance = -float(section.length_down)
-        upper_distance = float(section.length_up)
-    else:
-        half_length = float(section.length) / 2.0
-        lower_distance = -half_length
-        upper_distance = half_length
+    lower_distance, upper_distance = _section_window(section)
 
     def section_distance(point: np.ndarray) -> float:
         return float(np.dot(point[:2] - section.origin[:2], direction))
@@ -103,9 +191,9 @@ def cut_mesh_with_section_diagnostics(
         ))
     lines = np.asarray(clipped_lines, dtype=float)
     if len(lines) == 0:
-        return ProfileCutDiagnostics(None, ("no_section_intersection",))
+        return _failed_nodes(("no_section_intersection",))
 
-    endpoint_tolerance = 1.0e-3
+    endpoint_tolerance = ENDPOINT_TOLERANCE_M
     nodes: list[np.ndarray] = []
     buckets: dict[tuple[int, int, int], list[int]] = {}
 
@@ -130,7 +218,7 @@ def cut_mesh_with_section_diagnostics(
         if first != second:
             edges.add((min(first, second), max(first, second)))
     if not edges:
-        return ProfileCutDiagnostics(None, ("insufficient_section_points",))
+        return _failed_nodes(("insufficient_section_points",))
 
     adjacency: dict[int, set[int]] = {}
     for first, second in edges:
@@ -151,13 +239,13 @@ def cut_mesh_with_section_diagnostics(
                 pending.append(neighbor)
         components.append(component)
     if len(components) != 1:
-        return ProfileCutDiagnostics(None, ("disconnected_profile_components",))
+        return _failed_nodes(("disconnected_profile_components",))
 
     if any(len(neighbors) > 2 for neighbors in adjacency.values()):
-        return ProfileCutDiagnostics(None, ("ambiguous_profile_geometry",))
+        return _failed_nodes(("ambiguous_profile_geometry",))
     endpoints = [node_id for node_id, neighbors in adjacency.items() if len(neighbors) == 1]
     if len(endpoints) != 2:
-        return ProfileCutDiagnostics(None, ("ambiguous_profile_geometry",))
+        return _failed_nodes(("ambiguous_profile_geometry",))
 
     start = min(endpoints, key=lambda node_id: section_distance(nodes[node_id]))
     ordered_nodes = [start]
@@ -168,14 +256,14 @@ def cut_mesh_with_section_diagnostics(
         if not following:
             break
         if len(following) != 1:
-            return ProfileCutDiagnostics(None, ("ambiguous_profile_geometry",))
+            return _failed_nodes(("ambiguous_profile_geometry",))
         next_node = following[0]
         if next_node in ordered_nodes:
-            return ProfileCutDiagnostics(None, ("ambiguous_profile_geometry",))
+            return _failed_nodes(("ambiguous_profile_geometry",))
         ordered_nodes.append(next_node)
         previous, current = current, next_node
     if len(ordered_nodes) != len(adjacency):
-        return ProfileCutDiagnostics(None, ("ambiguous_profile_geometry",))
+        return _failed_nodes(("ambiguous_profile_geometry",))
 
     ordered_points = [nodes[node_id] for node_id in ordered_nodes]
     profile_distances = np.round(
@@ -184,12 +272,67 @@ def cut_mesh_with_section_diagnostics(
     profile_elevations = np.asarray([point[2] for point in ordered_points])
 
     if len(profile_distances) < 2:
-        return ProfileCutDiagnostics(None, ("insufficient_section_points",))
+        return _failed_nodes(("insufficient_section_points",))
+    return NodeCut(distances=profile_distances, elevations=profile_elevations)
+
+
+#: Tope de puntos densos de la etapa B. El contrato acota la ventana de una sección
+#: a 2 × 10 000 m (``length_up``/``length_down`` ≤ 10 000 m) y la densificación usa
+#: 0,1 m: ≤ 200 000 pasos más 1 punto por nodo (≤ 200 000 nodos, C3). 1 000 000
+#: deja un margen de 2,5× sobre el peor caso legítimo (≈ 400 000).
+MAX_DENSE_POINTS = 1_000_000
+
+#: Cotas de la resolución de densificación que un ajuste puede fijar (``process.resolution``).
+#: El mínimo 0,05 m es el menor paso que deja el peor caso del contrato (2 × 10 000 m de
+#: ventana + 200 000 nodos = 600 001 puntos) bajo :data:`MAX_DENSE_POINTS`; con 0,025 m ya
+#: serían 1 000 001. El máximo (10 m) es el del agente. Se repiten, con el mismo valor, en
+#: ``api.detection_options`` (las usa) y en ``core.ai_v2.agent.models`` (literales; una
+#: prueba comprueba que coinciden).
+MIN_PROFILE_RESOLUTION_M = 0.05
+MAX_PROFILE_RESOLUTION_M = 10.0
+
+
+class ProfileDensificationError(ValueError):
+    """La densificación de la etapa B es imposible o desmesurada (span no finito/gigante)."""
+
+
+def finish_profile_from_nodes(
+    distances,
+    elevations,
+    *,
+    resolution: Optional[float] = None,
+    repair_limit: Optional[float] = None,
+) -> ProfileCutDiagnostics:
+    """Stage B: repair small distance reversals and densify the node profile.
+
+    Inputs are copied (read-only arrays, e.g. ``np.frombuffer`` of a BLOB, are
+    accepted and never mutated). Raises ``ValueError`` if there are fewer than
+    two nodes, the lengths differ, or any value is not finite, and its subclass
+    :class:`ProfileDensificationError` if a span is not finite or the dense
+    profile would exceed :data:`MAX_DENSE_POINTS` points.
+    """
+    profile_distances = np.array(distances, dtype=float, copy=True)
+    profile_elevations = np.array(elevations, dtype=float, copy=True)
+    if profile_distances.ndim != 1 or profile_elevations.ndim != 1:
+        raise ValueError("distances and elevations must be 1-D")
+    if profile_distances.shape != profile_elevations.shape:
+        raise ValueError("distances and elevations must have the same length")
+    if len(profile_distances) < 2:
+        raise ValueError("at least 2 nodes are required")
+    if not (np.all(np.isfinite(profile_distances)) and np.all(np.isfinite(profile_elevations))):
+        raise ValueError("distances and elevations must be finite")
+
     from core.config import DETECTION
-    resolution = float(DETECTION.profile_resolution)
+    if resolution is None:
+        resolution = DETECTION.profile_resolution
+    resolution = float(resolution)
     if not np.isfinite(resolution) or resolution < 0:
         resolution = 0.0
-    repair_limit = min(resolution, max(0.0, float(DETECTION.max_profile_reversal_repair)))
+    if repair_limit is None:
+        repair_limit = min(resolution, max(0.0, float(DETECTION.max_profile_reversal_repair)))
+    else:
+        repair_limit = float(repair_limit)
+    endpoint_tolerance = ENDPOINT_TOLERANCE_M
     highest_distance = float(profile_distances[0])
     reversal_normalized = False
     for index in range(1, len(profile_distances)):
@@ -202,6 +345,21 @@ def cut_mesh_with_section_diagnostics(
             reversal_normalized = reversal_normalized or excursion > endpoint_tolerance + 1.0e-9
         else:
             highest_distance = current_distance
+
+    # Antes de iterar: spans finitos y número total de puntos acotado (nunca un bucle
+    # de 1e10 pasos ni un ``OverflowError`` por ``d1 - d0`` = inf).
+    with np.errstate(over="ignore", invalid="ignore"):
+        spans = np.diff(profile_distances)
+        if not np.all(np.isfinite(spans)):
+            raise ProfileDensificationError("profile span is not finite")
+        if resolution > 0:
+            planned = np.maximum(1.0, np.ceil(spans / resolution)).sum() + 1.0
+        else:
+            planned = float(len(profile_distances))
+    if not np.isfinite(planned) or planned > MAX_DENSE_POINTS:
+        raise ProfileDensificationError(
+            f"densified profile would exceed {MAX_DENSE_POINTS} points"
+        )
 
     dense_distances = [float(profile_distances[0])]
     dense_elevations = [float(profile_elevations[0])]
@@ -223,6 +381,23 @@ def cut_mesh_with_section_diagnostics(
     )
     warnings = ("minor_profile_reversal_normalized",) if reversal_normalized else ()
     return ProfileCutDiagnostics(profile, warnings)
+
+
+def cut_mesh_with_section_diagnostics(
+    mesh: trimesh.Trimesh,
+    section: SectionLine,
+    resolution: Optional[float] = None,
+) -> ProfileCutDiagnostics:
+    """
+    Cut a mesh with a vertical plane defined by a SectionLine.
+    Returns a ProfileResult with distances and elevations, or None.
+
+    ``resolution`` is the densification step of stage B (``None`` = ``DETECTION.profile_resolution``).
+    """
+    nodes = cut_section_nodes(mesh, section)
+    if nodes.warnings:
+        return ProfileCutDiagnostics(None, nodes.warnings)
+    return finish_profile_from_nodes(nodes.distances, nodes.elevations, resolution=resolution)
 
 
 def cut_both_surfaces(mesh_design: trimesh.Trimesh, mesh_topo: trimesh.Trimesh,

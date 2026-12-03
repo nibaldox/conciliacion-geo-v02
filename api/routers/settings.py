@@ -87,6 +87,36 @@ def _get_default_settings() -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _merged_settings_sync(session_id: str) -> Dict[str, Any]:
+    """Return the session's stored settings deep-merged over core defaults.
+
+    Shared by ``GET /settings`` and the agent ``get_settings`` tool. Only the
+    ``process``/``tolerances``/``blast`` blocks of the defaults come back; any
+    other stored key (e.g. ``blast_holes``) is never part of the result.
+    """
+    defaults = _get_default_settings()
+
+    stored = db.get_settings(session_id)
+    if not stored:
+        return defaults
+
+    # Deep merge: stored overrides defaults
+    merged: Dict[str, Any] = {}
+    for key in defaults:
+        if key in stored:
+            if isinstance(defaults[key], dict):
+                # A corrupt (null / non-mapping) stored block is not exposed: the defaults stand.
+                merged[key] = (
+                    {**defaults[key], **stored[key]} if isinstance(stored[key], dict) else defaults[key]
+                )
+            else:
+                merged[key] = stored[key]
+        else:
+            merged[key] = defaults[key]
+
+    return merged
+
+
 @router.get("")
 async def get_settings(request: Request):
     """
@@ -96,24 +126,7 @@ async def get_settings(request: Request):
     corresponding value from core.config.
     """
     session_id = await run_db(db.get_or_create_session, request.state.session_id)
-    defaults = _get_default_settings()
-
-    stored = await run_db(db.get_settings, session_id)
-    if not stored:
-        return defaults
-
-    # Deep merge: stored overrides defaults
-    merged: Dict[str, Any] = {}
-    for key in defaults:
-        if key in stored:
-            if isinstance(defaults[key], dict) and isinstance(stored[key], dict):
-                merged[key] = {**defaults[key], **stored[key]}
-            else:
-                merged[key] = stored[key]
-        else:
-            merged[key] = defaults[key]
-
-    return merged
+    return await run_db(_merged_settings_sync, session_id)
 
 
 # ---------------------------------------------------------------------------
@@ -147,12 +160,12 @@ async def update_settings(request: Request, body: schemas.SettingsUpdate):
     )
 
     if "process" in body_dict and body_dict["process"] is not None:
-        if "process" not in existing:
+        if not isinstance(existing.get("process"), dict):  # missing, null or corrupt: start over
             existing["process"] = {}
         existing["process"].update(body_dict["process"])
 
     if "tolerances" in body_dict and body_dict["tolerances"] is not None:
-        if "tolerances" not in existing:
+        if not isinstance(existing.get("tolerances"), dict):  # missing, null or corrupt: start over
             existing["tolerances"] = {}
         incoming_tolerances = body_dict["tolerances"]
         incoming_crest_toe = incoming_tolerances.get("crest_toe_deviation")
@@ -176,7 +189,7 @@ async def update_settings(request: Request, body: schemas.SettingsUpdate):
         existing["tolerances"].update(incoming_tolerances)
 
     if "blast" in body_dict and body_dict["blast"] is not None:
-        if "blast" not in existing:
+        if not isinstance(existing.get("blast"), dict):  # missing, null or corrupt: start over
             existing["blast"] = {}
         # Reject non-positive sector densities up front: a ρ of 0/negative
         # would divide-by-zero inside compute_powder_factor. Keep the merge

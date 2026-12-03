@@ -102,12 +102,32 @@ describe('BenchTable', () => {
     const cells = row?.querySelectorAll('td');
 
     expect(row?.querySelector('[data-status="NO_CUMPLE"]')).toBeInTheDocument();
-    expect(cells).toHaveLength(10);
-    expect(cells?.[3]?.querySelector('[data-value-status="CUMPLE"]')).toHaveTextContent('15.0');
-    expect(cells?.[5]?.querySelector('[data-value-status="FUERA"]')).toHaveTextContent('65°');
-    expect(cells?.[7]?.querySelector('[data-value-status="CUMPLE"]')).toHaveTextContent('8.0');
-    expect(cells?.[9]?.querySelector('[data-value-status="CUMPLE"]')).toHaveTextContent('90');
+    expect(cells).toHaveLength(11);
+    expect(cells?.[4]?.querySelector('[data-value-status="CUMPLE"]')).toHaveTextContent('15.0');
+    expect(cells?.[6]?.querySelector('[data-value-status="FUERA"]')).toHaveTextContent('65°');
+    expect(cells?.[8]?.querySelector('[data-value-status="CUMPLE"]')).toHaveTextContent('8.0');
+    expect(cells?.[10]?.querySelector('[data-value-status="CUMPLE"]')).toHaveTextContent('90');
     expect(row?.querySelector('[data-slot="status-pill"]')).not.toBeInTheDocument();
+  });
+
+  it('shows the design level in a non-sortable column right after #', () => {
+    const bench = makeBench({ benchNumber: 1, designLevel: '3056', crestElevation: 3082.4 });
+    const { container } = render(<BenchTable benches={[bench]} crossLink={makeCrossLink()} />);
+    const headers = container.querySelectorAll('thead th');
+    expect(headers[1]?.textContent).toBe('Cota diseño (m)');
+    expect(headers[1]).not.toHaveAttribute('data-testid');
+    expect(container.querySelector('[data-testid="sort-header-designLevel"]')).not.toBeInTheDocument();
+
+    const cells = container.querySelector('[data-bench-number="1"]')?.querySelectorAll('td');
+    expect(cells?.[1]?.textContent).toBe('3056');
+    expect(cells?.[1]).toHaveClass('text-right');
+    expect(cells?.[2]?.textContent).toBe('3082.4');
+  });
+
+  it('shows a dash in the design level column when the bench has no design level', () => {
+    const { container } = render(<BenchTable benches={[makeBench({ benchNumber: 1, designLevel: null })]} crossLink={makeCrossLink()} />);
+    const cells = container.querySelector('[data-bench-number="1"]')?.querySelectorAll('td');
+    expect(cells?.[1]?.textContent).toBe('—');
   });
 
   it('sorts by benchNumber asc by default', () => {
@@ -123,15 +143,15 @@ describe('BenchTable', () => {
     const heightHeader = container.querySelector('[data-testid="sort-header-height"]') as HTMLElement;
     // First click on a DIFFERENT field → asc: 12, 14, 15, 18
     await user.click(heightHeader);
-    // Verify the "Alt (R)" column (it's the 4th column now: 1:#, 2:Elev, 3:Alt(D), 4:Alt(R))
+    // Verify the "Alt (R)" column (it's the 5th column now: 1:#, 2:Cota diseño, 3:Elev, 4:Alt(D), 5:Alt(R))
     let heights = Array.from(container.querySelectorAll('tbody tr')).map(
-      (r) => (r.querySelector('td:nth-child(4)') as HTMLElement | null)?.textContent?.trim()
+      (r) => (r.querySelector('td:nth-child(5)') as HTMLElement | null)?.textContent?.trim()
     );
     expect(heights).toEqual(['12.0', '14.0', '15.0', '18.0']);
     // Second click on the same field → desc: 18, 15, 14, 12
     await user.click(heightHeader);
     heights = Array.from(container.querySelectorAll('tbody tr')).map(
-      (r) => (r.querySelector('td:nth-child(4)') as HTMLElement | null)?.textContent?.trim()
+      (r) => (r.querySelector('td:nth-child(5)') as HTMLElement | null)?.textContent?.trim()
     );
     expect(heights).toEqual(['18.0', '15.0', '14.0', '12.0']);
     // Third click on the same field → none (returns to benchNumber asc)

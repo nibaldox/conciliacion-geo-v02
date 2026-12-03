@@ -11,7 +11,11 @@
  * concern, and only the conversation id is ever persisted.
  */
 import { parseAgentEventLine, type AgentEvent } from './agentChat';
+import type { QueryClient } from '@tanstack/react-query';
 import client, { getSessionId } from './client';
+import { isLocalMeshId } from '../localTopo/contract';
+import { topoErrorKey } from '../localTopo/errorKeys';
+import { useSession } from '../stores/session';
 
 export type AIModelsStatus = 'ok' | 'unavailable' | 'not_supported' | 'disabled';
 
@@ -44,9 +48,14 @@ export interface AIProvidersState {
   supports_tool_calls: Record<string, boolean>;
   chat_enabled: boolean;
   chat_provider: string | null;
+  chat_backend_label?: string | null;
   chat_local_only: boolean;
   chat_model: string;
   chat_models?: AIChatModelsState;
+}
+
+export interface AgentUiContext {
+  selected_section_id: string;
 }
 
 export interface AgentChatRequestBody {
@@ -54,6 +63,7 @@ export interface AgentChatRequestBody {
   provider: string;
   model: string;
   conversation_id?: string;
+  ui_context?: AgentUiContext;
 }
 
 export interface StreamCallOptions {
@@ -189,6 +199,7 @@ export interface ExportDownloadInfo {
   filename: string;
   endpoint: string;
   contentType: string;
+  query?: ExportQuery;
 }
 
 interface ExportDownloadSpec {
@@ -238,6 +249,88 @@ const EXPORT_DOWNLOADS: Record<string, ExportDownloadSpec> = {
   },
 };
 
+type ExportQueryKey = 'filters' | 'project' | 'author';
+
+type ExportQuery = Partial<Record<ExportQueryKey, string>>;
+
+const EXPORT_QUERY_KEYS: ReadonlyArray<ExportQueryKey> = [
+  'filters',
+  'project',
+  'author',
+];
+
+const EXPORT_QUERY_MAX_LENGTH = 4000;
+
+function exportSpecFor(format: string): ExportDownloadSpec | undefined {
+  return Object.prototype.hasOwnProperty.call(EXPORT_DOWNLOADS, format)
+    ? EXPORT_DOWNLOADS[format]
+    : undefined;
+}
+
+/**
+ * Keep only the query keys the export endpoints accept (filters, project,
+ * author), each a string of 1..4000 characters. Unknown keys, non-strings,
+ * empty and oversized values are dropped. Returns undefined when none remain.
+ */
+function sanitizeExportQuery(raw: unknown): ExportQuery | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const source = raw as Record<string, unknown>;
+  const query: ExportQuery = {};
+  for (const key of EXPORT_QUERY_KEYS) {
+    const value = source[key];
+    if (typeof value !== 'string') continue;
+    const length = Array.from(value).length;
+    if (length < 1 || length > EXPORT_QUERY_MAX_LENGTH) continue;
+    query[key] = value;
+  }
+  return Object.keys(query).length > 0 ? query : undefined;
+}
+
+function buildExportInfo(
+  format: string,
+  query: ExportQuery | undefined,
+): ExportDownloadInfo | null {
+  const spec = exportSpecFor(format);
+  if (!spec) return null;
+  return query ? { format, ...spec, query } : { format, ...spec };
+}
+
+function exportQueryString(query: unknown): string {
+  const safe = sanitizeExportQuery(query);
+  if (!safe) return '';
+  const params = new URLSearchParams();
+  for (const key of EXPORT_QUERY_KEYS) {
+    const value = safe[key];
+    if (value !== undefined) params.append(key, value);
+  }
+  return `?${params.toString()}`;
+}
+
+/**
+ * Read the `download` field of a tool_result event (export_report only).
+ *
+ * The payload is untrusted: `format` must be a key of EXPORT_DOWNLOADS and
+ * the query is reduced by sanitizeExportQuery. Endpoint, filename and
+ * content type always come from the table, never from the payload. Returns
+ * null for an absent payload or an unknown format.
+ */
+export function exportDownloadFromEvent(
+  download: unknown,
+): ExportDownloadInfo | null {
+  if (
+    typeof download !== 'object' ||
+    download === null ||
+    Array.isArray(download)
+  ) {
+    return null;
+  }
+  const { format, query } = download as { format?: unknown; query?: unknown };
+  if (typeof format !== 'string') return null;
+  return buildExportInfo(format, sanitizeExportQuery(query));
+}
+
 function matchFormat(summary: string): string {
   const match = /"format"\s*:\s*"([^"]+)"/.exec(summary);
   return match?.[1] ?? '';
@@ -267,9 +360,73 @@ export function extractExportDownload(
     if (!/"ok"\s*:\s*true/.test(summary)) return null;
     format = matchFormat(summary);
   }
-  const spec = format ? EXPORT_DOWNLOADS[format] : undefined;
-  if (!spec) return null;
-  return { format, ...spec };
+  return buildExportInfo(format, undefined);
+}
+
+/** Aviso genérico de una descarga fallida (`ToolCallCard`). */
+const DOWNLOAD_FAILED_NOTICE_KEY = 'aiChat.notice.download_failed';
+
+/**
+ * Clave i18n que explica un código de error de la topografía local (exportación,
+ * chat, procesamiento, perfiles y puerta de recarga): la tabla única vive en
+ * `localTopo/errorKeys.ts`. `null` para cualquier otro código (el llamador usa su
+ * aviso genérico).
+ */
+export const topoExportErrorKey = topoErrorKey;
+
+/** Fallo de una descarga de exportación; `code` es el código C13/de sincronización si lo hay. */
+export class ExportDownloadError extends Error {
+  readonly code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'ExportDownloadError';
+    this.code = code;
+  }
+}
+
+/** Aviso del chat para un fallo de `downloadExportFile`. */
+export function exportDownloadNoticeKey(error: unknown): string {
+  const code = error instanceof ExportDownloadError ? error.code : undefined;
+  return topoExportErrorKey(code) ?? DOWNLOAD_FAILED_NOTICE_KEY;
+}
+
+export interface DownloadExportOptions extends StreamCallOptions {
+  /** Cliente de la aplicación (`useQueryClient()`); obligatorio con topografía local. */
+  queryClient?: QueryClient;
+}
+
+/** `detail.code` de un cuerpo de error JSON del servidor, o `undefined`. */
+async function serverErrorCode(response: Response): Promise<string | undefined> {
+  try {
+    const body = (await response.json()) as { detail?: { code?: unknown } } | null;
+    const code = body?.detail?.code;
+    return typeof code === 'string' ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Topografía local: sube perfiles y grilla de planta antes de exportar, con la
+ * misma regla que `useExportMutation`. Perfiles en `error` o grilla con
+ * `topo_fingerprint_mismatch` bloquean la descarga.
+ */
+async function syncLocalTopoForExport(
+  queryClient: QueryClient | undefined,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (!queryClient) throw new Error('export_download_missing_query_client');
+  // Import dinámico: `sync` arrastra el motor y `api/queryKeys`; solo se carga con topografía local.
+  const { ensurePlanGrid, ensureProfiles } = await import('../localTopo/sync');
+  const profiles = await ensureProfiles(queryClient, { signal });
+  if (profiles.state === 'error') {
+    const code = profiles.error?.code;
+    throw new ExportDownloadError(`export_download_blocked_${code ?? 'profiles'}`, code);
+  }
+  const grid = await ensurePlanGrid(queryClient, { signal });
+  if (grid.state === 'error' && grid.error?.code === 'topo_fingerprint_mismatch') {
+    throw new ExportDownloadError('export_download_blocked_topo_fingerprint_mismatch', grid.error.code);
+  }
 }
 
 /**
@@ -278,23 +435,33 @@ export function extractExportDownload(
  * Mirrors the app's download/blob mechanism (createObjectURL + temp
  * anchor click) used by the AIReporter markdown download, saving the
  * blob under the server-provided filename and content type.
+ *
+ * With a local topography (`local:<sha>` id in the session store) profiles
+ * and the plan grid are synchronised first; failures throw an
+ * `ExportDownloadError` whose `code` drives the notice.
  */
 export async function downloadExportFile(
   info: ExportDownloadInfo,
-  options: StreamCallOptions = {},
+  options: DownloadExportOptions = {},
 ): Promise<void> {
   if (!info.endpoint.startsWith('/')) {
     throw new Error('export_download_unsafe_endpoint');
   }
+  const localTopo = isLocalMeshId(useSession.getState().topoMeshId);
+  if (localTopo) {
+    await syncLocalTopoForExport(options.queryClient, options.signal);
+  }
   const base = resolveBaseUrl();
   const suffix = info.endpoint.replace(/^\/api\/v1/, '');
-  const url = `${base}${suffix}`;
+  const url = `${base}${suffix}${exportQueryString(info.query)}`;
   const headers: Record<string, string> = {};
   const sessionId = getSessionId();
   if (sessionId) headers['X-Session-ID'] = sessionId;
   const response = await fetch(url, { headers, signal: options.signal });
   if (!response.ok) {
-    throw new Error(`export_download_failed_${response.status}`);
+    // Como `ExportPanel`: el código del 409 solo se lee con topografía local.
+    const code = response.status === 409 && localTopo ? await serverErrorCode(response) : undefined;
+    throw new ExportDownloadError(`export_download_failed_${response.status}`, code);
   }
   const blob = new Blob([await response.blob()], { type: info.contentType });
   const fileUrl = URL.createObjectURL(blob);

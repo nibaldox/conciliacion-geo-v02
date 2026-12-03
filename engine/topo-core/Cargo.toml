@@ -1,0 +1,12 @@
+[package]
+name = "topo-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false }
+
+[dev-dependencies]
+# Solo pruebas (oráculos JSON). `float_roundtrip` da un análisis exacto de f64.
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
