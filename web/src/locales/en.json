@@ -1152,6 +1152,12 @@
     "layer_topo_opacity": "Topography opacity",
     "layer_design": "Design contours",
     "layer_sections": "Section lines",
+    "layer_axes": "Axes",
+    "axes": {
+      "east": "East (m)",
+      "north": "North (m)",
+      "elevation": "Elevation (m)"
+    },
     "horizontal_map": "Horizontal heat map",
     "horizontal_map_hint": "Color the surface by measured dH between design and topography.",
     "horizontal_sector": "Sector",

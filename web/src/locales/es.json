@@ -1152,6 +1152,12 @@
     "layer_topo_opacity": "Opacidad de topografía",
     "layer_design": "Curvas de diseño",
     "layer_sections": "Líneas de sección",
+    "layer_axes": "Ejes",
+    "axes": {
+      "east": "Este (m)",
+      "north": "Norte (m)",
+      "elevation": "Elevación (m)"
+    },
     "horizontal_map": "Mapa de calor horizontal",
     "horizontal_map_hint": "Colorea la superficie por dH medida entre diseño y topografía.",
     "horizontal_sector": "Sector",

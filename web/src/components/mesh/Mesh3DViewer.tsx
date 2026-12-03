@@ -34,6 +34,8 @@ import type { CurveAnchor, CurveSelectionContext } from '../sections/curveSelect
 import type { MiningPoint3D } from '../sections/curveSelectionTypes';
 import { BlastHolesLayer } from './BlastHolesLayer';
 import { BlastHoleCanvasOverlay } from './BlastHoleCanvasOverlay';
+import { SceneAxes } from './SceneAxes';
+import { boxFromArrays, boxFromHoles, boxFromPoints, resolveAxesBox, unionBoxes, type AxesBox } from './sceneAxes';
 import { computeBlastHolesBounds, computeBlastHolesFit, type BlastHolesBounds } from './blastHoleView';
 import { BlastHoleFilters, type BlastHole3DRecord } from './BlastHoleFilters';
 import { useBlastHoles3D } from './useBlastHoles3D';
@@ -832,6 +834,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
     grid: readThemeColor('--color-viewer-grid', '#334155'),
     minorGrid: readThemeColor('--color-viewer-grid-minor', '#1e293b'),
   }), [isDark]);
+  const axesLineColor = useMemo(() => readThemeColor('--color-text-dim', '#7d8896'), [isDark]);
   const designMeshId = useSession((s) => s.designMeshId);
   const topoMeshId = useSession((s) => s.topoMeshId);
   const selectedSection = useSession((s) => s.selectedSection);
@@ -864,6 +867,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
     topo: true,
     designContours: true,
     sections: true,
+    axes: true,
   });
   const [topoOpacity, setTopoOpacity] = useState(1);
   const [showHorizontalDeviation, setShowHorizontalDeviation] = useState(false);
@@ -1018,6 +1022,51 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
     () => (showBlastHoles && confirmBlastSpatialReference ? computeBlastHolesBounds(sceneHoles, sceneCenter) : null),
     [showBlastHoles, confirmBlastSpatialReference, sceneHoles, sceneCenter],
   );
+  const axesCurveSnapshot = useMemo(() => getCurveGeometrySnapshot(designMeshId, designContours), [designMeshId, designContours]);
+  const topoAxesBox = useMemo(() => (topoVerts ? boxFromArrays(topoVerts.x, topoVerts.y, topoVerts.z) : null), [topoVerts]);
+  const designAxesBox = useMemo(() => {
+    if (!axesCurveSnapshot) return null;
+    const boxes: Array<AxesBox | null> = [];
+    axesCurveSnapshot.curves.forEach((curve) => boxes.push(boxFromPoints(curve.points)));
+    return unionBoxes(boxes);
+  }, [axesCurveSnapshot]);
+  const sectionsAxesBox = useMemo(() => {
+    if (!sections || sections.length === 0) return null;
+    const points: Array<[number, number]> = [];
+    for (const section of sections) {
+      const { start, end } = getSectionExtent(section);
+      points.push(start, end);
+    }
+    return boxFromPoints(points, false);
+  }, [sections]);
+  const instabilityAxesBox = useMemo(() => {
+    if (!instabilityPolygons || instabilityPolygons.length === 0) return null;
+    const boxes: Array<AxesBox | null> = [];
+    for (const polygon of instabilityPolygons) boxes.push(boxFromPoints(polygon.vertices));
+    return unionBoxes(boxes);
+  }, [instabilityPolygons]);
+  const deviationAxesBox = useMemo(() => {
+    const map = mapQuery.data;
+    if (!showHorizontalDeviation || !canRequestMap || !map) return null;
+    return boxFromArrays(map.vertices.x, map.vertices.y, map.drape_source === 'client' ? null : map.vertices.z);
+  }, [showHorizontalDeviation, canRequestMap, mapQuery.data]);
+  const holesAxesBox = useMemo(
+    () => (showBlastHoles && confirmBlastSpatialReference ? boxFromHoles(sceneHoles) : null),
+    [showBlastHoles, confirmBlastSpatialReference, sceneHoles],
+  );
+  const axesBox = useMemo(() => {
+    if (!layers.axes) return null;
+    if (isBlastMode && holesAxesBox) return holesAxesBox;
+    const visible = unionBoxes([
+      layers.topo ? topoAxesBox : null,
+      layers.designContours ? designAxesBox : null,
+      layers.sections ? sectionsAxesBox : null,
+      showInstability3D ? instabilityAxesBox : null,
+      deviationAxesBox,
+      holesAxesBox,
+    ]);
+    return resolveAxesBox(visible, unionBoxes([topoAxesBox, designAxesBox, holesAxesBox]));
+  }, [layers.axes, layers.topo, layers.designContours, layers.sections, isBlastMode, topoAxesBox, designAxesBox, sectionsAxesBox, instabilityAxesBox, showInstability3D, deviationAxesBox, holesAxesBox]);
   const hasHoleTrajectories = useMemo(() => holesBounds !== null && sceneHoles.some((hole) => hole.toe !== null), [holesBounds, sceneHoles]);
   const fitHoles = useCallback(() => {
     if (holesBounds) fitRequest.current = holesBounds;
@@ -1068,6 +1117,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
       )}
       <LayerToggle checked={layers.designContours} onChange={(checked) => setLayers(prev => ({ ...prev, designContours: checked }))} color={DESIGN_HEX} label={t('viewer.layer_design', { defaultValue: 'Curvas de diseño' })} />
       <LayerToggle checked={layers.sections} onChange={(checked) => setLayers(prev => ({ ...prev, sections: checked }))} color={SECTION_HEX} label={t('viewer.layer_sections', { defaultValue: 'Líneas de sección' })} />
+      <LayerToggle checked={layers.axes} onChange={(checked) => setLayers(prev => ({ ...prev, axes: checked }))} label={t('viewer.layer_axes', { defaultValue: 'Ejes' })} testId="axes-toggle" />
       {instabilityPolygons !== null && instabilityPolygons.length > 0 && (
         <LayerToggle
           checked={showInstability3D}
@@ -1287,6 +1337,7 @@ export function Mesh3DViewer({ mode = 'general' }: Mesh3DViewerProps = {}) {
         <InstabilityLayer polygons={instabilityPolygons} center={sceneCenter} visible={showInstability3D} />
       )}
       {showBlastHoles && confirmBlastSpatialReference && holesQuery.data && <BlastHolesLayer holes={sceneHoles} center={sceneCenter} selectedKey={selectedHoleKey} onSelect={setSelectedHoleKey} colorTrajectories={hasHoleColorMapping && blastColorTarget !== 'collars'} colorCollars={blastColorTarget !== 'trajectories'} trajectoryColor="#969696" />}
+      {axesBox && <SceneAxes box={axesBox} center={sceneCenter} lineColor={axesLineColor} />}
       {cameraToggles.compass && <GizmoHelper alignment="bottom-left" margin={[60, 60]}>
         <GizmoViewport
           axisColors={['#ff3653', '#0adb21', '#2c8fdf']}
